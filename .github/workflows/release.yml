@@ -2,6 +2,7 @@ name: Publish VE-22 Studio
 on:
   push:
     tags: ['v*']
+    branches: [main]
   workflow_dispatch:
 permissions:
   contents: write
@@ -21,15 +22,25 @@ jobs:
           xcrun clang -c MIDI.c -o /tmp/ve22-midi.o -target x86_64-apple-macos12.0
           xcrun swiftc -parse-as-library -import-objc-header MIDI.h Studio.swift /tmp/ve22-midi.o -framework CoreMIDI -framework CoreFoundation -target x86_64-apple-macosx12.0 -o /tmp/VE22Studio
       - name: Package and publish tagged release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
+          TAG="$GITHUB_REF_NAME"
+          if [ "$GITHUB_REF" = refs/heads/main ]; then
+            VERSION=$(sed -n 's/.*<key>CFBundleShortVersionString<\/key><string>\([^<]*\)<\/string>.*/\1/p' 'Build and Launch.command')
+            [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+            TAG="v$VERSION"
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              exit 0
+            fi
+          else
+            VERSION="${TAG#v}"
+          fi
           ARCHIVE="VE22-Studio-v${VERSION}.zip"
           chmod +x 'Build and Launch.command'
           zip "$ARCHIVE" Studio.swift MIDI.c MIDI.h Pedal.jpg 'Build and Launch.command'
           HASH=$(shasum -a 256 "$ARCHIVE" | cut -d ' ' -f 1)
-          URL="https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/$ARCHIVE"
+          URL="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$ARCHIVE"
           jq -n --arg version "$VERSION" --arg url "$URL" --arg sha256 "$HASH" '{version:$version,url:$url,sha256:$sha256,notes:"See GitHub release notes."}' > manifest.json
-          gh release create "$GITHUB_REF_NAME" "$ARCHIVE" manifest.json --verify-tag --generate-notes
+          gh release create "$TAG" "$ARCHIVE" manifest.json --target "$GITHUB_SHA" --generate-notes

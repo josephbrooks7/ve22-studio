@@ -22,6 +22,7 @@ final class Studio: ObservableObject {
     @Published var page = "Pedal"
     @Published var details: [String:Double] = [:]
     @Published var types: [String:String] = [:]
+    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.3.1"
     let updateURL = "https://github.com/josephbrooks7/ve22-studio/releases/latest/download/manifest.json"
     @Published var updateStatus = "No release feed configured"
     private var timer: AnyCancellable?
@@ -29,21 +30,117 @@ final class Studio: ObservableObject {
     @Published var knowledge = Knowledge(menus: [], slots: [], identity: nil, completed: false, blocked: "Not started", priorRequests: 0)
     @Published var search = ""
     @Published var stage = "Ready"
-    private var work: DispatchWorkItem?
+    private var identityRequest: UUID?
+    var checkingIdentity: Bool { identityRequest != nil }
+    private var midiConnected = false
+    private var identityFrame: [UInt8] = []
     func persistKnowledge(){ do { try JSONEncoder().encode(knowledge).write(to:folder.appendingPathComponent("knowledge-v03.json"),options:.atomic) } catch {record("Knowledge save failed: \(error.localizedDescription)")} }
     func restoreKnowledge(){if let data=try? Data(contentsOf:folder.appendingPathComponent("knowledge-v03.json")),let k=try? JSONDecoder().decode(Knowledge.self,from:data){knowledge=k}}
-    func finishLearning(){running=false;knowledge.completed=true;knowledge.blocked="No verified parameter or preset read command. Hardware contents remain unknown.";stage="Catalog complete; hardware reads blocked";persistKnowledge();record(stage)}
+    private func finishLearning(_ outcome: String) {
+        running = false
+        knowledge.completed = true
+        knowledge.blocked = "No verified parameter or preset read command."
+        stage = "Catalog complete. " + outcome
+        persistKnowledge()
+        record(stage)
+    }
     func revealKnowledge(){NSWorkspace.shared.activateFileViewerSelecting([folder.appendingPathComponent("knowledge-v03.json")])}
 
     func record(_ s:String){let line = "\(ISO8601DateFormatter().string(from: Date()))  \(s)"; log.append(line); let url=folder.appendingPathComponent("discovery-history.txt"); if !FileManager.default.fileExists(atPath:url.path){FileManager.default.createFile(atPath:url.path,contents:nil)}; if let f=try? FileHandle(forWritingTo:url){f.seekToEndOfFile();f.write(Data((line+"\n").utf8));f.closeFile()}}
-    func learn(){guard !running else{return};running=true;stage="Loading documented device catalog";knowledge.menus=["MIC","DYNAMICS","HARMONY","EFFECT","ECHO","MEMORY SETTING","MEMORY WRITE","MEMORY ORDER","MEMORY INITIALIZE","MEMORY PEDAL","MANUAL PEDAL","CTL 1,2/EXP","ASSIGN","EXP HOLD","OUTPUT","LOOP","MEMORY EXTENT","DISPLAY","USB","INFO","FACTORY RESET"];knowledge.slots=(1...50).map{String(format:"P%02d",$0)}+(1...99).map{String(format:"U%02d",$0)};knowledge.priorRequests=26;knowledge.completed=false;knowledge.blocked="Checking connection";persistKnowledge();record("Catalog imported. 26 distinct previous speculative requests excluded; no verified new read commands.");stage="Verifying hardware identity";checks += 1;identify();let item=DispatchWorkItem{[weak self] in self?.finishLearning()};work=item;DispatchQueue.main.asyncAfter(deadline:.now()+5,execute:item)}
-    func pause(){work?.cancel();work=nil;timer?.cancel();timer=nil;running=false;stage="Paused";persistKnowledge();record("Learning paused")}
-    func checkUpdate(){guard let url=URL(string:updateURL),url.scheme=="https" else{updateStatus="Enter an HTTPS release manifest URL";return};updateStatus="Checking…";URLSession.shared.dataTask(with:url){data,_,error in DispatchQueue.main.async{guard let data=data,let release=try? JSONDecoder().decode(Release.self,from:data),let link=URL(string:release.url),link.scheme=="https" else{self.updateStatus=error?.localizedDescription ?? "Invalid release manifest";return};self.release=release;self.updateStatus=release.version.compare("0.3.0",options:.numeric) == .orderedDescending ? "Update available: \(release.version)" : "No newer release"}}.resume()}
+    func learn(){guard !running, identityRequest == nil else{return};running=true;stage="Loading documented device catalog";knowledge.menus=["MIC","DYNAMICS","HARMONY","EFFECT","ECHO","MEMORY SETTING","MEMORY WRITE","MEMORY ORDER","MEMORY INITIALIZE","MEMORY PEDAL","MANUAL PEDAL","CTL 1,2/EXP","ASSIGN","EXP HOLD","OUTPUT","LOOP","MEMORY EXTENT","DISPLAY","USB","INFO","FACTORY RESET"];knowledge.slots=(1...50).map{String(format:"P%02d",$0)}+(1...99).map{String(format:"U%02d",$0)};knowledge.priorRequests=26;knowledge.completed=false;knowledge.blocked="Checking connection";persistKnowledge();record("Catalog imported. 26 distinct previous speculative requests excluded; no verified new read commands.");stage="Verifying hardware identity";identify()}
+    func pause() {
+        identityRequest = nil
+        identityFrame.removeAll()
+        running = false
+        stage = "Paused"
+        status = "Identity check paused"
+        knowledge.blocked = "Discovery paused"
+        persistKnowledge()
+        record(stage)
+    }
+    func checkUpdate(){guard let url=URL(string:updateURL),url.scheme=="https" else{updateStatus="Enter an HTTPS release manifest URL";return};updateStatus="Checking…";URLSession.shared.dataTask(with:url){data,_,error in DispatchQueue.main.async{guard let data=data,let release=try? JSONDecoder().decode(Release.self,from:data),let link=URL(string:release.url),link.scheme=="https" else{self.updateStatus=error?.localizedDescription ?? "Invalid release manifest";return};self.release=release;self.updateStatus=release.version.compare(self.installedVersion,options:.numeric) == .orderedDescending ? "Update available: \(release.version)" : "No newer release"}}.resume()}
     struct Release: Codable {let version:String;let url:String;let notes:String}
     @Published var release:Release?
 
-    func connect(){let result = ve_open { ptr in guard let ptr = ptr else{return}; let s = String(cString:ptr); DispatchQueue.main.async { let m = Studio.shared; m.record(s); if s.hasPrefix("RX F0 7E 10 06 02 41 08 05") {m.status = "VE-22 identity verified"; m.replies += 1; m.knowledge.identity=s; m.persistKnowledge()} } }; status = result == 0 ? "MIDI connected; identity pending" : "Connection failed (\(result))"; record(status); if result == 0 {identify()} }
-    func identify(){record("TX F0 7E 7F 06 01 F7");record("Send status: \(ve_identity())")}
+    func connect() {
+        guard identityRequest == nil else { return }
+        let result = ve_open { ptr in
+            guard let ptr = ptr else { return }
+            let packet = String(cString: ptr)
+            DispatchQueue.main.async { Studio.shared.receiveIdentityPacket(packet) }
+        }
+        midiConnected = result == 0
+        status = midiConnected ? "MIDI connected" : "VE-22 MIDI unavailable (\(result))"
+        record(status)
+        if midiConnected { identify() }
+    }
+
+    func identify() {
+        guard identityRequest == nil else { return }
+        guard midiConnected else {
+            completeIdentityCheck("VE-22 MIDI unavailable. Check USB MODE = VENDOR and the BOSS driver.")
+            return
+        }
+        let request = UUID()
+        identityRequest = request
+        identityFrame.removeAll()
+        checks += 1
+        status = "Checking VE-22 identity"
+        record("TX F0 7E 7F 06 01 F7")
+        let result = ve_identity()
+        guard result == 0 else {
+            completeIdentityCheck("Identity request failed to send (\(result)).")
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+            guard let self = self, self.identityRequest == request else { return }
+            self.completeIdentityCheck("No VE-22 identity reply within 5 seconds.")
+        }
+    }
+
+    private func receiveIdentityPacket(_ packet: String) {
+        record(packet)
+        guard identityRequest != nil else { return }
+        for token in packet.split(separator: " ").dropFirst() {
+            guard let byte = UInt8(token, radix: 16) else {
+                identityFrame.removeAll()
+                return
+            }
+            if byte == 0xF0 {
+                identityFrame = [byte]
+            } else if byte >= 0xF8 {
+                continue
+            } else if !identityFrame.isEmpty {
+                identityFrame.append(byte)
+                if byte == 0xF7 {
+                    if matchesVE22Identity(identityFrame) {
+                        replies += 1
+                        knowledge.identity = "RX " + identityFrame.map { String(format: "%02X", $0) }.joined(separator: " ")
+                        completeIdentityCheck("VE-22 identity verified.")
+                        return
+                    }
+                    identityFrame.removeAll()
+                } else if byte >= 0x80 || identityFrame.count >= 15 {
+                    identityFrame.removeAll()
+                }
+            }
+        }
+    }
+
+    private func matchesVE22Identity(_ frame: [UInt8]) -> Bool {
+        // Roland manufacturer, VE-22 family and member IDs from the captured reply.
+        frame.count == 15 && frame[0] == 0xF0 && frame[1] == 0x7E &&
+        frame[2] < 0x80 && Array(frame[3...9]) == [0x06, 0x02, 0x41, 0x08, 0x05, 0x00, 0x00] &&
+        frame[10...13].allSatisfy { $0 < 0x80 } && frame[14] == 0xF7
+    }
+
+    private func completeIdentityCheck(_ outcome: String) {
+        identityRequest = nil
+        identityFrame.removeAll()
+        status = outcome
+        record(outcome)
+        if running { finishLearning(outcome) } else { persistKnowledge() }
+    }
     func save(){presets.append(Preset(name:name,values:values,enabled:enabled,memory:memory)); do {try JSONEncoder().encode(presets).write(to:folder.appendingPathComponent("presets.json"),options:.atomic);record("Local preset saved")} catch {record(error.localizedDescription)} }
     func load(_ p:Preset){values=p.values;enabled=p.enabled;memory=p.memory;name=p.name;record("Local preset loaded")}
     func export(){let url=folder.appendingPathComponent("diagnostic-\(Int(Date().timeIntervalSince1970)).txt");do{try log.joined(separator:"\n").write(to:url,atomically:true,encoding:.utf8);NSWorkspace.shared.activateFileViewerSelecting([url])}catch{record(error.localizedDescription)}}
@@ -86,7 +183,7 @@ struct Dashboard: View {
  case "Presets": Text("Local preset library").font(.title2.bold());TextField("Preset name",text:$m.name);Button("Save local preset"){m.save()};ForEach(m.presets){p in Button(p.name+" • U\(p.memory)"){m.load(p)}};Text("Hardware factory and user presets have not been retrieved.").foregroundColor(.secondary)
  case "Learn Device": learningView()
 
- case "Updates": Text("Software updates").font(.title2.bold());Text("Installed version 0.3.0");Text("Update channel: Stable • GitHub");Button("Check for updates"){m.checkUpdate()};Text(m.updateStatus);if let r=m.release {Text(r.notes);Button("Open release download"){if let u=URL(string:r.url),u.scheme=="https"{NSWorkspace.shared.open(u)}}};Text("Downloads require manual installation; automatic installation is not enabled.").foregroundColor(.secondary);Link("Official BOSS firmware and drivers",destination:URL(string:"https://www.boss.info/global/support/by_product/ve-22/updates_drivers/")!)
+ case "Updates": Text("Software updates").font(.title2.bold());Text("Installed version \(m.installedVersion)");Text("Update channel: Stable • GitHub");Button("Check for updates"){m.checkUpdate()};Text(m.updateStatus);if let r=m.release {Text(r.notes);Button("Open release download"){if let u=URL(string:r.url),u.scheme=="https"{NSWorkspace.shared.open(u)}}};Text("Downloads require manual installation; automatic installation is not enabled.").foregroundColor(.secondary);Link("Official BOSS firmware and drivers",destination:URL(string:"https://www.boss.info/global/support/by_product/ve-22/updates_drivers/")!)
  case "System": Text("System • local planning").font(.title2.bold());parameter("Phones / Line",$m.values[0]);Text("USB and footswitch hardware settings are not readable yet.")
  default: editor(m.page)
  };Spacer(minLength:12)}.frame(maxWidth:.infinity,alignment:.leading).padding(4)}
@@ -94,7 +191,7 @@ struct Dashboard: View {
  }.padding(20).frame(minWidth:900,minHeight:650).onAppear{m.restoreKnowledge();if m.status=="Disconnected"{m.connect()};if !m.updateURL.isEmpty{m.checkUpdate()}}
  }
  func learningView()->some View { VStack(alignment:.leading,spacing:12){
- Group { Text("Learn Entire Device").font(.title2.bold());Text(m.stage);HStack{Button("Learn Entire Device"){m.learn()}.disabled(m.running);Button("Pause"){m.pause()}.disabled(!m.running);Button("Open knowledge file"){m.revealKnowledge()}.disabled(m.knowledge.slots.isEmpty);Button("Export session"){m.export()}}
+ Group { Text("Learn Entire Device").font(.title2.bold());Text(m.stage);HStack{Button("Learn Entire Device"){m.learn()}.disabled(m.running || m.checkingIdentity);Button("Pause"){m.pause()}.disabled(!m.running);Button("Open knowledge file"){m.revealKnowledge()}.disabled(m.knowledge.slots.isEmpty);Button("Export session"){m.export()}}
  if m.running {ProgressView()};Text("Documented menus: \(m.knowledge.menus.count)  •  Known slots: \(m.knowledge.slots.count)  •  Retrieved presets: 0");Text("Identity replies: \(m.replies)  •  Verified parameter addresses: 0");Text(m.knowledge.blocked).foregroundColor(.orange)
  }
  Group { Text("Menu catalog — documentation only").font(.headline);Text(m.knowledge.menus.joined(separator:"  •  ")).textSelection(.enabled)
