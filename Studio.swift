@@ -9,36 +9,253 @@ final class Studio: ObservableObject {
     static let shared = Studio()
     @Published var status = "Disconnected"
     @Published var log: [String] = []
-    @Published var values = [50.0,50,50,50]
-    @Published var enabled = [false,false,false]
-    @Published var memory = 1
-    @Published var menu = false
-    @Published var presets: [Preset] = []
-    @Published var name = "My vocal preset"
-    struct Preset: Codable, Identifiable { var id = UUID(); var name: String; var values: [Double]; var enabled: [Bool]; var memory: Int; var details: [String: Double]?; var types: [String: String]? }
+    @Published var page = "Pedal"
+
+    // MARK: Device model
+
+    /// The modeled pedal: all memories, system settings and control state.
+    @Published var device = VE22Device()
+    /// Saved local presets that are not stored in a pedal memory.
+    @Published var library: [VE22Patch] = []
+    /// What happened when the last control or parameter was offered to the hardware.
+    @Published var bridgeStatus = "Local model. No hardware commands are sent."
+    var bridge: VE22HardwareBridge { VE22LocalBridge(connected: midiConnected) }
+
     let folder = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Documents/VE22 Studio")
-    init(){ try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true); if let data = try? Data(contentsOf: folder.appendingPathComponent("presets.json")), let p = try? JSONDecoder().decode([Preset].self, from: data) { presets = p.filter{$0.values.count == 4 && $0.enabled.count == 3} } }
+    private var stateURL: URL { folder.appendingPathComponent("device-state-v04.json") }
+    private var libraryURL: URL { folder.appendingPathComponent("library-v04.json") }
+    private var pendingSave: DispatchWorkItem?
+
+    init() {
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        if let data = try? Data(contentsOf: stateURL), let saved = try? JSONDecoder().decode(VE22Device.self, from: data) {
+            device = saved
+            device.screen = .play
+            device.message = ""
+        } else {
+            importLegacyMemoryNames()
+        }
+        if let data = try? Data(contentsOf: libraryURL), let saved = try? JSONDecoder().decode([VE22Patch].self, from: data) {
+            library = saved
+        } else {
+            importLegacyPresets()
+        }
+    }
+
+    /// Sends one physical-control action through the model and the bridge.
+    func press(_ input: VE22Input) {
+        device.handle(input)
+        report(bridge.send(input), input.label)
+        scheduleSave()
+    }
+
+    func setParameter(_ id: String, _ value: Int) {
+        guard device.value(id) != value else { return }
+        device.set(id, value)
+        report(bridge.send(parameter: id, value: device.value(id)), "\(id) = \(device.text(id))")
+        scheduleSave()
+    }
+
+    private func report(_ result: VE22BridgeResult, _ action: String) {
+        switch result {
+        case .sent: bridgeStatus = "Sent to VE-22: \(action)"
+        case .notVerified: bridgeStatus = "Local only: \(action). No verified VE-22 command yet."
+        case .disconnected: bridgeStatus = "Local only: \(action). VE-22 not connected."
+        }
+    }
+
+    func tick() {
+        guard device.loop == .recording else { return }
+        device.tick(now: Date().timeIntervalSinceReferenceDate)
+    }
+
+    // MARK: Footswitch and button timing
+
+    private var lastRelease: [String: Date] = [:]
+    static let doublePressWindow = 0.4
+
+    func footswitch(_ f: VE22Footswitch, released held: Double) {
+        let key = "foot-\(f.rawValue)"
+        let now = Date()
+        if f == .echo, device.loop != .off, held < VE22Device.holdTime,
+           let last = lastRelease[key], now.timeIntervalSince(last) < Self.doublePressWindow {
+            lastRelease[key] = nil
+            press(.footDoublePress(.echo))
+            return
+        }
+        lastRelease[key] = now
+        press(.footUp(f, heldFor: held))
+    }
+
+    func button(_ b: VE22Button, released held: Double) {
+        let key = "button-\(b.rawValue)"
+        let now = Date()
+        if held >= VE22Device.holdTime { press(.hold(b)); return }
+        if let last = lastRelease[key], now.timeIntervalSince(last) < Self.doublePressWindow {
+            lastRelease[key] = nil
+            press(.doublePress(b))
+            return
+        }
+        lastRelease[key] = now
+        press(.press(b))
+    }
+
+    // MARK: Memories and library
+
+    func saveToLibrary(name: String) {
+        var patch = device.buffer
+        patch.name = name.isEmpty ? patch.name : name
+        patch.origin = .user
+        library.append(patch)
+        persistLibrary()
+        record("Saved \(patch.name) to local library")
+    }
+
+    func loadFromLibrary(_ patch: VE22Patch) {
+        device.buffer.values = patch.values
+        device.buffer.name = patch.name
+        device.edited = true
+        bridgeStatus = "Loaded \(patch.name) into the edit buffer. Write it to a memory to keep it."
+
+        scheduleSave()
+    }
+
+    func removeFromLibrary(at index: Int) {
+        guard library.indices.contains(index) else { return }
+        library.remove(at: index)
+        persistLibrary()
+    }
+
+    func exportPatch() {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "\(device.buffer.name).ve22patch.json"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            try encoder.encode(device.buffer).write(to: url, options: .atomic)
+            record("Exported \(device.buffer.name)")
+        } catch { record("Export failed: \(error.localizedDescription)") }
+    }
+
+    func importPatch() {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            var patch = try JSONDecoder().decode(VE22Patch.self, from: Data(contentsOf: url))
+            patch.values = patch.values.filter { VE22Catalog.byId[$0.key] != nil }
+            patch.origin = .imported
+            library.append(patch)
+            persistLibrary()
+            record("Imported \(patch.name)")
+        } catch { record("Import failed: \(error.localizedDescription)") }
+    }
+
+    func exportCatalog() {
+        let url = folder.appendingPathComponent("ve22-parameter-catalog.json")
+        let rows: [[String: String]] = VE22Catalog.all.map { p in
+            var row = ["id": p.id, "block": p.block, "label": p.label, "scope": p.scope.rawValue, "source": p.source,
+                       "initial": p.display(p.initial)]
+            switch p.kind {
+            case .number(let min, let max, let unit, let zero, _):
+                row["range"] = "\(zero ?? p.display(min))…\(p.display(max))"
+                row["unit"] = unit
+            case .choice(let values): row["values"] = values.joined(separator: ", ")
+            case .assignTarget: row["values"] = "Depends on CATEGORY and TYPE"
+            case .assignValue: row["range"] = "Range of the selected TARGET"
+            }
+            if !p.conditions.isEmpty {
+                row["when"] = p.conditions.map { "\($0.parameter) is \($0.values.joined(separator: " / "))" }.joined(separator: "; ")
+            }
+            if p.unverifiedSteps { row["note"] = "Steps not listed in the manuals" }
+            return row
+        }
+        do {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            try encoder.encode(rows).write(to: url, options: .atomic)
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        } catch { record("Catalog export failed: \(error.localizedDescription)") }
+    }
+
+    // MARK: Persistence
+
+    func scheduleSave() {
+        pendingSave?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.persistDevice() }
+        pendingSave = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
+    }
+
+    func persistDevice() {
+        do { try JSONEncoder().encode(device).write(to: stateURL, options: .atomic) }
+        catch { record("Device state save failed: \(error.localizedDescription)") }
+    }
+
+    private func persistLibrary() {
+        do { try JSONEncoder().encode(library).write(to: libraryURL, options: .atomic) }
+        catch { record("Library save failed: \(error.localizedDescription)") }
+    }
+
+    /// Presets saved by v0.3.x (presets.json). The file itself is left in place.
+    private struct LegacyPreset: Decodable {
+        var name: String
+        var values: [Double]
+        var enabled: [Bool]
+        var types: [String: String]?
+    }
+
+    private func importLegacyPresets() {
+        guard let data = try? Data(contentsOf: folder.appendingPathComponent("presets.json")),
+              let old = try? JSONDecoder().decode([LegacyPreset].self, from: data) else { return }
+        let oldTypes: [String: [String]] = [
+            "Harmony": ["Double", "Triple", "↓4", "↑3", "↓4 + Double", "↑3 + Double", "↓6, ↓4", "↑3, ↓4", "↑3, ↑5", "Manual"],
+            "Effect": ["Pitch Correct", "Short Delay", "Chorus", "Flanger", "Phaser", "Vibrato", "Distortion", "Distortion + Chorus", "Distortion + Flanger", "Distortion + Phaser", "Ring Mod", "Slicer", "Radio", "Lo-Fi"],
+            "Echo": ["Ambience", "Room", "Hall", "Plate", "Delay", "Delay + Ambience", "Delay + Room", "Delay + Hall", "Delay + Plate"]
+        ]
+        library = old.filter { $0.values.count == 4 && $0.enabled.count == 3 }.map { preset in
+            var patch = VE22Patch(name: preset.name, values: [:], origin: .imported)
+            patch.values["HARMONY/E.LEVEL"] = Int(preset.values[1])
+            patch.values["ECHO/LEVEL"] = Int(preset.values[3])
+            for (index, block) in ["HARMONY", "EFFECT", "ECHO"].enumerated() {
+                patch.values["\(block)/SW"] = preset.enabled[index] ? 1 : 0
+                let page = block.capitalized
+                if let type = preset.types?[page], let i = oldTypes[page]?.firstIndex(of: type) {
+                    patch.values["\(block)/TYPE"] = i
+                }
+            }
+            return patch
+        }
+        if !library.isEmpty {
+            persistLibrary()
+            record("Imported \(library.count) preset(s) from v0.3")
+        }
+    }
+
+    /// Local names given to user memories in v0.3.x.
+    private func importLegacyMemoryNames() {
+        let names = UserDefaults.standard.dictionary(forKey: "VE22UserMemoryNames") as? [String: String] ?? [:]
+        for (slot, name) in names where slot.hasPrefix("U") {
+            device.memories[slot]?.name = name
+            device.memories[slot]?.origin = .user
+        }
+        if device.current == "U01", let first = device.memories["U01"] { device.buffer = first }
+    }
+
+    // MARK: Discovery
+
     @Published var running = false
     @Published var checks = 0
     @Published var replies = 0
-    @Published var page = "Pedal"
-    @Published var details: [String:Double] = [:]
-    @Published var types: [String:String] = [:]
-    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.3.6"
+    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.4.0"
     let updateURL = "https://github.com/josephbrooks7/ve22-studio/releases/latest/download/manifest.json"
     @Published var updateStatus = "No release feed configured"
     private var connectionMonitor: AnyCancellable?
     struct Knowledge: Codable { var menus: [String]; var slots: [String]; var identity: String?; var completed: Bool; var blocked: String; var priorRequests: Int }
     @Published var knowledge = Knowledge(menus: [], slots: [], identity: nil, completed: false, blocked: "Not started", priorRequests: 0)
     @Published var search = ""
-    @Published private(set) var memoryNames = UserDefaults.standard.dictionary(forKey: "VE22UserMemoryNames") as? [String: String] ?? [:]
 
-    func saveMemoryName(_ name: String, for slot: String) {
-        guard slot.hasPrefix("U") else { return }
-        let cleaned = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        memoryNames[slot] = cleaned.isEmpty ? nil : cleaned
-        UserDefaults.standard.set(memoryNames, forKey: "VE22UserMemoryNames")
-    }
     @Published var stage = "Ready"
     private var identityRequest: UUID?
     var checkingIdentity: Bool { identityRequest != nil }
@@ -57,7 +274,7 @@ final class Studio: ObservableObject {
     func revealKnowledge(){NSWorkspace.shared.activateFileViewerSelecting([folder.appendingPathComponent("knowledge-v03.json")])}
 
     func record(_ s:String){let line = "\(ISO8601DateFormatter().string(from: Date()))  \(s)"; log.append(line); let url=folder.appendingPathComponent("discovery-history.txt"); if !FileManager.default.fileExists(atPath:url.path){FileManager.default.createFile(atPath:url.path,contents:nil)}; if let f=try? FileHandle(forWritingTo:url){f.seekToEndOfFile();f.write(Data((line+"\n").utf8));f.closeFile()}}
-    func learn(){guard !running, identityRequest == nil, observationStart == nil else{return};running=true;stage="Loading documented device catalog";knowledge.menus=["MIC","DYNAMICS","HARMONY","EFFECT","ECHO","MEMORY SETTING","MEMORY WRITE","MEMORY ORDER","MEMORY INITIALIZE","MEMORY PEDAL","MANUAL PEDAL","CTL 1,2/EXP","ASSIGN","EXP HOLD","OUTPUT","LOOP","MEMORY EXTENT","DISPLAY","USB","INFO","FACTORY RESET"];knowledge.slots=(1...50).map{String(format:"P%02d",$0)}+(1...99).map{String(format:"U%02d",$0)};knowledge.priorRequests=26;knowledge.completed=false;knowledge.blocked="Checking connection";persistKnowledge();record("Catalog imported. 26 distinct previous speculative requests excluded; no verified new read commands.");stage="Verifying hardware identity";identify()}
+    func learn(){guard !running, identityRequest == nil, observationStart == nil else{return};running=true;stage="Loading documented device catalog";knowledge.menus=VE22Catalog.menu.map{$0.title};knowledge.slots=VE22Catalog.slots;knowledge.priorRequests=26;knowledge.completed=false;knowledge.blocked="Checking connection";persistKnowledge();record("Catalog imported: \(VE22Catalog.all.count) documented parameters. 26 distinct previous speculative requests excluded; no verified new read commands.");stage="Verifying hardware identity";identify()}
     func startConnectionMonitor() {
         guard connectionMonitor == nil else { return }
         restoreKnowledge()
@@ -94,6 +311,7 @@ final class Studio: ObservableObject {
         persistKnowledge()
         record(stage)
     }
+
     @Published var checkingUpdate = false
     @Published var installingUpdate = false
     @Published var release: Release?
@@ -361,434 +579,554 @@ final class Studio: ObservableObject {
         record(outcome)
         if running { finishLearning(outcome) } else { persistKnowledge() }
     }
-    func save(){presets.append(Preset(name:name,values:values,enabled:enabled,memory:memory,details:details.filter { !$0.key.hasPrefix("System/") && $0.key != "Echo/master" },types:types.filter { !$0.key.hasPrefix("System/") })); do {try JSONEncoder().encode(presets).write(to:folder.appendingPathComponent("presets.json"),options:.atomic);record("Local preset saved")} catch {record(error.localizedDescription)} }
-    func load(_ p:Preset){values=p.values;enabled=p.enabled;memory=p.memory;name=p.name;details=details.filter { $0.key.hasPrefix("System/") || $0.key == "Echo/master" };details.merge(p.details ?? [:]) { _, saved in saved };types=types.filter { $0.key.hasPrefix("System/") };types.merge(p.types ?? [:]) { _, saved in saved };record("Local preset loaded")}
+
     func export(){let url=folder.appendingPathComponent("diagnostic-\(Int(Date().timeIntervalSince1970)).txt");do{try log.joined(separator:"\n").write(to:url,atomically:true,encoding:.utf8);NSWorkspace.shared.activateFileViewerSelecting([url])}catch{record(error.localizedDescription)}}
 }
+
+// MARK: - Pedal
+
+/// The pedal photo with a live screen and clickable controls. Every hotspot
+/// sends a VE22Input, so a rendered pedal can replace the photo later
+/// without changing how controls work.
 struct Pedal: View {
-    @ObservedObject var m:Studio
-    let photo = NSImage(contentsOf:Bundle.main.url(forResource:"Pedal",withExtension:"jpg")!)!
-    var body: some View { GeometryReader { g in
-        let w=g.size.width; let h=g.size.height
-        ZStack {
-            Image(nsImage:photo).resizable().frame(width:w,height:h)
-            VStack(alignment:.leading,spacing:4){Text(m.menu ? "LOCAL MENU" : String(format:"U%02d",m.memory)).font(.system(size:w*0.038,weight:.bold,design:.monospaced));Text(m.menu ? "Editor preview" : "LOCAL PREVIEW").font(.system(size:w*0.014,design:.monospaced));Text("H \(Int(m.values[1]))  F \(Int(m.values[2]))  E \(Int(m.values[3]))").font(.system(size:w*0.017,design:.monospaced))}.foregroundColor(.cyan).frame(width:w*0.23,height:h*0.27).background(Color.black).position(x:w*0.371,y:h*0.267)
-            knob(0,0.15,0.15,w,h); knob(1,0.595,0.325,w,h);knob(2,0.732,0.325,w,h);knob(3,0.865,0.325,w,h)
-            Button(action:{m.memory=m.memory%99+1}){Color.clear}.buttonStyle(.plain).frame(width:w*0.075,height:h*0.12).position(x:w*0.595,y:h*0.16).help("Next local memory")
-            Button(action:{m.menu=false}){Color.clear}.buttonStyle(.plain).frame(width:w*0.05,height:h*0.07).position(x:w*0.75,y:h*0.18).help("Exit local menu")
-            Button(action:{m.menu.toggle()}){Color.clear}.buttonStyle(.plain).frame(width:w*0.05,height:h*0.07).position(x:w*0.83,y:h*0.18).help("Local menu")
-            ForEach(0..<3){i in Button(action:{m.enabled[i].toggle()}){Circle().strokeBorder(m.enabled[i] ? Color.cyan : Color.clear,lineWidth:5).background(Circle().fill(Color.black.opacity(0.001)))}.buttonStyle(.plain).frame(width:w*0.145,height:w*0.145).position(x:w*[0.15,0.51,0.86][i],y:h*0.79).help("Toggle local effect")}
+    @ObservedObject var m: Studio
+    private let photo = Bundle.main.url(forResource: "Pedal", withExtension: "jpg").flatMap { NSImage(contentsOf: $0) }
+
+    var body: some View {
+        GeometryReader { g in
+            let w = g.size.width, h = g.size.height
+            ZStack {
+                if let photo = photo {
+                    Image(nsImage: photo).resizable().frame(width: w, height: h)
+                } else {
+                    RoundedRectangle(cornerRadius: 18).fill(Color(red: 0.78, green: 0.12, blue: 0.12))
+                }
+                LCD(device: m.device).frame(width: w * 0.232, height: h * 0.275).position(x: w * 0.371, y: h * 0.267)
+                KnobHotspot(m: m, knob: .phones).frame(width: w * 0.07, height: w * 0.07).position(x: w * 0.146, y: h * 0.145)
+                KnobHotspot(m: m, knob: .memory).frame(width: w * 0.07, height: w * 0.07).position(x: w * 0.595, y: h * 0.164)
+                KnobHotspot(m: m, knob: .harmony).frame(width: w * 0.085, height: w * 0.085).position(x: w * 0.603, y: h * 0.316)
+                KnobHotspot(m: m, knob: .effect).frame(width: w * 0.085, height: w * 0.085).position(x: w * 0.727, y: h * 0.316)
+                KnobHotspot(m: m, knob: .echo).frame(width: w * 0.085, height: w * 0.085).position(x: w * 0.862, y: h * 0.316)
+                PressHotspot(help: "EXIT • hold: lock") { m.button(.exit, released: $0) }
+                    .frame(width: w * 0.045, height: w * 0.045).position(x: w * 0.755, y: h * 0.177)
+                PressHotspot(help: "MENU • press twice: DYNAMICS") { m.button(.menu, released: $0) }
+                    .frame(width: w * 0.045, height: w * 0.045).position(x: w * 0.829, y: h * 0.177)
+                ForEach(Array(VE22Footswitch.allCases.enumerated()), id: \.offset) { index, f in
+                    FootswitchHotspot(m: m, footswitch: f, lit: footswitchLit(f))
+                        .frame(width: w * 0.145, height: w * 0.145)
+                        .position(x: w * [0.150, 0.508, 0.859][index], y: h * 0.79)
+                }
+            }
         }
-    }.aspectRatio(805.0/515.0,contentMode:.fit) }
-    func knob(_ i:Int,_ x:Double,_ y:Double,_ w:CGFloat,_ h:CGFloat)->some View { ZStack {Circle().fill(LinearGradient(colors:[Color.gray,Color.black],startPoint:.topLeading,endPoint:.bottomTrailing));Capsule().fill(Color.white).frame(width:3,height:w*0.022).offset(y:-w*0.025).rotationEffect(.degrees(-135+270*m.values[i]/100));Circle().trim(from:0,to:m.values[i]/100).stroke(Color.cyan.opacity(0.85),lineWidth:3).rotationEffect(.degrees(-90))}.frame(width:w*0.085,height:w*0.085).contentShape(Circle()).gesture(DragGesture(minimumDistance:0).onChanged{v in m.values[i]=min(100,max(0,m.values[i]-Double(v.translation.height)*0.008))}).position(x:w*x,y:h*y).help("Drag vertically to adjust local value") }
+        .aspectRatio(1236.0 / 791.0, contentMode: .fit)
+    }
+
+    private func footswitchLit(_ f: VE22Footswitch) -> Bool {
+        let d = m.device
+        if d.bypass { return false }
+        if d.mode == .manual {
+            let function = d.choice("MANUAL PEDAL/\(f.rawValue.uppercased()) FUNCTION")
+            return ["HARMONY", "EFFECT", "ECHO"].contains(function) && d.value("\(function)/SW") == 1
+        }
+        if f == .harmony {
+            let function = d.choice("MEMORY PEDAL/FUNCTION")
+            return ["HARMONY", "EFFECT", "ECHO"].contains(function) && d.value("\(function)/SW") == 1
+        }
+        return false
+    }
 }
-struct OldContent:View {
-    @ObservedObject var m=Studio.shared
-    var body:some View { VStack(alignment:.leading,spacing:12){HStack{Text("VE-22 Studio").font(.largeTitle.bold());Spacer();Text(m.status).foregroundColor(.secondary);Button("Connect / Refresh"){m.connect()};Button("Identify"){m.identify()}};Text("LOCAL PREVIEW • Effect changes are not sent to hardware").font(.caption.bold()).foregroundColor(.orange)
-        HStack(alignment:.top,spacing:18){Pedal(m:m).frame(minWidth:420,maxWidth:800); VStack(alignment:.leading){Text("Local editor").font(.title2.bold());Stepper("Memory U\(m.memory)",value:$m.memory,in:1...99);ForEach(0..<4){i in VStack(alignment:.leading){Text(["Phones / Line","Harmony","Effect","Echo"][i]+"  \(Int(m.values[i]))");Slider(value:$m.values[i],in:0...100)}};ForEach(0..<3){i in Toggle(["Harmony","Effect","Echo"][i],isOn:$m.enabled[i])};Divider();TextField("Preset name",text:$m.name);Button("Save local preset"){m.save()};ScrollView{ForEach(m.presets){p in Button(p.name){m.load(p)}.frame(maxWidth:.infinity,alignment:.leading)}}.frame(maxHeight:100)}.frame(width:240)}
-        Divider();HStack{Text("Hardware diagnostics").font(.headline);Spacer();Button("Export log"){m.export()}};ScrollView{Text(m.log.joined(separator:"\n")).font(.system(size:11,design:.monospaced)).frame(maxWidth:.infinity,alignment:.leading).textSelection(.enabled)}.frame(minHeight:90,maxHeight:150)
-    }.padding(20).frame(minWidth:760,minHeight:620).onAppear{m.connect()} }
+
+/// Drag up/down to turn. Click to push, double-click to push twice.
+/// Option-drag turns while pushed.
+struct KnobHotspot: View {
+    @ObservedObject var m: Studio
+    let knob: VE22Knob
+    @State private var steps = 0
+
+    var body: some View {
+        Circle().fill(Color.white.opacity(0.001))
+            .overlay(Circle().strokeBorder(Color.cyan.opacity(0.35), lineWidth: 2))
+            .contentShape(Circle())
+            .onTapGesture(count: 2) { m.press(.doublePush(knob)) }
+            .onTapGesture { m.press(.push(knob)) }
+            .simultaneousGesture(DragGesture(minimumDistance: 4)
+                .onChanged { v in
+                    let now = Int(-v.translation.height / 10)
+                    guard now != steps else { return }
+                    let delta = now - steps
+                    steps = now
+                    m.press(NSEvent.modifierFlags.contains(.option) ? .pushTurn(knob, delta) : .turn(knob, delta))
+                }
+                .onEnded { _ in steps = 0 })
+            .help("\(knob.rawValue.uppercased()): drag to turn • click to push • double-click to push twice • ⌥-drag to push and turn")
+    }
 }
-@main struct VE22App:App {var body:some Scene {WindowGroup{Dashboard()}}}
+
+/// Reports how long the control was held when it is released.
+struct PressHotspot: View {
+    let help: String
+    let released: (Double) -> Void
+    @State private var downAt: Date?
+
+    var body: some View {
+        Circle().fill(Color.white.opacity(0.001))
+            .overlay(Circle().strokeBorder(Color.cyan.opacity(0.35), lineWidth: 2))
+            .contentShape(Circle())
+            .gesture(DragGesture(minimumDistance: 0)
+                .onChanged { _ in if downAt == nil { downAt = Date() } }
+                .onEnded { _ in
+                    released(Date().timeIntervalSince(downAt ?? Date()))
+                    downAt = nil
+                })
+            .help(help)
+    }
+}
+
+struct FootswitchHotspot: View {
+    @ObservedObject var m: Studio
+    let footswitch: VE22Footswitch
+    let lit: Bool
+    @State private var downAt: Date?
+
+    var body: some View {
+        Circle().strokeBorder(lit ? Color.cyan : Color.clear, lineWidth: 5)
+            .background(Circle().fill(Color.white.opacity(downAt == nil ? 0.001 : 0.12)))
+            .contentShape(Circle())
+            .gesture(DragGesture(minimumDistance: 0)
+                .onChanged { _ in
+                    if downAt == nil { downAt = Date(); m.press(.footDown(footswitch)) }
+                }
+                .onEnded { _ in
+                    m.footswitch(footswitch, released: Date().timeIntervalSince(downAt ?? Date()))
+                    downAt = nil
+                })
+            .help("\(footswitch.rawValue.uppercased()) footswitch • hold \(Int(VE22Device.holdTime)) s for the hold function")
+    }
+}
+
+/// The pedal's screen, drawn from the device model.
+struct LCD: View {
+    let device: VE22Device
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            ForEach(Array(lines.enumerated()), id: \.offset) { index, line in
+                Text(line)
+                    .font(.system(size: index == 0 ? 13 : 10, weight: index == 0 ? .bold : .regular, design: .monospaced))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.5)
+            }
+            Spacer(minLength: 0)
+            if !device.message.isEmpty {
+                Text(device.message).font(.system(size: 10, weight: .bold, design: .monospaced)).foregroundColor(.yellow)
+            }
+        }
+        .foregroundColor(.cyan)
+        .padding(6)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(Color.black)
+    }
+
+    private var lines: [String] {
+        let d = device
+        switch d.screen {
+        case .play:
+            var status = d.mode == .memory ? "MEMORY" : "MANUAL"
+            if d.bypass { status += " BYPASS" }
+            if d.locked { status += " LOCK" }
+            if d.loop != .off { status += " LOOP \(d.loop.rawValue.uppercased())" }
+            var result: [String] = ["\(d.current)\(d.edited ? "*" : "") \(d.buffer.name)", status]
+            for block in ["HARMONY", "EFFECT", "ECHO"] {
+                let id = VE22Catalog.playParameter(block: block, type: d.choice("\(block)/TYPE"))
+                let label = VE22Catalog.byId[id]?.label ?? ""
+                result.append("\(d.value("\(block)/SW") == 1 ? "●" : "○") \(d.choice("\(block)/TYPE"))  \(label) \(d.text(id))")
+            }
+            result.append("BPM \(d.bpm)  VOL \(d.liveVolume)")
+            return result
+        case .menu(let index):
+            let items = VE22Catalog.menu.map { $0.title }
+            return ["MENU"] + (-2...2).map { offset -> String in
+                let i = ((index + offset) % items.count + items.count) % items.count
+                return (offset == 0 ? "▶ " : "  ") + items[i]
+            }
+        case .edit(let block, let page, _):
+            let knobs = ["HARMONY", "EFFECT", "ECHO"]
+            return ["\(block)  \(page + 1)/\(d.pageCount(block))"]
+                + d.page(block, page).enumerated().map { i, p in "\(knobs[i].prefix(3)) \(p.label): \(d.text(p.id))" }
+        case .write(let destination, let name):
+            return ["MEMORY WRITE", "\(d.current) → \(destination)", name, "ENTER: MEMORY  CANCEL: EXIT"]
+        case .order(let destination):
+            return ["MEMORY ORDER", "\(d.current) ⇄ \(destination)", "ENTER: MEMORY"]
+        case .initialize(let target, let confirm):
+            return ["MEMORY INITIALIZE", target, confirm ? "OK? (MEMORY)  CANCEL (EXIT)" : "ENTER: MEMORY"]
+        case .factoryReset(let from, let to, let confirm):
+            return ["FACTORY RESET", "FROM \(from)  TO \(to)", confirm ? "OK? (MEMORY)  CANCEL (EXIT)" : "ENTER: MEMORY"]
+        case .info:
+            return ["INFO", "Reference Manual QR code", "EXIT: back"]
+        }
+    }
+}
+
+/// Every physical control as a plain button, including the ones a mouse
+/// cannot reach on the photo (pressing two footswitches, CTL and EXP).
+struct ControlSurface: View {
+    @ObservedObject var m: Studio
+    @State private var expression = 100.0
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Controls").font(.headline)
+            HStack {
+                ForEach(VE22Knob.allCases, id: \.self) { knob in
+                    VStack(spacing: 2) {
+                        Text(knob.rawValue.uppercased()).font(.caption)
+                        HStack(spacing: 2) {
+                            Button("−") { m.press(.turn(knob, -1)) }
+                            Button("+") { m.press(.turn(knob, 1)) }
+                        }
+                        if knob != .phones {
+                            Button("Push") { m.press(.push(knob)) }
+                            Button("Push ×2") { m.press(.doublePush(knob)) }
+                        }
+                    }
+                }
+            }
+            HStack {
+                Button("EXIT") { m.press(.press(.exit)) }
+                Button("Hold EXIT (lock)") { m.press(.hold(.exit)) }
+                Button("MENU") { m.press(.press(.menu)) }
+                Button("MENU ×2 (DYNAMICS)") { m.press(.doublePress(.menu)) }
+                Button("EXIT + MENU (WRITE)") { m.press(.write) }
+            }
+            HStack {
+                ForEach(VE22Footswitch.allCases, id: \.self) { f in
+                    Button(f.rawValue.uppercased()) { m.press(.footDown(f)); m.footswitch(f, released: 0.1) }
+                    Button("Hold") { m.press(.footDown(f)); m.footswitch(f, released: VE22Device.holdTime) }
+                }
+            }
+            HStack {
+                Button("HARMONY + EFFECT (BYPASS)") { m.press(.bypass) }
+                Button("EFFECT + ECHO (MEMORY/MANUAL)") { m.press(.modeToggle) }
+                Button("ECHO ×2 (LOOP STOP)") { m.press(.footDoublePress(.echo)) }
+            }
+            HStack {
+                ForEach([1, 2], id: \.self) { n in
+                    Button("CTL \(n)") { m.press(.ctlDown(n)); m.press(.ctlUp(n)) }
+                }
+                Text("EXP")
+                Slider(value: $expression, in: 0...100, step: 1).frame(width: 160)
+                    .onChange(of: expression) { m.press(.expression(Int($0))) }
+                Text("\(Int(expression))").monospacedDigit()
+            }
+            Text(m.bridgeStatus).font(.caption).foregroundColor(.orange)
+        }
+    }
+}
+
+// MARK: - App
+
+@main struct VE22App: App { var body: some Scene { WindowGroup { Dashboard() } } }
+
 struct Dashboard: View {
- @ObservedObject var m=Studio.shared
- @State private var presetSearch = ""
- @State private var namedSlot = ""
- @State private var slotName = ""
- let pages=["Pedal","Harmony","Effect","Echo","Dynamics","Memory Setting","Presets","System","Learn Device","Updates"]
- var body: some View {
- VStack(alignment:.leading,spacing:12){
- HStack{Text("VE-22 STUDIO").font(.title.bold());Text(m.installedVersion).foregroundColor(.secondary);Spacer();Text(m.status).foregroundColor(.green);Button("Reconnect"){m.connect()}.disabled(m.observationStart != nil)}
- Text("LOCAL PREVIEW — no effect or preset changes are sent to hardware").font(.caption.bold()).foregroundColor(.orange)
- HStack(spacing:0){VStack(alignment:.leading,spacing:6){ForEach(pages,id:\.self){p in Button(action:{m.page=p}){Text(p).frame(maxWidth:.infinity,alignment:.leading).padding(9).background(m.page==p ? Color.accentColor.opacity(0.22):Color.clear).cornerRadius(6)}.buttonStyle(.plain)};Spacer()}.frame(width:145);Divider().padding(.horizontal,12)
- ScrollView{VStack(alignment:.leading,spacing:16){switch m.page {
- case "Pedal": Pedal(m:m).frame(maxWidth:800);HStack{Stepper("Local memory U\(m.memory)",value:$m.memory,in:1...99);Spacer();Button("Menu"){m.menu.toggle()}};if m.menu {ForEach(["Harmony","Effect","Echo","Dynamics","Memory Setting","System"],id:\.self){p in Button(p){m.page=p}}}
- case "Presets": presetLibrary()
- case "Learn Device": learningView()
+    @ObservedObject var m = Studio.shared
+    private let tick = Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
+    static let pages = ["Pedal", "Memories"] + VE22Catalog.blocks + ["Learn Device", "Updates"]
 
- case "Updates":
-  Text("Software updates").font(.title2.bold())
-  Text("Installed version \(m.installedVersion)")
-  Text("Update channel: Stable • GitHub")
-  Button("Check for updates") { m.checkUpdate() }.disabled(m.checkingUpdate || m.installingUpdate)
-  Text(m.updateStatus)
-  if m.installingUpdate { ProgressView() }
-  if let release = m.release, release.installer != nil {
-   Text(release.notes)
-   Button("Download and Install") { m.installUpdate() }.disabled(m.installingUpdate)
-  }
-  Link("Official BOSS firmware and drivers",destination:URL(string:"https://www.boss.info/global/support/by_product/ve-22/updates_drivers/")!)
- case "System": editor("System")
- default: editor(m.page)
- };Spacer(minLength:12)}.frame(maxWidth:.infinity,alignment:.leading).padding(4)}
- }
- }.padding(20).frame(minWidth:900,minHeight:650).onAppear{m.startConnectionMonitor();if !m.updateURL.isEmpty{m.checkUpdate()}}
- }
- func learningView()->some View { VStack(alignment:.leading,spacing:12){
- Group { Text("Hardware discovery").font(.title2.bold());Text(m.stage);HStack{Button("Check connection and load catalog"){m.learn()}.disabled(m.running || m.checkingIdentity || m.observationStart != nil);Button("Pause"){m.pause()}.disabled(!m.running);Button("Open knowledge file"){m.revealKnowledge()}.disabled(m.knowledge.slots.isEmpty);Button("Export session"){m.export()}}
- if m.running {ProgressView()};Text("Documented menus: \(m.knowledge.menus.count)  •  Known slots: \(m.knowledge.slots.count)  •  Retrieved presets: 0");Text("Identity replies: \(m.replies)  •  Verified parameter addresses: 0");Text(m.knowledge.blocked).foregroundColor(.orange)
- }
- memoryObservation()
- Group { Text("Menu catalog — documentation only").font(.headline);Text(m.knowledge.menus.joined(separator:"  •  ")).textSelection(.enabled)
- Text("Memory inventory").font(.headline)
- TextField("Search slot, name, or category", text: $m.search)
- ForEach(VE22MemoryCatalog.slots.filter { matchesMemory($0, query: m.search) }, id: \.self) { slot in
-  memoryRow(slot)
- }
- }
- Group { Link("Reference manual used for catalog",destination:URL(string:"https://manuals.plus/m/b21a113516f4b9dd5fb0ad9c3a4b5a8325aa7602eed1e8b98fd652e11b94bf60")!);Text("No preset changes or speculative hardware writes are sent. Discovery stops when no verified read method is available.").foregroundColor(.secondary);Text(m.log.suffix(40).joined(separator:"\n")).font(.system(size:11,design:.monospaced)).textSelection(.enabled) }
- }}
- private func presetLibrary() -> some View {
-  VStack(alignment: .leading, spacing: 12) {
-   Text("Saved presets").font(.title2.bold())
-   TextField("Preset name", text: $m.name)
-   Button("Save local preset") { m.save() }
-   ForEach(m.presets) { preset in
-    Button("\(preset.name) • \(String(format: "U%02d", preset.memory))") { m.load(preset) }
-   }
-   Divider()
-   Text("Memory catalog").font(.title2.bold())
-   Text("Factory names come from the BOSS sound list. Preset settings have not been read from your pedal.")
-    .foregroundColor(.secondary)
-   TextField("Search slot, name, or category", text: $presetSearch)
-   if !namedSlot.isEmpty {
-    HStack {
-     Text(namedSlot)
-     TextField("Local name (blank clears it)", text: $slotName)
-      .onSubmit { saveSlotName() }
-     Button("Save name") { saveSlotName() }
-     Button("Cancel") { namedSlot = "" }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("VE-22 STUDIO").font(.title.bold())
+                Text(m.installedVersion).foregroundColor(.secondary)
+                Spacer()
+                Text(m.status).foregroundColor(.green)
+                Button("Reconnect") { m.connect() }.disabled(m.observationStart != nil)
+            }
+            Text("LOCAL MODEL — no control, parameter or memory changes are sent to the pedal yet")
+                .font(.caption.bold()).foregroundColor(.orange)
+            HStack(spacing: 0) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(Self.pages, id: \.self) { p in
+                            Button(action: { m.page = p }) {
+                                Text(title(p)).frame(maxWidth: .infinity, alignment: .leading).padding(7)
+                                    .background(m.page == p ? Color.accentColor.opacity(0.22) : Color.clear).cornerRadius(6)
+                            }.buttonStyle(.plain)
+                        }
+                    }
+                }.frame(width: 170)
+                Divider().padding(.horizontal, 12)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        content
+                        Spacer(minLength: 12)
+                    }.frame(maxWidth: .infinity, alignment: .leading).padding(4)
+                }
+            }
+        }
+        .padding(20).frame(minWidth: 980, minHeight: 700)
+        .onAppear { m.startConnectionMonitor(); m.checkUpdate() }
+        .onReceive(tick) { _ in m.tick() }
     }
-   }
-   LazyVStack(alignment: .leading, spacing: 8) {
-    ForEach(VE22MemoryCatalog.slots.filter { matchesMemory($0, query: presetSearch) }, id: \.self) { slot in
-     HStack {
-      memoryRow(slot)
-      Spacer()
-      if slot.hasPrefix("U") {
-       Button("Edit local name") {
-        namedSlot = slot
-        slotName = m.memoryNames[slot] ?? ""
-       }
-      }
-     }
+
+    private func title(_ page: String) -> String {
+        page == page.uppercased() ? page.capitalized.replacingOccurrences(of: "Exp", with: "EXP").replacingOccurrences(of: "Ctl", with: "CTL").replacingOccurrences(of: "Usb", with: "USB").replacingOccurrences(of: "Mic", with: "MIC") : page
     }
-   }
-  }
- }
 
- private func saveSlotName() {
-  m.saveMemoryName(slotName, for: namedSlot)
-  namedSlot = ""
- }
-
- private func matchesMemory(_ slot: String, query: String) -> Bool {
-  let terms = query.trimmingCharacters(in: .whitespacesAndNewlines)
-  let reference = VE22MemoryCatalog.factory[slot]
-  return terms.isEmpty || [slot, m.memoryNames[slot] ?? "", reference?.name ?? "", reference?.category ?? ""]
-   .contains { $0.localizedCaseInsensitiveContains(terms) }
- }
-
- private func memoryRow(_ slot: String) -> some View {
-  let reference = VE22MemoryCatalog.factory[slot]
-  let name = m.memoryNames[slot] ?? reference?.name ?? "Name unavailable"
-  return VStack(alignment: .leading, spacing: 3) {
-   HStack(alignment: .firstTextBaseline, spacing: 12) {
-    Text(slot).font(.system(.body, design: .monospaced)).frame(width: 36, alignment: .leading)
-    Text(name)
-    if m.memoryNames[slot] != nil {
-     Text("Local name").font(.caption).foregroundColor(.secondary)
-    } else if let reference = reference {
-     Text("\(reference.category) • BOSS factory name").font(.caption).foregroundColor(.secondary)
+    @ViewBuilder private var content: some View {
+        switch m.page {
+        case "Pedal":
+            Pedal(m: m).frame(maxWidth: 820)
+            ControlSurface(m: m)
+        case "Memories": MemoriesView(m: m)
+        case "Learn Device": LearnView(m: m)
+        case "Updates": UpdatesView(m: m)
+        default: BlockEditor(m: m, block: m.page)
+        }
     }
-   }
-   if let summary = VE22MemoryCatalog.photoSummary[slot] {
-    Text(summary).font(.caption).foregroundColor(.secondary).padding(.leading, 48)
-   }
-  }
- }
-
- func memoryObservation() -> some View {
-  VStack(alignment: .leading, spacing: 8) {
-   Text("Automatic MIDI monitoring").font(.headline)
-   Text("\(m.packetsReceived) incoming packets outside identity checks. Monitoring starts when the pedal connects.")
-   Text("Label an example").font(.headline)
-   Text("To label an example, start a sample, change one memory, and enter the transition shown on the pedal. Repeat the same transition to check for a matching message.")
-   TextField("Observed transition, e.g. U01 → U02", text: $m.observationLabel)
-   if m.observationStart == nil {
-    Button("Start labeled sample") { m.startMemoryObservation() }
-     .disabled(m.checkingIdentity || !m.midiConnected)
-   } else {
-    Button("Finish labeled sample") { m.finishMemoryObservation() }
-   }
-   Text(m.observationResult)
-  }
- }
-
- func editor(_ page: String) -> some View {
-  let variants = VE22Controls.types[page] ?? []
-  let selected = m.types[page] ?? variants.first ?? ""
-  return VStack(alignment: .leading, spacing: 14) {
-   Text(page).font(.title2.bold())
-   Text("BOSS control reference • local preview").foregroundColor(.secondary)
-   if let index = ["Harmony", "Effect", "Echo"].firstIndex(of: page) {
-    Toggle("Enabled", isOn: $m.enabled[index])
-   }
-   if !variants.isEmpty {
-    Picker("Type", selection: Binding(get: { selected }, set: { m.types[page] = $0 })) {
-     ForEach(variants, id: \.self) { Text($0).tag($0) }
-    }
-   }
-   ForEach(VE22Controls.common(page)) { field in
-    if field.id == "harmonyLevel" {
-     control(field, value: $m.values[1])
-    } else if field.id == "echoLevel" {
-     control(field, value: $m.values[3])
-    } else {
-     catalogControl(field, page: page)
-    }
-   }
-   ForEach(VE22Controls.fields(page, selected)) { field in
-    catalogControl(field, page: "\(page)/\(selected)")
-   }
-  }
- }
-
- private func catalogControl(_ field: VE22Control, page: String) -> some View {
-  let key = "\(page)/\(field.id)"
-  return control(field, value: Binding(
-   get: { m.details[key] ?? field.initial },
-   set: { m.details[key] = $0 }
-  ))
- }
-
- @ViewBuilder
- private func control(_ field: VE22Control, value: Binding<Double>) -> some View {
-  if let choices = field.choices {
-   Picker(field.label, selection: value) {
-    ForEach(choices.indices, id: \.self) { index in
-     Text(choices[index]).tag(Double(index))
-    }
-   }
-  } else {
-   VStack(alignment: .leading, spacing: 4) {
-    Text("\(field.label)  \(field.display(value.wrappedValue))")
-    Slider(value: value, in: field.range, step: field.step)
-     .accessibilityLabel(field.label)
-   }
-  }
- }
 }
 
-private struct VE22Control: Identifiable {
- let id: String
- let label: String
- let range: ClosedRange<Double>
- let step: Double
- let initial: Double
- let choices: [String]?
- let unit: String
+// MARK: - Parameter editor
 
- static func number(_ label: String, _ range: ClosedRange<Double> = 0...100,
-                    initial: Double? = nil, step: Double = 1, unit: String = "",
-                    id: String? = nil) -> Self {
-  Self(id: id ?? label, label: label, range: range, step: step,
-       initial: initial ?? range.lowerBound, choices: nil, unit: unit)
- }
+struct BlockEditor: View {
+    @ObservedObject var m: Studio
+    let block: String
 
- static func choice(_ label: String, _ values: [String]) -> Self {
-  Self(id: label, label: label, range: 0...1, step: 1, initial: 0, choices: values, unit: "")
- }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(block).font(.title2.bold())
+            Text(scopeNote).foregroundColor(.secondary)
+            ForEach(m.device.visible(in: block)) { p in
+                ParameterRow(m: m, parameter: p)
+            }
+            if block == "ASSIGN" {
+                Text("An assignment acts only while its TYPE matches the block's current type.").font(.caption).foregroundColor(.secondary)
+            }
+        }
+    }
 
- func display(_ value: Double) -> String {
-  if unit == "off", value == 0 { return "Off" }
-  if unit == "pan" {
-   if value == 0 { return "Center" }
-   return "\(value < 0 ? "L" : "R")\(Int(abs(value)))"
-  }
-  if unit == "sample" { return "1/\(Int(value))" }
-  let number = step == 1 ? String(Int(value)) : String(format: "%.1f", value)
-  return unit.isEmpty || unit == "off" ? number : "\(number) \(unit)"
- }
+    private var scopeNote: String {
+        let scopes = Set(VE22Catalog.parameters(in: block).map { $0.scope })
+        if scopes == [.system] { return "Global setting for the whole pedal • local model" }
+        return "Saved with memory \(m.device.current) when written • local model"
+    }
 }
 
-private enum VE22Controls {
- typealias Field = VE22Control
- static let types: [String: [String]] = [
-  "Harmony": ["Double", "Triple", "↓4", "↑3", "↓4 + Double", "↑3 + Double", "↓6, ↓4", "↑3, ↓4", "↑3, ↑5", "Manual"],
-  "Effect": ["Pitch Correct", "Short Delay", "Chorus", "Flanger", "Phaser", "Vibrato", "Distortion", "Distortion + Chorus", "Distortion + Flanger", "Distortion + Phaser", "Ring Mod", "Slicer", "Radio", "Lo-Fi"],
-  "Echo": ["Ambience", "Room", "Hall", "Plate", "Delay", "Delay + Ambience", "Delay + Room", "Delay + Hall", "Delay + Plate"]
- ]
+struct ParameterRow: View {
+    @ObservedObject var m: Studio
+    let parameter: VE22Parameter
 
- static let keys = ["C/Am", "D♭/B♭m", "D/Bm", "E♭/Cm", "E/C♯m", "F/Dm", "F♯/D♯m", "G/Em", "A♭/Fm", "A/F♯m", "B♭/Gm", "B/G♯m"]
- static let notes = ["C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B"]
- static let offOn = ["Off", "On"]
- static let depth = ["Off", "Light", "Normal", "Deep"]
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack {
+                Text(parameter.label).bold()
+                Spacer()
+                Text(m.device.text(parameter.id)).monospacedDigit()
+            }
+            control
+            HStack(spacing: 8) {
+                Text(scope)
+                Text(parameter.source)
+                if parameter.unverifiedSteps { Text("Steps not listed in the manuals").foregroundColor(.orange) }
+            }.font(.caption).foregroundColor(.secondary)
+        }
+        .padding(.vertical, 4)
+    }
 
- static func common(_ page: String) -> [Field] {
-  switch page {
-  case "Harmony": return [.choice("Key", keys), .number("Harmony level", id: "harmonyLevel"), .number("Direct level", initial: 100)]
-  case "Echo": return [.number("Memory echo level", id: "echoLevel"), .number("Master echo level (all memories)", initial: 50, id: "master")]
-  case "Dynamics":
-   return [.choice("Dynamics", offOn)] + ["Enhance", "Compressor", "De-esser", "Noise suppressor"].map { .number($0, unit: "off") }
-    + [.number("EQ level", -15...15, initial: 0, unit: "dB"),
-       .number("Low gain", -15...15, initial: 0, unit: "dB"),
-       .number("Mid gain", -15...15, initial: 0, unit: "dB"),
-       .choice("Mid frequency", [160, 200, 250, 315, 400, 500, 630, 800, 1000, 1250, 1600, 2000, 2500, 3150, 4000, 5000, 6300, 8000].map { "\($0) Hz" }),
-       .number("High gain", -15...15, initial: 0, unit: "dB")]
-  case "Memory Setting":
-   return [.number("Memory volume", initial: 100), .number("Output level", 0...200, initial: 100), .number("Tempo", 40...250, initial: 120, unit: "BPM"), .choice("BPM hold", offOn)]
-  case "System":
-   return [.choice("Mic gain", ["Low", "High"]), .choice("Mic low cut", offOn), .choice("Harmony note sensitivity", ["Low", "Mid", "High"]), .choice("USB mode", ["Vendor", "Generic"])]
-  default: return []
-  }
- }
+    private var scope: String {
+        switch parameter.scope {
+        case .memory: return "Memory"
+        case .system: return "System"
+        case .preference:
+            let pref = VE22Catalog.preferenceId(for: parameter)
+            return m.device.choice(pref) == "SYSTEM" ? "System (PREF)" : "Memory (PREF)"
+        }
+    }
 
- static func fields(_ page: String, _ type: String) -> [Field] {
-  switch page {
-  case "Harmony": return harmony(type)
-  case "Effect": return effect(type)
-  case "Echo":
-   if type == "Delay" { return delay }
-   if type.hasPrefix("Delay +") { return delay + reverb }
-   return reverb
-  default: return []
-  }
- }
+    private var value: Binding<Int> {
+        Binding(get: { m.device.value(parameter.id) }, set: { m.setParameter(parameter.id, $0) })
+    }
 
- static func harmony(_ type: String) -> [Field] {
-  let voices: [String]
-  switch type {
-  case "Double": voices = ["Voice 1"]
-  case "Triple", "Manual": voices = ["Voice 1", "Voice 2"]
-  default: voices = type.components(separatedBy: type.contains(" + ") ? " + " : ", ")
-  }
-  return voices.flatMap { voice -> [Field] in
-   let base: [Field] = [.number("\(voice) pan", -100...100, initial: 0, unit: "pan"),
-                        .number("\(voice) level"), .choice("\(voice) doubling depth", depth)]
-   guard type == "Manual" else { return base }
-   return [.choice("\(voice) interval", ["↓ Octave", "↓6", "↓5", "↓4", "↓3", "Unison", "↑3", "↑4", "↑5", "↑6", "↑ Octave"])]
-    + base + [.number("\(voice) delay", 0...10), .number("\(voice) accuracy", 0...10),
-              .number("\(voice) vibrato", -10...10, initial: 0),
-              .number("\(voice) formant", -50...50, initial: 0), .number("\(voice) tone", -50...50, initial: 0)]
-  }
- }
-
- static let distortion: [Field] = [.number("Distortion gain"), .number("Distortion tone", -50...50, initial: 0),
-                                   .number("Distortion level"), .number("Distortion direct level")]
- static let chorus: [Field] = [.choice("Chorus mode", ["Mono", "Stereo"]), .number("Chorus rate"),
-                               .number("Chorus depth"), .number("Chorus level"),
-                               .number("Chorus pre-delay", 0...40, step: 0.1, unit: "ms"), .number("Chorus direct level")]
- static func modulation(_ name: String) -> [Field] {
-  [.number("\(name) rate"), .number("\(name) depth"), .number("\(name) resonance"),
-   .number("\(name) center"), .number("\(name) effect level"), .number("\(name) direct level")]
- }
-
- static func effect(_ type: String) -> [Field] {
-  switch type {
-  case "Pitch Correct":
-   return [.choice("Mode", ["Soft", "Hard", "Electric", "Robot", "Flat"]),
-           .choice("Scale", ["Chromatic", "Key"]), .choice("Key", keys), .choice("Robot note", notes),
-           .number("Speed", 0...10), .number("Formant", -50...50, initial: 0),
-           .number("Shift", -12...12, initial: 0, unit: "semitones"),
-           .number("Tone", -50...50, initial: 0), .number("Stability", -10...10, initial: 0)]
-  case "Short Delay": return [.number("Delay time", 1...100, unit: "ms"), .number("Feedback"), .number("Effect level", 0...120)]
-  case "Chorus": return chorus
-  case "Flanger", "Phaser": return modulation(type)
-  case "Vibrato": return [.number("Rate"), .number("Depth"), .choice("Trigger", offOn), .number("Rise time"), .number("Level")]
-  case "Distortion": return distortion
-  case "Distortion + Chorus": return distortion + chorus
-  case "Distortion + Flanger": return distortion + modulation("Flanger")
-  case "Distortion + Phaser": return distortion + modulation("Phaser")
-  case "Ring Mod": return [.choice("Mode", ["Normal", "Intelligent"]), .number("Frequency"), .number("Effect level"), .number("Direct level")]
-  case "Slicer": return [.number("Pattern", 1...20), .number("Rate"), .number("Duty", 1...99), .number("Depth"), .number("Attack"), .choice("Trigger", offOn)]
-  case "Radio": return [.number("Lo-Fi", 1...10), .number("Level")]
-  case "Lo-Fi": return [.number("Bit depth", 1...32, initial: 32, unit: "bit"), .number("Sample division", 1...32, unit: "sample"), .number("Balance")]
-  default: return []
-  }
- }
-
- static let delay: [Field] = [.choice("Delay type", ["Single", "Pan"]), .number("Delay time", 1...2000, unit: "ms"),
-                              .number("Delay feedback"), .number("Delay level", 0...120)]
- static let reverb: [Field] = [.number("Reverb time", 0.1...10, step: 0.1, unit: "s"),
-                               .number("Reverb pre-delay", 0...500, unit: "ms"),
-                               .number("Density", 0...10), .number("Reverb level")]
+    @ViewBuilder private var control: some View {
+        let range = m.device.range(parameter.id)
+        switch parameter.kind {
+        case .choice(let choices):
+            Picker(parameter.label, selection: value) {
+                ForEach(choices.indices, id: \.self) { Text(choices[$0]).tag($0) }
+            }.labelsHidden().frame(maxWidth: 260, alignment: .leading)
+        case .assignTarget(let n):
+            let targets = m.device.assignTargets(n)
+            Picker(parameter.label, selection: value) {
+                ForEach(targets.indices, id: \.self) { Text(VE22Catalog.byId[targets[$0]]?.label ?? targets[$0]).tag($0) }
+            }.labelsHidden().frame(maxWidth: 260, alignment: .leading)
+        default:
+            if range.upperBound - range.lowerBound <= 24 {
+                Stepper(m.device.text(parameter.id), value: value, in: range)
+            } else {
+                Slider(value: Binding(get: { Double(value.wrappedValue) }, set: { value.wrappedValue = Int($0.rounded()) }),
+                       in: Double(range.lowerBound)...Double(range.upperBound), step: 1)
+                    .accessibilityLabel(parameter.label)
+            }
+        }
+    }
 }
 
-private enum VE22MemoryCatalog {
- static let slots = (1...99).map { String(format: "U%02d", $0) } + (1...50).map { String(format: "P%02d", $0) }
- // BOSS VE-22 Parameter Guide, Sound list, p. 15. Only slot/name pairs explicitly listed there.
- static let publishedUserFactory: [String: (category: String, name: String)] = [
-  "U01": ("HARMONY", "↓4 HARMONY"),
-  "U02": ("HARMONY", "↑3, ↓4 HARMONY"),
-  "U03": ("HARMONY", "TRIPLE VOICE"),
-  "U04": ("ECHO", "CATHEDRAL"),
-  "U05": ("ECHO", "HAZY WRAPPED"),
-  "U06": ("MUSIC", "UK GARAGE"),
-  "U07": ("MUSIC", "HYPER POP"),
-  "U08": ("EFFECT", "FLANGER"),
-  "U09": ("EFFECT", "DIST+FLANGER"),
-  "U10": ("SFX", "ROBOT"),
-  "U11": ("SFX", "RING MOD"),
-  "U12": ("SFX", "HAUNTED"),
-  "U13": ("HARMONY", "↑3 HARMONY"),
-  "U14": ("HARMONY", "↓6, ↓4 HARMONY"),
-  "U15": ("HARMONY", "↑3, ↑5 HARMONY"),
-  "U16": ("HARMONY", "↑3, ↑5 ELECTRIC"),
-  "U17": ("HARMONY", "DOUBLE VOICE"),
-  "U18": ("HARMONY", "6 VOICE"),
-  "U19": ("HARMONY", "↓4 + DOUBLE"),
-  "U20": ("HARMONY", "↑3 + DOUBLE"),
-  "U21": ("ECHO", "ROCK"),
-  "U22": ("ECHO", "POP"),
-  "U23": ("ECHO", "BALLAD"),
-  "U24": ("ECHO", "OLDIES"),
-  "U25": ("ECHO", "ROOM"),
-  "U26": ("ECHO", "HALL"),
-  "U27": ("ECHO", "ARENA"),
-  "U28": ("ECHO", "SNOWY"),
-  "U29": ("ECHO", "CAVE"),
-  "U30": ("MUSIC", "HIP HOP"),
-  "U31": ("MUSIC", "BEAT BOX"),
-  "U32": ("MUSIC", "RAP"),
-  "U33": ("MUSIC", "TRAP"),
-  "U34": ("MUSIC", "DIGICORE"),
-  "U35": ("EFFECT", "LIGHT ENHANCE"),
-  "U36": ("EFFECT", "BRIGHT ENHANCE"),
-  "U37": ("EFFECT", "VIBRATO"),
-  "U38": ("EFFECT", "CHORUS"),
-  "U39": ("EFFECT", "PHASER"),
-  "U40": ("EFFECT", "DISTORTION"),
-  "U41": ("EFFECT", "PITCH CORRECT"),
-  "U42": ("EFFECT", "CHROMATIC"),
-  "U43": ("INSTRUMENT", "HARMONICA"),
-  "U44": ("INSTRUMENT", "HORN SOLO"),
-  "U45": ("INSTRUMENT", "HORN SOLO 2"),
-  "U46": ("SFX", "RADIO"),
-  "U47": ("SFX", "LO-FI"),
-  "U48": ("SFX", "SLICER"),
-  "U49": ("SFX", "HIGH to LOW"),
-  "U50": ("SFX", "LOW to HIGH")
- ]
+// MARK: - Memories
 
- // The BOSS sound-list note maps preset memories P01–P50 to the factory
- // sounds listed for U01–U50. The supplied pedal photos confirm P01–P04.
- static let factory: [String: (category: String, name: String)] = {
-  var result = publishedUserFactory
-  for number in 1...50 {
-   let user = String(format: "U%02d", number)
-   let preset = String(format: "P%02d", number)
-   result[preset] = publishedUserFactory[user]
-  }
-  return result
- }()
+struct MemoriesView: View {
+    @ObservedObject var m: Studio
+    @State private var query = ""
+    @State private var destination = "U01"
+    @State private var writeName = ""
+    @State private var exchangeWith = "U02"
+    @State private var libraryName = ""
+    @State private var confirmInitialize = false
 
- // Settings visible on the play screens in the supplied P01–P04 photos.
- // These are summary-screen values, not complete preset dumps.
- static let photoSummary: [String: String] = [
-  "P01": "↓4 • Key C/Am  |  Chorus depth 25  |  Hall level 50",
-  "P02": "↑3, ↓4 • Key C/Am  |  Chorus depth 25  |  Hall level 50",
-  "P03": "Triple • Voice 1 depth Light  |  Chorus depth 25  |  Hall level 50",
-  "P04": "↓4 • Key C/Am  |  Chorus depth 25  |  DL+Hall level 50"
- ]
+    private var userSlots: [String] { VE22Catalog.slots.filter { $0.hasPrefix("U") } }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Memories").font(.title2.bold())
+            Text("Editing \(m.device.current)\(m.device.edited ? " (edited)" : ""): \(m.device.buffer.name)").font(.headline)
+            Text(VE22Factory.provenance(for: m.device.current)).font(.caption).foregroundColor(.secondary)
+            HStack {
+                Picker("Write to", selection: $destination) { ForEach(userSlots, id: \.self) { Text($0).tag($0) } }.frame(width: 160)
+                TextField("Name (up to \(VE22Device.nameLength) characters)", text: $writeName).frame(width: 220)
+                Button("Write") { m.device.write(to: destination, name: writeName); m.scheduleSave() }
+            }
+            HStack {
+                Picker("Exchange \(m.device.current) with", selection: $exchangeWith) { ForEach(userSlots, id: \.self) { Text($0).tag($0) } }.frame(width: 260)
+                Button("Exchange") { m.device.exchange(m.device.current, exchangeWith); m.scheduleSave() }.disabled(m.device.isProtected)
+                Button("Initialize \(m.device.current)…") { confirmInitialize = true }.disabled(m.device.isProtected)
+            }
+            .alert("Initialize \(m.device.current)?", isPresented: $confirmInitialize) {
+                Button("Initialize", role: .destructive) { m.device.initialize(m.device.current); m.scheduleSave() }
+                Button("Cancel", role: .cancel) {}
+            } message: { Text("Its settings are replaced by the initial settings. This can't be undone.") }
+            if !m.device.message.isEmpty { Text(m.device.message).foregroundColor(.green) }
+
+            Divider()
+            Text("Local library").font(.headline)
+            HStack {
+                TextField("Library name", text: $libraryName).frame(width: 220)
+                Button("Save current to library") { m.saveToLibrary(name: libraryName) }
+                Button("Import…") { m.importPatch() }
+                Button("Export current…") { m.exportPatch() }
+                Button("Export parameter catalog") { m.exportCatalog() }
+            }
+            ForEach(Array(m.library.enumerated()), id: \.offset) { index, patch in
+                HStack {
+                    Text(patch.name)
+                    Text(patch.origin.rawValue).font(.caption).foregroundColor(.secondary)
+                    Spacer()
+                    Button("Load") { m.loadFromLibrary(patch) }
+                    Button("Remove") { m.removeFromLibrary(at: index) }
+                }
+            }
+
+            Divider()
+            Text("All memories").font(.headline)
+            TextField("Search slot, name, or category", text: $query)
+            LazyVStack(alignment: .leading, spacing: 6) {
+                ForEach(VE22Catalog.slots.filter(matches), id: \.self) { slot in
+                    MemoryRow(m: m, slot: slot)
+                }
+            }
+        }
+        .onAppear { destination = m.device.current.hasPrefix("U") ? m.device.current : "U01"; writeName = m.device.buffer.name }
+    }
+
+    private func matches(_ slot: String) -> Bool {
+        let q = query.trimmingCharacters(in: .whitespaces)
+        let factory = VE22Factory.sound(for: slot)
+        return q.isEmpty || [slot, m.device.memories[slot]?.name ?? "", factory?.name ?? "", factory?.category ?? ""]
+            .contains { $0.localizedCaseInsensitiveContains(q) }
+    }
+}
+
+struct MemoryRow: View {
+    @ObservedObject var m: Studio
+    let slot: String
+
+    var body: some View {
+        let patch = m.device.memories[slot]
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            Text(slot).font(.system(.body, design: .monospaced)).frame(width: 36, alignment: .leading)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack {
+                    Text(patch?.name ?? "—")
+                    if let category = VE22Factory.sound(for: slot)?.category, patch?.origin == .factory {
+                        Text(category).font(.caption).foregroundColor(.secondary)
+                    }
+                    if patch?.origin == .user { Text("Written").font(.caption).foregroundColor(.green) }
+                    if slot.hasPrefix("P") { Text("Protected").font(.caption).foregroundColor(.secondary) }
+                }
+                Text(patch.map(summary) ?? "")
+                    .font(.caption).foregroundColor(.secondary)
+            }
+            Spacer()
+            Button(m.device.current == slot ? "Selected" : "Select") { m.device.select(slot); m.scheduleSave() }
+                .disabled(m.device.current == slot)
+        }
+    }
+
+    private func summary(_ patch: VE22Patch) -> String {
+        ["HARMONY", "EFFECT", "ECHO"].map { block in
+            "\(patch.value("\(block)/SW") == 1 ? "●" : "○") \(patch.choice("\(block)/TYPE"))"
+        }.joined(separator: "   ")
+    }
+}
+
+// MARK: - Discovery and updates
+
+struct LearnView: View {
+    @ObservedObject var m: Studio
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Hardware discovery").font(.title2.bold())
+            Text(m.stage)
+            HStack {
+                Button("Check connection and load catalog") { m.learn() }.disabled(m.running || m.checkingIdentity || m.observationStart != nil)
+                Button("Pause") { m.pause() }.disabled(!m.running)
+                Button("Open knowledge file") { m.revealKnowledge() }.disabled(m.knowledge.slots.isEmpty)
+                Button("Export session") { m.export() }
+            }
+            if m.running { ProgressView() }
+            Text("Documented menus: \(VE22Catalog.menu.count)  •  Documented parameters: \(VE22Catalog.all.count)  •  Memory slots: \(VE22Catalog.slots.count)")
+            Text("Identity replies: \(m.replies)  •  Verified parameter addresses: 0  •  Presets read from pedal: 0")
+            Text(m.knowledge.blocked).foregroundColor(.orange)
+            Text("Automatic MIDI monitoring").font(.headline)
+            Text("\(m.packetsReceived) incoming packets outside identity checks. Monitoring starts when the pedal connects.")
+            Text("To label an example, start a sample, change one memory on the pedal, and enter the transition it shows. Repeat the same transition to check for a matching message.")
+            TextField("Observed transition, e.g. U01 → U02", text: $m.observationLabel)
+            if m.observationStart == nil {
+                Button("Start labeled sample") { m.startMemoryObservation() }.disabled(m.checkingIdentity || !m.midiConnected)
+            } else {
+                Button("Finish labeled sample") { m.finishMemoryObservation() }
+            }
+            Text(m.observationResult)
+            Text("No preset changes or speculative hardware writes are sent. Discovery stops when no verified read method is available.").foregroundColor(.secondary)
+            Text(m.log.suffix(40).joined(separator: "\n")).font(.system(size: 11, design: .monospaced)).textSelection(.enabled)
+        }
+    }
+}
+
+struct UpdatesView: View {
+    @ObservedObject var m: Studio
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Software updates").font(.title2.bold())
+            Text("Installed version \(m.installedVersion)")
+            Text("Update channel: Stable • GitHub")
+            Button("Check for updates") { m.checkUpdate() }.disabled(m.checkingUpdate || m.installingUpdate)
+            Text(m.updateStatus)
+            if m.installingUpdate { ProgressView() }
+            if let release = m.release, release.installer != nil {
+                Text(release.notes)
+                Button("Download and Install") { m.installUpdate() }.disabled(m.installingUpdate)
+            }
+            Link("Official BOSS firmware and drivers", destination: URL(string: "https://www.boss.info/global/support/by_product/ve-22/updates_drivers/")!)
+        }
+    }
 }

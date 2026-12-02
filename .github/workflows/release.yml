@@ -2,7 +2,8 @@ name: Publish VE-22 Studio
 on:
   push:
     tags: ['v*']
-    branches: [main]
+    branches: [main, 'claude/**']
+  pull_request:
   workflow_dispatch:
 permissions:
   contents: write
@@ -11,6 +12,10 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+      - name: Run engine tests
+        run: |
+          xcrun swiftc Catalog.swift Factory.swift Engine.swift Tests/main.swift -o "$RUNNER_TEMP/ve22-tests"
+          "$RUNNER_TEMP/ve22-tests"
       - name: Build and verify universal macOS app
         run: |
           bash -n 'Build and Launch.command'
@@ -40,7 +45,7 @@ jobs:
           fi
           ARCHIVE="VE22-Studio-v${VERSION}.zip"
           chmod +x 'Build and Launch.command'
-          zip "$ARCHIVE" Studio.swift MIDI.c MIDI.h Pedal.jpg 'Build and Launch.command'
+          zip "$ARCHIVE" Catalog.swift Factory.swift Engine.swift Studio.swift MIDI.c MIDI.h Pedal.jpg 'Build and Launch.command'
           HASH=$(shasum -a 256 "$ARCHIVE" | cut -d ' ' -f 1)
           URL="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$ARCHIVE"
           APP_ARCHIVE="VE22-Studio-App-v${VERSION}.zip"

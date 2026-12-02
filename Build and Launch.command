@@ -13,11 +13,11 @@ fi
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp Pedal.jpg "$APP/Contents/Resources/"
 cat > "$APP/Contents/Info.plist" <<'PLIST'
-<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleExecutable</key><string>VE22Studio</string><key>CFBundleIdentifier</key><string>local.ve22studio</string><key>CFBundleName</key><string>VE22 Studio</string><key>CFBundlePackageType</key><string>APPL</string><key>CFBundleVersion</key><string>9</string><key>CFBundleShortVersionString</key><string>0.3.6</string><key>LSMinimumSystemVersion</key><string>12.0</string><key>NSHighResolutionCapable</key><true/></dict></plist>
+<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleExecutable</key><string>VE22Studio</string><key>CFBundleIdentifier</key><string>local.ve22studio</string><key>CFBundleName</key><string>VE22 Studio</string><key>CFBundlePackageType</key><string>APPL</string><key>CFBundleVersion</key><string>10</string><key>CFBundleShortVersionString</key><string>0.4.0</string><key>LSMinimumSystemVersion</key><string>12.0</string><key>NSHighResolutionCapable</key><true/></dict></plist>
 PLIST
 OBJ="$BUILD_DIR/MIDI.o"
 xcrun clang -c MIDI.c -o "$OBJ" -target "$ARCH-apple-macos12.0"
-xcrun swiftc -parse-as-library -import-objc-header MIDI.h Studio.swift "$OBJ" -framework CoreMIDI -framework CoreFoundation -target "${ARCH}-apple-macos12.0" -o "$APP/Contents/MacOS/VE22Studio"
+xcrun swiftc -parse-as-library -import-objc-header MIDI.h Catalog.swift Factory.swift Engine.swift Studio.swift "$OBJ" -framework CoreMIDI -framework CoreFoundation -target "${ARCH}-apple-macos12.0" -o "$APP/Contents/MacOS/VE22Studio"
 if [ "${1:-}" = --build-only ]; then exit 0; fi
 mkdir -p "$HOME/Applications"
 if [ -d "$DEST" ]; then

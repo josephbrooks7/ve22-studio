@@ -4,7 +4,9 @@ Experimental native macOS companion editor and USB/MIDI hardware discovery app f
 
 ## Current state
 
-The local v0.3 prototype supports a visual pedal preview, a local preset workspace, documentation-based menu and memory-slot inventory, and a hardware identity check using CoreMIDI. Its effect controls are **local previews only**. It does **not** yet read hardware presets, read arbitrary effect parameters, or write changes to the pedal.
+Version 0.4 models the whole pedal in software. It covers every documented menu and parameter, all 149 memories, and every knob, button, footswitch, CTL and EXP action, with a live screen. You can operate the pedal picture or a full control surface. Memories can be written, exchanged, initialized and factory reset, and patches can be imported and exported. It also includes a CoreMIDI hardware identity check. See the [device model](docs/DEVICE-MODEL.md).
+
+All of this runs **locally**. The app does **not** yet read presets or parameters from the pedal or send changes to it. Every control goes through one hardware bridge, which will send commands once they are verified on the pedal.
 
 ## Project goals
 
