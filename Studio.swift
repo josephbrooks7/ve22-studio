@@ -24,13 +24,21 @@ final class Studio: ObservableObject {
     @Published var page = "Pedal"
     @Published var details: [String:Double] = [:]
     @Published var types: [String:String] = [:]
-    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.3.4"
+    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.3.5"
     let updateURL = "https://github.com/josephbrooks7/ve22-studio/releases/latest/download/manifest.json"
     @Published var updateStatus = "No release feed configured"
     private var connectionMonitor: AnyCancellable?
     struct Knowledge: Codable { var menus: [String]; var slots: [String]; var identity: String?; var completed: Bool; var blocked: String; var priorRequests: Int }
     @Published var knowledge = Knowledge(menus: [], slots: [], identity: nil, completed: false, blocked: "Not started", priorRequests: 0)
     @Published var search = ""
+    @Published private(set) var memoryNames = UserDefaults.standard.dictionary(forKey: "VE22UserMemoryNames") as? [String: String] ?? [:]
+
+    func saveMemoryName(_ name: String, for slot: String) {
+        guard slot.hasPrefix("U") else { return }
+        let cleaned = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        memoryNames[slot] = cleaned.isEmpty ? nil : cleaned
+        UserDefaults.standard.set(memoryNames, forKey: "VE22UserMemoryNames")
+    }
     @Published var stage = "Ready"
     private var identityRequest: UUID?
     var checkingIdentity: Bool { identityRequest != nil }
@@ -384,6 +392,9 @@ struct OldContent:View {
 @main struct VE22App:App {var body:some Scene {WindowGroup{Dashboard()}}}
 struct Dashboard: View {
  @ObservedObject var m=Studio.shared
+ @State private var presetSearch = ""
+ @State private var namedSlot = ""
+ @State private var slotName = ""
  let pages=["Pedal","Harmony","Effect","Echo","Dynamics","Memory Setting","Presets","System","Learn Device","Updates"]
  var body: some View {
  VStack(alignment:.leading,spacing:12){
@@ -392,7 +403,7 @@ struct Dashboard: View {
  HStack(spacing:0){VStack(alignment:.leading,spacing:6){ForEach(pages,id:\.self){p in Button(action:{m.page=p}){Text(p).frame(maxWidth:.infinity,alignment:.leading).padding(9).background(m.page==p ? Color.accentColor.opacity(0.22):Color.clear).cornerRadius(6)}.buttonStyle(.plain)};Spacer()}.frame(width:145);Divider().padding(.horizontal,12)
  ScrollView{VStack(alignment:.leading,spacing:16){switch m.page {
  case "Pedal": Pedal(m:m).frame(maxWidth:800);HStack{Stepper("Local memory U\(m.memory)",value:$m.memory,in:1...99);Spacer();Button("Menu"){m.menu.toggle()}};if m.menu {ForEach(["Harmony","Effect","Echo","Dynamics","Memory Setting","System"],id:\.self){p in Button(p){m.page=p}}}
- case "Presets": Text("Local preset library").font(.title2.bold());TextField("Preset name",text:$m.name);Button("Save local preset"){m.save()};ForEach(m.presets){p in Button(p.name+" • U\(p.memory)"){m.load(p)}};Text("Hardware factory and user presets have not been retrieved.").foregroundColor(.secondary)
+ case "Presets": presetLibrary()
  case "Learn Device": learningView()
 
  case "Updates":
@@ -419,10 +430,79 @@ struct Dashboard: View {
  }
  memoryObservation()
  Group { Text("Menu catalog — documentation only").font(.headline);Text(m.knowledge.menus.joined(separator:"  •  ")).textSelection(.enabled)
- Text("Memory inventory — names and contents not retrieved").font(.headline);TextField("Filter memory slots",text:$m.search);LazyVGrid(columns:[GridItem(.adaptive(minimum:95))]){ForEach(m.knowledge.slots.filter{m.search.isEmpty || $0.localizedCaseInsensitiveContains(m.search)},id:\.self){slot in VStack{Text(slot).font(.headline);Text("Not read").font(.caption).foregroundColor(.secondary)}.frame(maxWidth:.infinity).padding(6).background(Color.gray.opacity(0.12)).cornerRadius(5)}}
+ Text("Memory inventory").font(.headline)
+ TextField("Search slot, name, or category", text: $m.search)
+ ForEach(VE22MemoryCatalog.slots.filter { matchesMemory($0, query: m.search) }, id: \.self) { slot in
+  memoryRow(slot)
+ }
  }
  Group { Link("Reference manual used for catalog",destination:URL(string:"https://manuals.plus/m/b21a113516f4b9dd5fb0ad9c3a4b5a8325aa7602eed1e8b98fd652e11b94bf60")!);Text("No preset changes or speculative hardware writes are sent. Discovery stops when no verified read method is available.").foregroundColor(.secondary);Text(m.log.suffix(40).joined(separator:"\n")).font(.system(size:11,design:.monospaced)).textSelection(.enabled) }
  }}
+ private func presetLibrary() -> some View {
+  VStack(alignment: .leading, spacing: 12) {
+   Text("Saved presets").font(.title2.bold())
+   TextField("Preset name", text: $m.name)
+   Button("Save local preset") { m.save() }
+   ForEach(m.presets) { preset in
+    Button("\(preset.name) • \(String(format: "U%02d", preset.memory))") { m.load(preset) }
+   }
+   Divider()
+   Text("Memory catalog").font(.title2.bold())
+   Text("Factory names come from the BOSS sound list. Preset settings have not been read from your pedal.")
+    .foregroundColor(.secondary)
+   TextField("Search slot, name, or category", text: $presetSearch)
+   if !namedSlot.isEmpty {
+    HStack {
+     Text(namedSlot)
+     TextField("Local name (blank clears it)", text: $slotName)
+      .onSubmit { saveSlotName() }
+     Button("Save name") { saveSlotName() }
+     Button("Cancel") { namedSlot = "" }
+    }
+   }
+   LazyVStack(alignment: .leading, spacing: 8) {
+    ForEach(VE22MemoryCatalog.slots.filter { matchesMemory($0, query: presetSearch) }, id: \.self) { slot in
+     HStack {
+      memoryRow(slot)
+      Spacer()
+      if slot.hasPrefix("U") {
+       Button("Edit local name") {
+        namedSlot = slot
+        slotName = m.memoryNames[slot] ?? ""
+       }
+      }
+     }
+    }
+   }
+  }
+ }
+
+ private func saveSlotName() {
+  m.saveMemoryName(slotName, for: namedSlot)
+  namedSlot = ""
+ }
+
+ private func matchesMemory(_ slot: String, query: String) -> Bool {
+  let terms = query.trimmingCharacters(in: .whitespacesAndNewlines)
+  let reference = VE22MemoryCatalog.factory[slot]
+  return terms.isEmpty || [slot, m.memoryNames[slot] ?? "", reference?.name ?? "", reference?.category ?? ""]
+   .contains { $0.localizedCaseInsensitiveContains(terms) }
+ }
+
+ private func memoryRow(_ slot: String) -> some View {
+  let reference = VE22MemoryCatalog.factory[slot]
+  let name = m.memoryNames[slot] ?? reference?.name ?? "Name unavailable"
+  return HStack(alignment: .firstTextBaseline, spacing: 12) {
+   Text(slot).font(.system(.body, design: .monospaced)).frame(width: 36, alignment: .leading)
+   Text(name)
+   if m.memoryNames[slot] != nil {
+    Text("Local name").font(.caption).foregroundColor(.secondary)
+   } else if let reference = reference {
+    Text("\(reference.category) • Factory name").font(.caption).foregroundColor(.secondary)
+   }
+  }
+ }
+
  func memoryObservation() -> some View {
   VStack(alignment: .leading, spacing: 8) {
    Text("Automatic MIDI monitoring").font(.headline)
@@ -628,4 +708,61 @@ private enum VE22Controls {
  static let reverb: [Field] = [.number("Reverb time", 0.1...10, step: 0.1, unit: "s"),
                                .number("Reverb pre-delay", 0...500, unit: "ms"),
                                .number("Density", 0...10), .number("Reverb level")]
+}
+
+private enum VE22MemoryCatalog {
+ static let slots = (1...99).map { String(format: "U%02d", $0) } + (1...50).map { String(format: "P%02d", $0) }
+ // BOSS VE-22 Parameter Guide, Sound list, p. 15. Only slot/name pairs explicitly listed there.
+ static let factory: [String: (category: String, name: String)] = [
+  "U01": ("HARMONY", "↓4 HARMONY"),
+  "U02": ("HARMONY", "↑3, ↓4 HARMONY"),
+  "U03": ("HARMONY", "TRIPLE VOICE"),
+  "U04": ("ECHO", "CATHEDRAL"),
+  "U05": ("ECHO", "HAZY WRAPPED"),
+  "U06": ("MUSIC", "UK GARAGE"),
+  "U07": ("MUSIC", "HYPER POP"),
+  "U08": ("EFFECT", "FLANGER"),
+  "U09": ("EFFECT", "DIST+FLANGER"),
+  "U10": ("SFX", "ROBOT"),
+  "U11": ("SFX", "RING MOD"),
+  "U12": ("SFX", "HAUNTED"),
+  "U13": ("HARMONY", "↑3 HARMONY"),
+  "U14": ("HARMONY", "↓6, ↓4 HARMONY"),
+  "U15": ("HARMONY", "↑3, ↑5 HARMONY"),
+  "U16": ("HARMONY", "↑3, ↑5 ELECTRIC"),
+  "U17": ("HARMONY", "DOUBLE VOICE"),
+  "U18": ("HARMONY", "6 VOICE"),
+  "U19": ("HARMONY", "↓4 + DOUBLE"),
+  "U20": ("HARMONY", "↑3 + DOUBLE"),
+  "U21": ("ECHO", "ROCK"),
+  "U22": ("ECHO", "POP"),
+  "U23": ("ECHO", "BALLAD"),
+  "U24": ("ECHO", "OLDIES"),
+  "U25": ("ECHO", "ROOM"),
+  "U26": ("ECHO", "HALL"),
+  "U27": ("ECHO", "ARENA"),
+  "U28": ("ECHO", "SNOWY"),
+  "U29": ("ECHO", "CAVE"),
+  "U30": ("MUSIC", "HIP HOP"),
+  "U31": ("MUSIC", "BEAT BOX"),
+  "U32": ("MUSIC", "RAP"),
+  "U33": ("MUSIC", "TRAP"),
+  "U34": ("MUSIC", "DIGICORE"),
+  "U35": ("EFFECT", "LIGHT ENHANCE"),
+  "U36": ("EFFECT", "BRIGHT ENHANCE"),
+  "U37": ("EFFECT", "VIBRATO"),
+  "U38": ("EFFECT", "CHORUS"),
+  "U39": ("EFFECT", "PHASER"),
+  "U40": ("EFFECT", "DISTORTION"),
+  "U41": ("EFFECT", "PITCH CORRECT"),
+  "U42": ("EFFECT", "CHROMATIC"),
+  "U43": ("INSTRUMENT", "HARMONICA"),
+  "U44": ("INSTRUMENT", "HORN SOLO"),
+  "U45": ("INSTRUMENT", "HORN SOLO 2"),
+  "U46": ("SFX", "RADIO"),
+  "U47": ("SFX", "LO-FI"),
+  "U48": ("SFX", "SLICER"),
+  "U49": ("SFX", "HIGH to LOW"),
+  "U50": ("SFX", "LOW to HIGH")
+ ]
 }
