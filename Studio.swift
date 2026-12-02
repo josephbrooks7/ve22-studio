@@ -24,17 +24,17 @@ final class Studio: ObservableObject {
     @Published var page = "Pedal"
     @Published var details: [String:Double] = [:]
     @Published var types: [String:String] = [:]
-    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.3.3"
+    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.3.4"
     let updateURL = "https://github.com/josephbrooks7/ve22-studio/releases/latest/download/manifest.json"
     @Published var updateStatus = "No release feed configured"
-    private var timer: AnyCancellable?
+    private var connectionMonitor: AnyCancellable?
     struct Knowledge: Codable { var menus: [String]; var slots: [String]; var identity: String?; var completed: Bool; var blocked: String; var priorRequests: Int }
     @Published var knowledge = Knowledge(menus: [], slots: [], identity: nil, completed: false, blocked: "Not started", priorRequests: 0)
     @Published var search = ""
     @Published var stage = "Ready"
     private var identityRequest: UUID?
     var checkingIdentity: Bool { identityRequest != nil }
-    private var midiConnected = false
+    private(set) var midiConnected = false
     private var identityFrame: [UInt8] = []
     func persistKnowledge(){ do { try JSONEncoder().encode(knowledge).write(to:folder.appendingPathComponent("knowledge-v03.json"),options:.atomic) } catch {record("Knowledge save failed: \(error.localizedDescription)")} }
     func restoreKnowledge(){if let data=try? Data(contentsOf:folder.appendingPathComponent("knowledge-v03.json")),let k=try? JSONDecoder().decode(Knowledge.self,from:data){knowledge=k}}
@@ -50,6 +50,32 @@ final class Studio: ObservableObject {
 
     func record(_ s:String){let line = "\(ISO8601DateFormatter().string(from: Date()))  \(s)"; log.append(line); let url=folder.appendingPathComponent("discovery-history.txt"); if !FileManager.default.fileExists(atPath:url.path){FileManager.default.createFile(atPath:url.path,contents:nil)}; if let f=try? FileHandle(forWritingTo:url){f.seekToEndOfFile();f.write(Data((line+"\n").utf8));f.closeFile()}}
     func learn(){guard !running, identityRequest == nil, observationStart == nil else{return};running=true;stage="Loading documented device catalog";knowledge.menus=["MIC","DYNAMICS","HARMONY","EFFECT","ECHO","MEMORY SETTING","MEMORY WRITE","MEMORY ORDER","MEMORY INITIALIZE","MEMORY PEDAL","MANUAL PEDAL","CTL 1,2/EXP","ASSIGN","EXP HOLD","OUTPUT","LOOP","MEMORY EXTENT","DISPLAY","USB","INFO","FACTORY RESET"];knowledge.slots=(1...50).map{String(format:"P%02d",$0)}+(1...99).map{String(format:"U%02d",$0)};knowledge.priorRequests=26;knowledge.completed=false;knowledge.blocked="Checking connection";persistKnowledge();record("Catalog imported. 26 distinct previous speculative requests excluded; no verified new read commands.");stage="Verifying hardware identity";identify()}
+    func startConnectionMonitor() {
+        guard connectionMonitor == nil else { return }
+        restoreKnowledge()
+        pollConnection()
+        connectionMonitor = Timer.publish(every: 5, on: .main, in: .common).autoconnect().sink { [weak self] _ in
+            self?.pollConnection()
+        }
+    }
+
+    private func pollConnection() {
+        let endpoints = ve_endpoint_state()
+        if midiConnected && endpoints != 2 {
+            ve_close()
+            midiConnected = false
+            identityRequest = nil
+            identityFrame.removeAll()
+            if running { finishLearning("VE-22 disconnected.") }
+            observationStart = nil
+            samplePackets.removeAll()
+            status = "Waiting for VE-22 USB MIDI"
+            record(status)
+        }
+        if !midiConnected && endpoints == 1 { connect() }
+        if !midiConnected && status == "Disconnected" { status = "Waiting for VE-22 USB MIDI" }
+    }
+
     func pause() {
         identityRequest = nil
         identityFrame.removeAll()
@@ -199,7 +225,10 @@ final class Studio: ObservableObject {
         midiConnected = result == 0
         status = midiConnected ? "MIDI connected" : "VE-22 MIDI unavailable (\(result))"
         record(status)
-        if midiConnected { identify() }
+        if midiConnected {
+            record("Automatic passive MIDI monitoring started")
+            learn()
+        }
     }
 
     func identify() {
@@ -228,9 +257,35 @@ final class Studio: ObservableObject {
     @Published var observationLabel = ""
     @Published var observationStart: Int?
     @Published var observationResult = ""
-    private var packetsReceived = 0
+    @Published var packetsReceived = 0
+    private var samplePackets: [String] = []
+    private var evidenceURL: URL { folder.appendingPathComponent("memory-observations.json") }
+
+    private struct MemoryObservation: Codable {
+        let label: String
+        let packet: String
+        let date: Date
+    }
+
+    private func saveObservation(label: String, packet: String) {
+        do {
+            var observations: [MemoryObservation] = []
+            if FileManager.default.fileExists(atPath: evidenceURL.path) {
+                observations = try JSONDecoder().decode([MemoryObservation].self, from: Data(contentsOf: evidenceURL))
+            }
+            observations.append(MemoryObservation(label: label, packet: packet, date: Date()))
+            try JSONEncoder().encode(observations).write(to: evidenceURL, options: .atomic)
+            let matching = observations.filter { $0.label == label && $0.packet == packet }.count
+            if matching >= 2 {
+                observationResult += " Same packet seen in \(matching) labeled examples."
+            }
+        } catch {
+            record("Could not save observation: \(error.localizedDescription)")
+        }
+    }
 
     func startMemoryObservation() {
+        samplePackets.removeAll()
         observationStart = packetsReceived
         observationResult = ""
         record("Passive memory observation started")
@@ -241,12 +296,21 @@ final class Studio: ObservableObject {
         let packets = packetsReceived - start
         let label = observationLabel.trimmingCharacters(in: .whitespacesAndNewlines)
         observationResult = "\(packets) incoming MIDI packet(s). Active memory unverified."
+        if !label.isEmpty, packets == 1, let packet = samplePackets.first {
+            saveObservation(label: label, packet: packet)
+        }
         record("Passive observation \(label): \(observationResult)")
+        samplePackets.removeAll()
         observationStart = nil
     }
 
     private func receiveIdentityPacket(_ packet: String) {
-        packetsReceived += 1
+        let bytes = packet.split(separator: " ").dropFirst().compactMap { UInt8($0, radix: 16) }
+        guard bytes.contains(where: { $0 < 0xF8 }) else { return }
+        if identityRequest == nil {
+            packetsReceived += 1
+            if observationStart != nil && samplePackets.isEmpty { samplePackets.append(packet) }
+        }
         record(packet)
         guard identityRequest != nil else { return }
         for token in packet.split(separator: " ").dropFirst() {
@@ -347,7 +411,7 @@ struct Dashboard: View {
  default: editor(m.page)
  };Spacer(minLength:12)}.frame(maxWidth:.infinity,alignment:.leading).padding(4)}
  }
- }.padding(20).frame(minWidth:900,minHeight:650).onAppear{m.restoreKnowledge();if m.status=="Disconnected"{m.connect()};if !m.updateURL.isEmpty{m.checkUpdate()}}
+ }.padding(20).frame(minWidth:900,minHeight:650).onAppear{m.startConnectionMonitor();if !m.updateURL.isEmpty{m.checkUpdate()}}
  }
  func learningView()->some View { VStack(alignment:.leading,spacing:12){
  Group { Text("Hardware discovery").font(.title2.bold());Text(m.stage);HStack{Button("Check connection and load catalog"){m.learn()}.disabled(m.running || m.checkingIdentity || m.observationStart != nil);Button("Pause"){m.pause()}.disabled(!m.running);Button("Open knowledge file"){m.revealKnowledge()}.disabled(m.knowledge.slots.isEmpty);Button("Export session"){m.export()}}
@@ -361,14 +425,16 @@ struct Dashboard: View {
  }}
  func memoryObservation() -> some View {
   VStack(alignment: .leading, spacing: 8) {
-   Text("Observe a physical memory change").font(.headline)
-   Text("Start capture, change memories on the pedal, and enter the slot shown on its screen. Repeat in the opposite direction and export the session to compare the two captures.")
+   Text("Automatic MIDI monitoring").font(.headline)
+   Text("\(m.packetsReceived) incoming packets outside identity checks. Monitoring starts when the pedal connects.")
+   Text("Label an example").font(.headline)
+   Text("To label an example, start a sample, change one memory, and enter the transition shown on the pedal. Repeat the same transition to check for a matching message.")
    TextField("Observed transition, e.g. U01 → U02", text: $m.observationLabel)
    if m.observationStart == nil {
-    Button("Start passive capture") { m.startMemoryObservation() }
-     .disabled(m.checkingIdentity || m.status == "Disconnected")
+    Button("Start labeled sample") { m.startMemoryObservation() }
+     .disabled(m.checkingIdentity || !m.midiConnected)
    } else {
-    Button("Finish capture") { m.finishMemoryObservation() }
+    Button("Finish labeled sample") { m.finishMemoryObservation() }
    }
    Text(m.observationResult)
   }
