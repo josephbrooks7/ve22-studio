@@ -1,0 +1,24 @@
+# macOS and Swift build artifacts
+.DS_Store
+.build/
+DerivedData/
+*.dSYM/
+*.app/
+*.ipa
+*.xcarchive
+*.xcuserdata/
+*.xcuserstate
+.swiftpm/
+# Local data and diagnostics
+presets.json
+knowledge-v*.json
+discovery-history.txt
+diagnostic-*.txt
+session-*.txt
+probe-v*.txt
+.env
+.env.*
+*.p12
+*.p8
+*.mobileprovision
+*.key
