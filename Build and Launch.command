@@ -17,7 +17,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 PLIST
 OBJ="$BUILD_DIR/MIDI.o"
 xcrun clang -c MIDI.c -o "$OBJ" -target "$ARCH-apple-macos12.0"
-xcrun swiftc -parse-as-library -import-objc-header MIDI.h Studio.swift "$OBJ" -framework CoreMIDI -framework CoreFoundation -target "$(uname -m)-apple-macosx12.0" -o "$APP/Contents/MacOS/VE22Studio"
+xcrun swiftc -parse-as-library -import-objc-header MIDI.h Studio.swift "$OBJ" -framework CoreMIDI -framework CoreFoundation -target "${ARCH}-apple-macos12.0" -o "$APP/Contents/MacOS/VE22Studio"
 if [ "${1:-}" = --build-only ]; then exit 0; fi
 mkdir -p "$HOME/Applications"
 if [ -d "$DEST" ]; then
