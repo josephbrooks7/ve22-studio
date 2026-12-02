@@ -22,6 +22,7 @@ final class Studio: ObservableObject {
     @Published var page = "Pedal"
     @Published var details: [String:Double] = [:]
     @Published var types: [String:String] = [:]
+    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.3.1"
     let updateURL = "https://github.com/josephbrooks7/ve22-studio/releases/latest/download/manifest.json"
     @Published var updateStatus = "No release feed configured"
     private var timer: AnyCancellable?
@@ -57,7 +58,7 @@ final class Studio: ObservableObject {
         persistKnowledge()
         record(stage)
     }
-    func checkUpdate(){guard let url=URL(string:updateURL),url.scheme=="https" else{updateStatus="Enter an HTTPS release manifest URL";return};updateStatus="Checking…";URLSession.shared.dataTask(with:url){data,_,error in DispatchQueue.main.async{guard let data=data,let release=try? JSONDecoder().decode(Release.self,from:data),let link=URL(string:release.url),link.scheme=="https" else{self.updateStatus=error?.localizedDescription ?? "Invalid release manifest";return};self.release=release;self.updateStatus=release.version.compare("0.3.0",options:.numeric) == .orderedDescending ? "Update available: \(release.version)" : "No newer release"}}.resume()}
+    func checkUpdate(){guard let url=URL(string:updateURL),url.scheme=="https" else{updateStatus="Enter an HTTPS release manifest URL";return};updateStatus="Checking…";URLSession.shared.dataTask(with:url){data,_,error in DispatchQueue.main.async{guard let data=data,let release=try? JSONDecoder().decode(Release.self,from:data),let link=URL(string:release.url),link.scheme=="https" else{self.updateStatus=error?.localizedDescription ?? "Invalid release manifest";return};self.release=release;self.updateStatus=release.version.compare(self.installedVersion,options:.numeric) == .orderedDescending ? "Update available: \(release.version)" : "No newer release"}}.resume()}
     struct Release: Codable {let version:String;let url:String;let notes:String}
     @Published var release:Release?
 
@@ -182,7 +183,7 @@ struct Dashboard: View {
  case "Presets": Text("Local preset library").font(.title2.bold());TextField("Preset name",text:$m.name);Button("Save local preset"){m.save()};ForEach(m.presets){p in Button(p.name+" • U\(p.memory)"){m.load(p)}};Text("Hardware factory and user presets have not been retrieved.").foregroundColor(.secondary)
  case "Learn Device": learningView()
 
- case "Updates": Text("Software updates").font(.title2.bold());Text("Installed version 0.3.0");Text("Update channel: Stable • GitHub");Button("Check for updates"){m.checkUpdate()};Text(m.updateStatus);if let r=m.release {Text(r.notes);Button("Open release download"){if let u=URL(string:r.url),u.scheme=="https"{NSWorkspace.shared.open(u)}}};Text("Downloads require manual installation; automatic installation is not enabled.").foregroundColor(.secondary);Link("Official BOSS firmware and drivers",destination:URL(string:"https://www.boss.info/global/support/by_product/ve-22/updates_drivers/")!)
+ case "Updates": Text("Software updates").font(.title2.bold());Text("Installed version \(m.installedVersion)");Text("Update channel: Stable • GitHub");Button("Check for updates"){m.checkUpdate()};Text(m.updateStatus);if let r=m.release {Text(r.notes);Button("Open release download"){if let u=URL(string:r.url),u.scheme=="https"{NSWorkspace.shared.open(u)}}};Text("Downloads require manual installation; automatic installation is not enabled.").foregroundColor(.secondary);Link("Official BOSS firmware and drivers",destination:URL(string:"https://www.boss.info/global/support/by_product/ve-22/updates_drivers/")!)
  case "System": Text("System • local planning").font(.title2.bold());parameter("Phones / Line",$m.values[0]);Text("USB and footswitch hardware settings are not readable yet.")
  default: editor(m.page)
  };Spacer(minLength:12)}.frame(maxWidth:.infinity,alignment:.leading).padding(4)}
