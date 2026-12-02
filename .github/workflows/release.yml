@@ -22,6 +22,7 @@ jobs:
           xcrun clang -c MIDI.c -o /tmp/ve22-midi.o -target x86_64-apple-macos12.0
           xcrun swiftc -parse-as-library -import-objc-header MIDI.h Studio.swift /tmp/ve22-midi.o -framework CoreMIDI -framework CoreFoundation -target x86_64-apple-macosx12.0 -o /tmp/VE22Studio
       - name: Package and publish tagged release
+        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
