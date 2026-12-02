@@ -2,6 +2,8 @@ import SwiftUI
 import AppKit
 import Combine
 import Foundation
+import CryptoKit
+import Darwin
 
 final class Studio: ObservableObject {
     static let shared = Studio()
@@ -22,7 +24,7 @@ final class Studio: ObservableObject {
     @Published var page = "Pedal"
     @Published var details: [String:Double] = [:]
     @Published var types: [String:String] = [:]
-    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.3.1"
+    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.3.2"
     let updateURL = "https://github.com/josephbrooks7/ve22-studio/releases/latest/download/manifest.json"
     @Published var updateStatus = "No release feed configured"
     private var timer: AnyCancellable?
@@ -58,9 +60,134 @@ final class Studio: ObservableObject {
         persistKnowledge()
         record(stage)
     }
-    func checkUpdate(){guard let url=URL(string:updateURL),url.scheme=="https" else{updateStatus="Enter an HTTPS release manifest URL";return};updateStatus="Checking…";URLSession.shared.dataTask(with:url){data,_,error in DispatchQueue.main.async{guard let data=data,let release=try? JSONDecoder().decode(Release.self,from:data),let link=URL(string:release.url),link.scheme=="https" else{self.updateStatus=error?.localizedDescription ?? "Invalid release manifest";return};self.release=release;self.updateStatus=release.version.compare(self.installedVersion,options:.numeric) == .orderedDescending ? "Update available: \(release.version)" : "No newer release"}}.resume()}
-    struct Release: Codable {let version:String;let url:String;let notes:String}
-    @Published var release:Release?
+    @Published var checkingUpdate = false
+    @Published var installingUpdate = false
+    @Published var release: Release?
+
+    struct Release: Decodable {
+        let version: String
+        let notes: String
+        let appURL: String?
+        let appSHA256: String?
+
+        var installer: (URL, String)? {
+            guard version.range(of: #"^[0-9]+\.[0-9]+\.[0-9]+$"#, options: .regularExpression) != nil,
+                  let hash = appSHA256?.lowercased(),
+                  hash.range(of: #"^[0-9a-f]{64}$"#, options: .regularExpression) != nil,
+                  let url = URL(string: "https://github.com/josephbrooks7/ve22-studio/releases/download/v\(version)/VE22-Studio-App-v\(version).zip"),
+                  url.absoluteString == appURL else { return nil }
+            return (url, hash)
+        }
+    }
+
+    func checkUpdate() {
+        guard !checkingUpdate, !installingUpdate, let url = URL(string: updateURL) else { return }
+        checkingUpdate = true
+        release = nil
+        updateStatus = "Checking for updates…"
+        URLSession.shared.dataTask(with: URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)) { data, response, error in
+            DispatchQueue.main.async {
+                self.checkingUpdate = false
+                guard (response as? HTTPURLResponse)?.statusCode == 200, let data = data,
+                      let candidate = try? JSONDecoder().decode(Release.self, from: data) else {
+                    self.updateStatus = error?.localizedDescription ?? "Could not read the update feed."
+                    return
+                }
+                guard candidate.version.compare(self.installedVersion, options: .numeric) == .orderedDescending else {
+                    self.updateStatus = "You're up to date."
+                    return
+                }
+                self.release = candidate
+                self.updateStatus = candidate.installer == nil
+                    ? "Version \(candidate.version) has no in-app installer."
+                    : "Update available: \(candidate.version)"
+            }
+        }.resume()
+    }
+
+    func installUpdate() {
+        guard !installingUpdate, let release = release, let (url, hash) = release.installer else { return }
+        let installedApp = Bundle.main.bundleURL
+        installingUpdate = true
+        updateStatus = "Downloading \(release.version)…"
+        URLSession.shared.downloadTask(with: url) { file, response, error in
+            do {
+                if let error = error { throw error }
+                guard (response as? HTTPURLResponse)?.statusCode == 200, let file = file else {
+                    throw UpdateError("The release download failed.")
+                }
+                DispatchQueue.main.async { self.updateStatus = "Verifying and installing…" }
+                try Self.replaceApp(at: installedApp, withArchive: file, version: release.version, hash: hash)
+                DispatchQueue.main.async {
+                    self.release = nil
+                    self.updateStatus = "Installed \(release.version). Restarting…"
+                    let configuration = NSWorkspace.OpenConfiguration()
+                    configuration.createsNewApplicationInstance = true
+                    NSWorkspace.shared.openApplication(at: installedApp, configuration: configuration) { app, _ in
+                        DispatchQueue.main.async {
+                            if app != nil {
+                                NSApplication.shared.terminate(nil)
+                            } else {
+                                self.installingUpdate = false
+                                self.updateStatus = "Installed \(release.version). Quit and reopen VE-22 Studio."
+                            }
+                        }
+                    }
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self.installingUpdate = false
+                    self.updateStatus = "Update failed: \(error.localizedDescription)"
+                }
+            }
+        }.resume()
+    }
+
+    private struct UpdateError: LocalizedError {
+        let message: String
+        init(_ message: String) { self.message = message }
+        var errorDescription: String? { message }
+    }
+
+    private static func replaceApp(at installedApp: URL, withArchive archive: URL, version: String, hash: String) throws {
+        let files = FileManager.default
+        let data = try Data(contentsOf: archive, options: .mappedIfSafe)
+        let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        guard digest == hash else { throw UpdateError("The download checksum did not match.") }
+
+        let parent = installedApp.deletingLastPathComponent()
+        let staging = parent.appendingPathComponent(".ve22-update-\(UUID().uuidString)", isDirectory: true)
+        try files.createDirectory(at: staging, withIntermediateDirectories: false)
+        defer { try? files.removeItem(at: staging) }
+        let unpack = Process()
+        unpack.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+        unpack.arguments = ["-x", "-k", archive.path, staging.path]
+        try unpack.run()
+        unpack.waitUntilExit()
+        guard unpack.terminationStatus == 0 else { throw UpdateError("The app archive could not be extracted.") }
+
+        let stagedApp = staging.appendingPathComponent("VE22 Studio.app", isDirectory: true)
+        guard let bundle = Bundle(url: stagedApp),
+              bundle.bundleIdentifier == Bundle.main.bundleIdentifier,
+              bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String == version,
+              let executable = bundle.executableURL, files.isExecutableFile(atPath: executable.path) else {
+            throw UpdateError("The archive did not contain the expected VE-22 Studio app.")
+        }
+
+        let backup = parent.appendingPathComponent("VE22 Studio previous \(UUID().uuidString).app", isDirectory: true)
+        try files.moveItem(at: stagedApp, to: backup)
+        // Exchange the two bundles atomically. The running app becomes the backup.
+        let result = installedApp.path.withCString { current in
+            backup.path.withCString { replacement in
+                renameatx_np(AT_FDCWD, current, AT_FDCWD, replacement, UInt32(RENAME_SWAP))
+            }
+        }
+        guard result == 0 else {
+            let reason = String(cString: strerror(errno))
+            try? files.removeItem(at: backup)
+            throw UpdateError("The installed app could not be replaced (\(reason)).")
+        }
+    }
 
     func connect() {
         guard identityRequest == nil else { return }
@@ -175,7 +302,7 @@ struct Dashboard: View {
  let pages=["Pedal","Harmony","Effect","Echo","Dynamics","Presets","System","Learn Device","Updates"]
  var body: some View {
  VStack(alignment:.leading,spacing:12){
- HStack{Text("VE-22 STUDIO").font(.title.bold());Text("0.3").foregroundColor(.secondary);Spacer();Text(m.status).foregroundColor(.green);Button("Reconnect"){m.connect()}}
+ HStack{Text("VE-22 STUDIO").font(.title.bold());Text(m.installedVersion).foregroundColor(.secondary);Spacer();Text(m.status).foregroundColor(.green);Button("Reconnect"){m.connect()}}
  Text("LOCAL PREVIEW — no effect or preset changes are sent to hardware").font(.caption.bold()).foregroundColor(.orange)
  HStack(spacing:0){VStack(alignment:.leading,spacing:6){ForEach(pages,id:\.self){p in Button(action:{m.page=p}){Text(p).frame(maxWidth:.infinity,alignment:.leading).padding(9).background(m.page==p ? Color.accentColor.opacity(0.22):Color.clear).cornerRadius(6)}.buttonStyle(.plain)};Spacer()}.frame(width:145);Divider().padding(.horizontal,12)
  ScrollView{VStack(alignment:.leading,spacing:16){switch m.page {
@@ -183,7 +310,18 @@ struct Dashboard: View {
  case "Presets": Text("Local preset library").font(.title2.bold());TextField("Preset name",text:$m.name);Button("Save local preset"){m.save()};ForEach(m.presets){p in Button(p.name+" • U\(p.memory)"){m.load(p)}};Text("Hardware factory and user presets have not been retrieved.").foregroundColor(.secondary)
  case "Learn Device": learningView()
 
- case "Updates": Text("Software updates").font(.title2.bold());Text("Installed version \(m.installedVersion)");Text("Update channel: Stable • GitHub");Button("Check for updates"){m.checkUpdate()};Text(m.updateStatus);if let r=m.release {Text(r.notes);Button("Open release download"){if let u=URL(string:r.url),u.scheme=="https"{NSWorkspace.shared.open(u)}}};Text("Downloads require manual installation; automatic installation is not enabled.").foregroundColor(.secondary);Link("Official BOSS firmware and drivers",destination:URL(string:"https://www.boss.info/global/support/by_product/ve-22/updates_drivers/")!)
+ case "Updates":
+  Text("Software updates").font(.title2.bold())
+  Text("Installed version \(m.installedVersion)")
+  Text("Update channel: Stable • GitHub")
+  Button("Check for updates") { m.checkUpdate() }.disabled(m.checkingUpdate || m.installingUpdate)
+  Text(m.updateStatus)
+  if m.installingUpdate { ProgressView() }
+  if let release = m.release, release.installer != nil {
+   Text(release.notes)
+   Button("Download and Install") { m.installUpdate() }.disabled(m.installingUpdate)
+  }
+  Link("Official BOSS firmware and drivers",destination:URL(string:"https://www.boss.info/global/support/by_product/ve-22/updates_drivers/")!)
  case "System": Text("System • local planning").font(.title2.bold());parameter("Phones / Line",$m.values[0]);Text("USB and footswitch hardware settings are not readable yet.")
  default: editor(m.page)
  };Spacer(minLength:12)}.frame(maxWidth:.infinity,alignment:.leading).padding(4)}
