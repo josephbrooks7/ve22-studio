@@ -24,7 +24,7 @@ final class Studio: ObservableObject {
     @Published var page = "Pedal"
     @Published var details: [String:Double] = [:]
     @Published var types: [String:String] = [:]
-    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.3.5"
+    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.3.6"
     let updateURL = "https://github.com/josephbrooks7/ve22-studio/releases/latest/download/manifest.json"
     @Published var updateStatus = "No release feed configured"
     private var connectionMonitor: AnyCancellable?
@@ -492,13 +492,18 @@ struct Dashboard: View {
  private func memoryRow(_ slot: String) -> some View {
   let reference = VE22MemoryCatalog.factory[slot]
   let name = m.memoryNames[slot] ?? reference?.name ?? "Name unavailable"
-  return HStack(alignment: .firstTextBaseline, spacing: 12) {
-   Text(slot).font(.system(.body, design: .monospaced)).frame(width: 36, alignment: .leading)
-   Text(name)
-   if m.memoryNames[slot] != nil {
-    Text("Local name").font(.caption).foregroundColor(.secondary)
-   } else if let reference = reference {
-    Text("\(reference.category) • Factory name").font(.caption).foregroundColor(.secondary)
+  return VStack(alignment: .leading, spacing: 3) {
+   HStack(alignment: .firstTextBaseline, spacing: 12) {
+    Text(slot).font(.system(.body, design: .monospaced)).frame(width: 36, alignment: .leading)
+    Text(name)
+    if m.memoryNames[slot] != nil {
+     Text("Local name").font(.caption).foregroundColor(.secondary)
+    } else if let reference = reference {
+     Text("\(reference.category) • BOSS factory name").font(.caption).foregroundColor(.secondary)
+    }
+   }
+   if let summary = VE22MemoryCatalog.photoSummary[slot] {
+    Text(summary).font(.caption).foregroundColor(.secondary).padding(.leading, 48)
    }
   }
  }
@@ -713,7 +718,7 @@ private enum VE22Controls {
 private enum VE22MemoryCatalog {
  static let slots = (1...99).map { String(format: "U%02d", $0) } + (1...50).map { String(format: "P%02d", $0) }
  // BOSS VE-22 Parameter Guide, Sound list, p. 15. Only slot/name pairs explicitly listed there.
- static let factory: [String: (category: String, name: String)] = [
+ static let publishedUserFactory: [String: (category: String, name: String)] = [
   "U01": ("HARMONY", "↓4 HARMONY"),
   "U02": ("HARMONY", "↑3, ↓4 HARMONY"),
   "U03": ("HARMONY", "TRIPLE VOICE"),
@@ -764,5 +769,26 @@ private enum VE22MemoryCatalog {
   "U48": ("SFX", "SLICER"),
   "U49": ("SFX", "HIGH to LOW"),
   "U50": ("SFX", "LOW to HIGH")
+ ]
+
+ // The BOSS sound-list note maps preset memories P01–P50 to the factory
+ // sounds listed for U01–U50. The supplied pedal photos confirm P01–P04.
+ static let factory: [String: (category: String, name: String)] = {
+  var result = publishedUserFactory
+  for number in 1...50 {
+   let user = String(format: "U%02d", number)
+   let preset = String(format: "P%02d", number)
+   result[preset] = publishedUserFactory[user]
+  }
+  return result
+ }()
+
+ // Settings visible on the play screens in the supplied P01–P04 photos.
+ // These are summary-screen values, not complete preset dumps.
+ static let photoSummary: [String: String] = [
+  "P01": "↓4 • Key C/Am  |  Chorus depth 25  |  Hall level 50",
+  "P02": "↑3, ↓4 • Key C/Am  |  Chorus depth 25  |  Hall level 50",
+  "P03": "Triple • Voice 1 depth Light  |  Chorus depth 25  |  Hall level 50",
+  "P04": "↓4 • Key C/Am  |  Chorus depth 25  |  DL+Hall level 50"
  ]
 }
