@@ -32,3 +32,11 @@ Use the user-supplied Roland VE-22 Reference Manual, English revision 02 (VE-22_
 - pp. 13–17: pedal assignments and memory/system preferences; reproduce conditional controls.
 - pp. 18–30: assignment, output, loop, display, USB, information and signal routing sections require detailed extraction before implementation.
 - Obtain the separate official Parameter Guide for complete effect-specific ranges. Do not infer undocumented USB commands from UI behavior or claim hardware verification from the manual.
+
+## v0.3.3 local control map and active-memory observation
+
+The Harmony, Effect, Echo, Dynamics, Memory Setting and System editors use documented types and parameter ranges from the BOSS VE-22 Parameter Guide and Reference Manual. The local map does not yet cover every filter frequency, tempo subdivision, or hardware menu action.
+
+The public BOSS manuals describe the controls and USB audio setup, but do not provide the MIDI message or address for reading active memory. Learn Device can capture incoming USB MIDI passively while the operator changes the memory on the pedal. Record the visible slot transitions in both directions. The resulting packets are observations, and only a repeatable message that maps to the visible slots can establish an active-memory read. A silent capture does not establish that active memory is unreadable.
+
+Official Parameter Guide: https://static.roland.com/assets/media/pdf/VE-22_parameter_eng01_W.pdf
