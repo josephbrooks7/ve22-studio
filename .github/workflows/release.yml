@@ -19,7 +19,7 @@ jobs:
           APP="$RUNNER_TEMP/VE22 Studio.app"
           ditto "$RUNNER_TEMP/arm/VE22 Studio.app" "$APP"
           lipo -create "$RUNNER_TEMP/intel/VE22 Studio.app/Contents/MacOS/VE22Studio" "$RUNNER_TEMP/arm/VE22 Studio.app/Contents/MacOS/VE22Studio" -output "$APP/Contents/MacOS/VE22Studio"
-          lipo -verify_arch x86_64 arm64 "$APP/Contents/MacOS/VE22Studio"
+          lipo "$APP/Contents/MacOS/VE22Studio" -verify_arch x86_64 arm64
           codesign --force --sign - "$APP"
           codesign --verify --strict "$APP"
       - name: Package and publish tagged release
