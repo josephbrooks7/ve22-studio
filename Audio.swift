@@ -340,8 +340,15 @@ final class AudioRing {
     }
 }
 
-/// A live route: a Mac input through the VE-22 to a Mac output.
-struct AudioRoute: Equatable {
+enum AudioMode: String, CaseIterable {
+    case pedal = "Through the VE-22"
+    case virtual = "Virtual VE-22 (no pedal)"
+    case direct = "Direct (dry)"
+}
+
+/// A live route: a Mac input through the VE-22, the virtual VE-22 or
+/// nothing, to a Mac output.
+struct AudioRoute {
     var source: AudioDevice
     /// Input channel of the source, 0-based. Sent to both pedal channels.
     var sourceChannel: Int
@@ -350,15 +357,21 @@ struct AudioRoute: Equatable {
     var returnPair: Int
     var monitor: AudioDevice
     var monitorPair: Int
-    /// Skip the pedal and hear the source as it is, to compare.
-    var direct: Bool
+    var mode: AudioMode
+    /// Used in virtual mode.
+    var processor: VE22Processor?
 }
 
 final class AudioRouter {
     private var units: [AnyObject] = []
     private var sourceRing: AudioRing?
     private var returnRing: AudioRing?
+    private var scratch: [UnsafeMutablePointer<Float>] = []
     private(set) var running = false
+    private(set) var inputSampleRate: Double = 48000
+
+    /// The input device's sample rate, needed before starting the virtual pedal.
+    static func sampleRate(of device: AudioDevice) -> Double { device.sampleRate > 0 ? device.sampleRate : 48000 }
 
     func start(_ route: AudioRoute) throws {
         stop()
@@ -367,11 +380,20 @@ final class AudioRouter {
         monitor.pair = route.monitorPair
         let channel = min(route.sourceChannel, capture.channelCount - 1)
 
-        if route.direct {
+        if route.mode != .pedal {
             let ring = AudioRing(inputRate: capture.sampleRate, outputRate: monitor.sampleRate)
+            let processor = route.mode == .virtual ? route.processor : nil
+            let left = UnsafeMutablePointer<Float>.allocate(capacity: 8192)
+            let right = UnsafeMutablePointer<Float>.allocate(capacity: 8192)
+            scratch = [left, right]
             capture.onAudio = { buffers, n, _ in
                 guard let p = buffers[channel].mData?.assumingMemoryBound(to: Float.self) else { return }
-                ring.write(left: p, right: p, frames: n)
+                if let processor = processor {
+                    processor.process(input: p, left: left, right: right, frames: min(n, 8192))
+                    ring.write(left: left, right: right, frames: min(n, 8192))
+                } else {
+                    ring.write(left: p, right: p, frames: n)
+                }
             }
             monitor.source = { l, r, n, _ in ring.read(left: l, right: r, frames: n) }
             sourceRing = ring
@@ -413,6 +435,8 @@ final class AudioRouter {
         units = []
         sourceRing = nil
         returnRing = nil
+        for p in scratch { p.deallocate() }
+        scratch = []
         running = false
     }
 

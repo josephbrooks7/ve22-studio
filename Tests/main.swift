@@ -480,5 +480,155 @@ expect(sheet.last?.contains("U12") == true && sheet.last?.contains("STAGE VOX") 
 expect(!sheet.contains { $0.contains("MENU → USB") || $0.contains("MENU → OUTPUT") }, "system settings are not part of a preset")
 expect(custom.write(to: "U12", name: "STAGE VOX") && custom.memories["U12"]?.origin == .user, "custom preset written in the app")
 
+
+// MARK: Virtual pedal DSP
+
+let dspRate = 48000.0
+func sine(_ f: Double, seconds: Double, amp: Float = 0.5) -> [Float] {
+    (0..<Int(seconds * dspRate)).map { amp * Float(sin(2 * Double.pi * f * Double($0) / dspRate)) }
+}
+func render(_ p: VE22Processor, _ input: [Float]) -> (l: [Float], r: [Float]) {
+    var l = [Float](repeating: 0, count: input.count), r = l
+    input.withUnsafeBufferPointer { inp in
+        l.withUnsafeMutableBufferPointer { lp in
+            r.withUnsafeMutableBufferPointer { rp in
+                var i = 0
+                while i < input.count {
+                    let n = min(512, input.count - i)
+                    p.process(input: inp.baseAddress! + i, left: lp.baseAddress! + i, right: rp.baseAddress! + i, frames: n)
+                    i += n
+                }
+            }
+        }
+    }
+    return (l, r)
+}
+func cleanDevice() -> VE22Device {
+    var d = VE22Device()
+    d.newPreset()
+    for block in ["HARMONY", "EFFECT", "ECHO", "DYNAMICS"] { d.set("\(block)/SW", 0) }
+    return d
+}
+func tail(_ x: [Float], seconds: Double) -> Int { max(0, x.count - Int(seconds * dspRate)) }
+
+expect(VE22Music.diatonic(note: 64, steps: 2, root: 0) == 3, "↑3 from E in C is a minor third")
+expect(VE22Music.diatonic(note: 60, steps: 2, root: 0) == 4, "↑3 from C in C is a major third")
+expect(VE22Music.diatonic(note: 60, steps: -3, root: 0) == -5, "↓4 from C in C is G below")
+expect(VE22Music.diatonic(note: 66, steps: 2, root: 7) == 3, "↑3 from F♯ in G is A")
+expect(VE22Music.corrected(note: 61.3, chromatic: false, root: 0) == 60 || VE22Music.corrected(note: 61.3, chromatic: false, root: 0) == 62, "key correction snaps to the scale")
+expect(VE22Music.corrected(note: 61.3, chromatic: true, root: 0) == 61, "chromatic correction snaps to the nearest semitone")
+
+let tracker = PitchTracker(sampleRate: dspRate)
+for v in sine(220, seconds: 0.5) { tracker.push(v) }
+expect(abs(tracker.frequency - 220) < 2, "pitch tracking 220 Hz: \(tracker.frequency)")
+
+let shifter = PitchShifter(sampleRate: dspRate)
+let shifted = sine(440, seconds: 1).map { shifter.process($0, ratio: Float(pow(2, 4.0 / 12))) }
+let shiftedUp = VE22Analysis.amplitude(shifted, start: 24000, count: 24000, frequency: 554.37, sampleRate: dspRate)
+let shiftedOld = VE22Analysis.amplitude(shifted, start: 24000, count: 24000, frequency: 440, sampleRate: dspRate)
+expect(shiftedUp > 4 * shiftedOld, "pitch shifter moves 440 Hz up four semitones: \(shiftedUp) vs \(shiftedOld)")
+
+var bypassed = cleanDevice()
+bypassed.handle(.bypass)
+let bypassProcessor = VE22Processor(sampleRate: dspRate)
+bypassProcessor.update(.from(bypassed))
+let bypassIn = sine(1000, seconds: 0.1)
+let bypassOut = render(bypassProcessor, bypassIn)
+expect(zip(bypassIn, bypassOut.l).allSatisfy { abs($0 - $1) < 1e-5 }, "bypass passes the input unchanged")
+
+var delayDevice = cleanDevice()
+delayDevice.set("ECHO/SW", 1)
+delayDevice.set("ECHO/TYPE", VE22Catalog.echoTypes.firstIndex(of: "DELAY")!)
+delayDevice.set("ECHO/DLY TIME", 300)
+delayDevice.set("ECHO/DLY FDBK", 0)
+delayDevice.set("ECHO/DLY LEVEL", 100)
+delayDevice.set("ECHO/LEVEL", 100)
+let delayProcessor = VE22Processor(sampleRate: dspRate)
+delayProcessor.update(.from(delayDevice))
+let delayOut = render(delayProcessor, VE22Analysis.clickSignal(sampleRate: dspRate, length: 1.5)).l
+let repeats = VE22Analysis.echoes(recording: delayOut, sampleRate: dspRate)
+expect(repeats.first.map { abs($0.time - 0.3) < 0.003 } ?? false, "virtual delay at 300 ms: \(repeats)")
+
+var reverbDevice = cleanDevice()
+reverbDevice.set("ECHO/SW", 1)
+reverbDevice.set("ECHO/TYPE", VE22Catalog.echoTypes.firstIndex(of: "HALL")!)
+reverbDevice.set("ECHO/REV TIME", 20)
+reverbDevice.set("ECHO/REV LEVEL", 100)
+reverbDevice.set("ECHO/LEVEL", 100)
+let reverbProcessor = VE22Processor(sampleRate: dspRate)
+reverbProcessor.update(.from(reverbDevice))
+let reverbOut = render(reverbProcessor, VE22Analysis.clickSignal(sampleRate: dspRate, length: 5)).l
+let virtualRT = VE22Analysis.decayTime(recording: reverbOut, sampleRate: dspRate)
+expect(virtualRT.map { (1.0...3.5).contains($0) } ?? false, "virtual hall decays in about 2 s: \(String(describing: virtualRT))")
+
+var distDevice = cleanDevice()
+distDevice.set("EFFECT/SW", 1)
+distDevice.set("EFFECT/TYPE", VE22Catalog.effectTypes.firstIndex(of: "DIST")!)
+distDevice.set("EFFECT/D:GAIN", 80)
+distDevice.set("EFFECT/D:TONE", 50)
+distDevice.set("EFFECT/D:E.LEVEL", 100)
+distDevice.set("EFFECT/D:D.LEVEL", 0)
+let distProcessor = VE22Processor(sampleRate: dspRate)
+distProcessor.update(.from(distDevice))
+let distOut = render(distProcessor, sine(200, seconds: 0.5)).l
+let third = VE22Analysis.amplitude(distOut, start: 4800, count: 9600, frequency: 600, sampleRate: dspRate)
+let fundamental = VE22Analysis.amplitude(distOut, start: 4800, count: 9600, frequency: 200, sampleRate: dspRate)
+expect(third > 0.1 * fundamental, "distortion adds harmonics: \(third / max(fundamental, 1e-9))")
+
+var harmonyDevice = cleanDevice()
+harmonyDevice.set("HARMONY/SW", 1)
+harmonyDevice.set("HARMONY/TYPE", VE22Catalog.harmonyTypes.firstIndex(of: "↑3")!)
+harmonyDevice.set("HARMONY/KEY", 0)
+harmonyDevice.set("HARMONY/D.LEVEL", 0)
+harmonyDevice.set("HARMONY/E.LEVEL", 100)
+harmonyDevice.set("HARMONY/↑3 DEPTH", 0)
+let harmonyProcessor = VE22Processor(sampleRate: dspRate)
+harmonyProcessor.update(.from(harmonyDevice))
+let harmonyOut = render(harmonyProcessor, sine(329.63, seconds: 2)).l
+let start = tail(harmonyOut, seconds: 1)
+let g4 = VE22Analysis.amplitude(harmonyOut, start: start, count: 48000, frequency: 392.0, sampleRate: dspRate)
+let e4 = VE22Analysis.amplitude(harmonyOut, start: start, count: 48000, frequency: 329.63, sampleRate: dspRate)
+expect(g4 > 3 * e4, "↑3 harmony on E in C sings G: \(g4) vs \(e4)")
+
+var compDevice = cleanDevice()
+compDevice.set("DYNAMICS/SW", 1)
+compDevice.set("DYNAMICS/COMP", 80)
+let compProcessor = VE22Processor(sampleRate: dspRate)
+compProcessor.update(.from(compDevice))
+let loud = render(compProcessor, sine(500, seconds: 0.5, amp: 0.8)).l
+let compProcessor2 = VE22Processor(sampleRate: dspRate)
+compProcessor2.update(.from(compDevice))
+let quiet = render(compProcessor2, sine(500, seconds: 0.5, amp: 0.05)).l
+let loudPeak = loud.suffix(4800).map { abs($0) }.max() ?? 0, quietPeak = quiet.suffix(4800).map { abs($0) }.max() ?? 1
+expect(loudPeak / quietPeak < 0.8 / 0.05 * 0.5, "compressor narrows the level range: \(loudPeak / quietPeak)")
+
+for (index, type) in VE22Catalog.effectTypes.enumerated() {
+    var d = cleanDevice()
+    d.set("EFFECT/SW", 1)
+    d.set("EFFECT/TYPE", index)
+    let p = VE22Processor(sampleRate: dspRate)
+    p.update(.from(d))
+    let out = render(p, sine(300, seconds: 0.3)).l
+    expect(out.allSatisfy { $0.isFinite } && out.contains { abs($0) > 0.001 }, "\(type) produces sound")
+}
+for (index, type) in VE22Catalog.harmonyTypes.enumerated() {
+    var d = cleanDevice()
+    d.set("HARMONY/SW", 1)
+    d.set("HARMONY/TYPE", index)
+    let p = VE22Processor(sampleRate: dspRate)
+    p.update(.from(d))
+    let out = render(p, sine(300, seconds: 0.3)).l
+    expect(out.allSatisfy { $0.isFinite } && out.contains { abs($0) > 0.001 }, "harmony \(type) produces sound")
+}
+for (index, type) in VE22Catalog.echoTypes.enumerated() {
+    var d = cleanDevice()
+    d.set("ECHO/SW", 1)
+    d.set("ECHO/TYPE", index)
+    let p = VE22Processor(sampleRate: dspRate)
+    p.update(.from(d))
+    let out = render(p, sine(300, seconds: 0.3)).l
+    expect(out.allSatisfy { $0.isFinite }, "echo \(type) stays finite")
+}
+
 print("\(checks - failures)/\(checks) checks passed")
 exit(failures == 0 ? 0 : 1)

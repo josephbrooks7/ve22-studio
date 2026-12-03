@@ -15,7 +15,9 @@ final class Studio: ObservableObject {
     // MARK: Device model
 
     /// The modeled pedal: all memories, system settings and control state.
-    @Published var device = VE22Device()
+    @Published var device = VE22Device() {
+        didSet { virtualPedal?.update(.from(device)) }
+    }
     /// Saved local presets that are not stored in a pedal memory.
     @Published var library: [VE22Patch] = []
     /// Result of the last import or export.
@@ -227,7 +229,7 @@ final class Studio: ObservableObject {
     @Published var running = false
     @Published var checks = 0
     @Published var replies = 0
-    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.9.0"
+    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.10.0"
     let updateURL = "https://github.com/josephbrooks7/ve22-studio/releases/latest/download/manifest.json"
     @Published var updateStatus = "No release feed configured"
     private var connectionMonitor: AnyCancellable?
@@ -580,7 +582,9 @@ final class Studio: ObservableObject {
     @Published var sourceChannel = 0
     @Published var returnPair = 0
     @Published var monitorPair = 0
-    @Published var directMonitor = false
+    @Published var audioMode = AudioMode.pedal
+    /// The software VE-22, running while Audio is in virtual mode.
+    private(set) var virtualPedal: VE22Processor?
     @Published var audioRunning = false
     @Published var audioStatus = "Stopped"
     @Published var sourceLevel: Float = 0
@@ -634,17 +638,26 @@ final class Studio: ObservableObject {
                 audioStatus = "Choose an input and an output."
                 return
             }
-            guard directMonitor || pedalDevice != nil else {
+            guard audioMode != .pedal || pedalDevice != nil else {
                 audioStatus = "The VE-22 isn't available as an audio device. Connect it by USB and set USB MODE to VENDOR."
                 return
             }
+            var processor: VE22Processor?
+            if audioMode == .virtual {
+                processor = VE22Processor(sampleRate: AudioRouter.sampleRate(of: source))
+                processor?.update(.from(device))
+            }
+            virtualPedal = processor
             let route = AudioRoute(source: source, sourceChannel: sourceChannel, pedal: pedalDevice ?? source,
-                                   returnPair: returnPair, monitor: monitor, monitorPair: monitorPair, direct: directMonitor)
+                                   returnPair: returnPair, monitor: monitor, monitorPair: monitorPair, mode: audioMode, processor: processor)
             do {
                 try router.start(route)
                 audioRunning = true
-                audioStatus = directMonitor ? "\(source.name) → \(monitor.name), without the pedal"
-                    : "\(source.name) → VE-22 → \(monitor.name)"
+                switch audioMode {
+                case .pedal: audioStatus = "\(source.name) → VE-22 → \(monitor.name)"
+                case .virtual: audioStatus = "\(source.name) → Virtual VE-22 → \(monitor.name)"
+                case .direct: audioStatus = "\(source.name) → \(monitor.name), dry"
+                }
                 UserDefaults.standard.set(sourceUID, forKey: "VE22AudioSource")
                 UserDefaults.standard.set(pedalUID, forKey: "VE22AudioPedal")
                 UserDefaults.standard.set(monitorUID, forKey: "VE22AudioMonitor")
@@ -658,6 +671,7 @@ final class Studio: ObservableObject {
 
     func stopAudio() {
         router.stop()
+        virtualPedal = nil
         audioRunning = false
         sourceLevel = 0
         returnLevel = 0
@@ -1610,8 +1624,14 @@ struct AudioView: View {
                     ForEach(0..<max(1, (m.audioDevice(m.monitorUID)?.outputChannels ?? 2) / 2), id: \.self) { Text("\($0 * 2 + 1)–\($0 * 2 + 2)").tag($0) }
                 }.frame(width: 140)
             }
-            Toggle("Hear the input directly, without the pedal (to compare)", isOn: $m.directMonitor)
-                .disabled(m.audioRunning)
+            Picker("Sound", selection: $m.audioMode) {
+                ForEach(AudioMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            .disabled(m.audioRunning)
+            if m.audioMode == .virtual {
+                Text("The app runs the VE-22's effects itself. Presets, editor pages and the pedal's footswitches change the sound live. The models are built from the VE-22's documented parameters, so they sound close to the pedal but not identical.").font(.caption).foregroundColor(.secondary)
+            }
             HStack {
                 if m.audioRunning {
                     Button("Stop") { m.stopAudio() }
@@ -1621,7 +1641,7 @@ struct AudioView: View {
                 Button("Refresh devices") { m.refreshDevices() }.disabled(m.audioRunning)
             }
             meter("Input", m.sourceLevel)
-            if !m.directMonitor { meter("From VE-22", m.returnLevel) }
+            if m.audioMode == .pedal { meter("From VE-22", m.returnLevel) }
             Text(m.audioStatus).font(.caption).foregroundColor(.secondary)
         }
     }
