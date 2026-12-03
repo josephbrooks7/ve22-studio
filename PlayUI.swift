@@ -239,13 +239,13 @@ struct PlayView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             topBar
-            RenderedPedal(m: m).frame(maxWidth: 980)
-            HStack(alignment: .top, spacing: 14) {
+            RenderedPedal(m: m).frame(maxWidth: 1400).frame(maxWidth: .infinity)
+            HStack(alignment: .top, spacing: 12) {
                 BlockTile(m: m, block: "HARMONY", icon: "person.3.fill")
                 BlockTile(m: m, block: "EFFECT", icon: "wand.and.stars")
                 BlockTile(m: m, block: "ECHO", icon: "dot.radiowaves.right")
             }
-            .frame(maxWidth: 980)
+            .frame(maxWidth: 1400)
             PresetStrip(m: m)
         }
     }
@@ -271,7 +271,7 @@ struct PlayView: View {
             .buttonStyle(.plain)
             .help(m.audioRunning ? m.audioStatus : "Play your mic through the \(m.appMode == .software ? "virtual VE-22" : "pedal")")
         }
-        .frame(maxWidth: 980)
+        .frame(maxWidth: 1400)
     }
 }
 
@@ -285,25 +285,23 @@ struct BlockTile: View {
     private var on: Bool { m.device.value("\(block)/SW") == 1 }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Image(systemName: icon).font(.title2).foregroundColor(on ? Theme.accent : .secondary)
-                Spacer()
-                Circle().fill(on ? Color.green : Color.secondary.opacity(0.4)).frame(width: 12, height: 12)
+        HStack(spacing: 12) {
+            Image(systemName: icon).font(.title3).foregroundColor(on ? Theme.accent : .secondary).frame(width: 26)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(VE22Names.blocks[block] ?? block).font(.caption).foregroundColor(.secondary)
+                Text(VE22Names.type(m.device, block)).font(.headline).lineLimit(1).minimumScaleFactor(0.7)
             }
-            Text(VE22Names.blocks[block] ?? block).font(.headline)
-            Text(VE22Names.type(m.device, block)).font(.system(size: 22, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.6)
-            HStack {
-                Button(on ? "Turn off" : "Turn on") { m.setParameter("\(block)/SW", on ? 0 : 1) }
-                Spacer()
-                Button(action: { showControls = true }) { Image(systemName: "slider.horizontal.3") }
-                    .popover(isPresented: $showControls, arrowEdge: .bottom) { QuickControls(m: m, block: block).frame(width: 360) }
-            }
+            Spacer(minLength: 4)
+            Button(action: { showControls = true }) { Image(systemName: "slider.horizontal.3") }
+                .buttonStyle(.borderless)
+                .popover(isPresented: $showControls, arrowEdge: .bottom) { QuickControls(m: m, block: block).frame(width: 360) }
+            Toggle("", isOn: Binding(get: { on }, set: { m.setParameter("\(block)/SW", $0 ? 1 : 0) }))
+                .toggleStyle(.switch).labelsHidden()
         }
-        .card(highlighted: on)
+        .padding(.horizontal, 12).padding(.vertical, 8)
+        .background(RoundedRectangle(cornerRadius: 14).fill(Color(nsColor: .controlBackgroundColor)))
+        .overlay(RoundedRectangle(cornerRadius: 14).stroke(on ? Theme.accent : Color.secondary.opacity(0.15), lineWidth: on ? 2 : 1))
         .frame(maxWidth: .infinity)
-        .contentShape(Rectangle())
-        .onTapGesture(count: 2) { showControls = true }
     }
 }
 
@@ -371,19 +369,20 @@ struct PresetStrip: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("Presets").font(.headline)
+                Text("Presets").font(.subheadline.bold()).foregroundColor(.secondary)
                 Spacer()
                 Button("See all") { m.page = "Presets" }.buttonStyle(.link)
             }
             ScrollViewReader { proxy in
                 ScrollView(.horizontal, showsIndicators: false) {
-                    LazyHStack(spacing: 10) {
+                    LazyHStack(spacing: 6) {
                         ForEach(VE22Catalog.slots, id: \.self) { slot in
                             presetCard(slot).id(slot)
                         }
                     }
-                    .padding(.vertical, 6)
+                    .padding(.vertical, 3)
                 }
+                .frame(height: 50)
                 .onAppear { proxy.scrollTo(m.device.current, anchor: .center) }
                 .onChange(of: m.device.current) { slot in withAnimation { proxy.scrollTo(slot, anchor: .center) } }
             }
@@ -392,21 +391,17 @@ struct PresetStrip: View {
     }
 
     private func presetCard(_ slot: String) -> some View {
-        let patch = m.device.memories[slot]
         let selected = m.device.current == slot
         return Button(action: { m.device.select(slot); m.scheduleSave() }) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(slot).font(.caption.monospaced()).foregroundColor(selected ? .white.opacity(0.8) : .secondary)
-                Text(patch?.name ?? "—").font(.callout.bold()).lineLimit(2).multilineTextAlignment(.leading)
-                Spacer(minLength: 0)
-                Text(VE22Factory.sound(for: slot)?.category ?? (patch?.origin == .user ? "Saved" : ""))
-                    .font(.caption2).foregroundColor(selected ? .white.opacity(0.8) : .secondary)
+            HStack(spacing: 6) {
+                Text(slot).font(.caption2.monospaced()).foregroundColor(selected ? .white.opacity(0.8) : .secondary)
+                Text(m.device.memories[slot]?.name ?? "—").font(.caption.bold()).lineLimit(1)
             }
-            .padding(10)
-            .frame(width: 128, height: 92, alignment: .topLeading)
-            .background(RoundedRectangle(cornerRadius: 14).fill(selected ? Theme.accent : Color(nsColor: .controlBackgroundColor)))
+            .padding(.horizontal, 10).padding(.vertical, 7)
+            .frame(maxWidth: 170)
+            .background(Capsule().fill(selected ? Theme.accent : Color(nsColor: .controlBackgroundColor)))
+            .overlay(Capsule().stroke(Color.secondary.opacity(selected ? 0 : 0.2)))
             .foregroundColor(selected ? .white : .primary)
-            .shadow(color: .black.opacity(selected ? 0.25 : 0.08), radius: 5, y: 2)
         }
         .buttonStyle(.plain)
     }
