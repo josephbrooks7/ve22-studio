@@ -29,6 +29,30 @@ jobs:
           lipo "$APP/Contents/MacOS/VE22Studio" -verify_arch x86_64 arm64
           codesign --force --sign - "$APP"
           codesign --verify --strict "$APP"
+      - name: Make disk image
+        run: |
+          VERSION=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$RUNNER_TEMP/VE22 Studio.app/Contents/Info.plist")
+          STAGE="$RUNNER_TEMP/dmg"
+          mkdir -p "$STAGE"
+          ditto "$RUNNER_TEMP/VE22 Studio.app" "$STAGE/VE22 Studio.app"
+          ln -s /Applications "$STAGE/Applications"
+          DMG="$RUNNER_TEMP/VE22-Studio-${VERSION}.dmg"
+          hdiutil create -volname "VE22 Studio ${VERSION}" -srcfolder "$STAGE" -ov -format UDZO "$DMG"
+          hdiutil verify "$DMG"
+          echo "DMG=$DMG" >> "$GITHUB_ENV"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+      - name: Publish preview disk image
+        # Preview builds of claude/* branches. Marked pre-release and not
+        # latest, so the in-app updater ignores them.
+        if: startsWith(github.ref, 'refs/heads/claude/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="preview-$(echo "$GITHUB_REF_NAME" | tr '/' '-')"
+          gh release delete "$TAG" --yes --cleanup-tag >/dev/null 2>&1 || true
+          gh release create "$TAG" "$DMG" --target "$GITHUB_SHA" --prerelease --latest=false \
+            --title "VE22 Studio $VERSION preview ($GITHUB_REF_NAME)" \
+            --notes "Preview build of $GITHUB_REF_NAME at ${GITHUB_SHA:0:7}. Not offered by the in-app updater."
       - name: Package and publish tagged release
         if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
         env:
@@ -57,4 +81,4 @@ jobs:
           APP_HASH=$(shasum -a 256 "$APP_ARCHIVE" | cut -d ' ' -f 1)
           APP_URL="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$APP_ARCHIVE"
           jq -n --arg appURL "$APP_URL" --arg appSHA256 "$APP_HASH" --arg version "$VERSION" --arg url "$URL" --arg sha256 "$HASH" '{version:$version,url:$url,sha256:$sha256,appURL:$appURL,appSHA256:$appSHA256,notes:"Install directly from VE-22 Studio and restart into the new version."}' > manifest.json
-          gh release create "$TAG" "$ARCHIVE" "$APP_ARCHIVE" manifest.json --target "$GITHUB_SHA" --generate-notes --latest
+          gh release create "$TAG" "$ARCHIVE" "$APP_ARCHIVE" "$DMG" manifest.json --target "$GITHUB_SHA" --generate-notes --latest
