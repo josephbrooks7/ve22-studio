@@ -396,7 +396,7 @@ enum VE22Catalog {
             case "PHASER": return "EFFECT/P:DEPTH"
             case "VIBRATO": return "EFFECT/VIB DEPTH"
             case "RING MOD": return "EFFECT/RING FREQ"
-            case "SLICER": return "EFFECT/SLC DEPTH"
+            case "SLICER": return "EFFECT/SLC RATE"  // seen on the pedal screen: SLICER RATE
             case "RADIO": return "EFFECT/RADIO LO-FI"
             case "LO-FI": return "EFFECT/LOFI BALANCE"
             default: return "EFFECT/D:GAIN"

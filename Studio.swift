@@ -1564,6 +1564,12 @@ struct LCD: View {
     let device: VE22Device
 
     var body: some View {
+        Group {
+            if case .play = device.screen { PedalHomeScreen(device: device) } else { textScreen }
+        }
+    }
+
+    private var textScreen: some View {
         VStack(alignment: .leading, spacing: 2) {
             ForEach(Array(lines.enumerated()), id: \.offset) { index, line in
                 Text(line)

@@ -68,23 +68,173 @@ struct KnobVisual: View {
 
 struct FootswitchVisual: View {
     let lit: Bool
-    var color: Color = Theme.glow
+    var color: Color = .white
 
     var body: some View {
         GeometryReader { g in
             let size = min(g.size.width, g.size.height)
             ZStack {
                 Circle().fill(Color.black.opacity(0.55)).frame(width: size, height: size)
-                Circle().stroke(lit ? color : Color.white.opacity(0.18), lineWidth: size * 0.05)
-                    .frame(width: size * 0.86, height: size * 0.86)
-                    .shadow(color: lit ? color : .clear, radius: lit ? 10 : 0)
+                Circle().stroke(Color(white: 0.3), lineWidth: size * 0.04).frame(width: size * 0.86, height: size * 0.86)
+                // The pedal's small white light, low on the left of the switch.
+                Circle().trim(from: 0.6, to: 0.68)
+                    .stroke(lit ? Color.white : Color(white: 0.25), style: StrokeStyle(lineWidth: size * 0.06, lineCap: .round))
+                    .frame(width: size * 0.92, height: size * 0.92)
+                    .shadow(color: lit ? .white : .clear, radius: lit ? size * 0.06 : 0)
+                    .shadow(color: lit ? .white.opacity(0.7) : .clear, radius: lit ? size * 0.15 : 0)
                 Circle()
-                    .fill(RadialGradient(colors: [Color(white: 0.55), Color(white: 0.16)], center: .topLeading, startRadius: 2, endRadius: size * 0.6))
-                    .frame(width: size * 0.66, height: size * 0.66)
+                    .fill(RadialGradient(colors: [Color(white: 0.3), Color(white: 0.04)], center: UnitPoint(x: 0.4, y: 0.35), startRadius: 2, endRadius: size * 0.45))
+                    .frame(width: size * 0.7, height: size * 0.7)
                     .shadow(color: .black.opacity(0.7), radius: 6, y: 4)
             }
             .frame(width: size, height: size)
             .position(x: g.size.width / 2, y: g.size.height / 2)
+        }
+    }
+}
+
+/// A main knob with the pedal's light ring: bright white and glowing when
+/// the block is on, grey when it is off.
+struct GlowKnob: View {
+    let lit: Bool
+    var value: Double = 0
+
+    static let warm = Color(red: 1.0, green: 0.97, blue: 0.88)
+
+    var body: some View {
+        GeometryReader { g in
+            let s = min(g.size.width, g.size.height)
+            ZStack {
+                // Halo the light throws onto the red panel.
+                Circle().fill(Self.warm.opacity(lit ? 0.55 : 0)).frame(width: s * 1.05, height: s * 1.05).blur(radius: s * 0.1)
+                // Black socket.
+                Circle().fill(Color(white: 0.06)).frame(width: s * 0.98, height: s * 0.98)
+                // Light ring: glowing when on, grey when off.
+                Circle().fill(lit ? Self.warm : Color(white: 0.55)).frame(width: s * 0.86, height: s * 0.86)
+                    .shadow(color: lit ? Self.warm : .clear, radius: s * 0.06)
+                // White collar under the knob.
+                Circle()
+                    .fill(RadialGradient(colors: [Color(white: 0.97), Color(white: lit ? 0.93 : 0.82)], center: .center, startRadius: s * 0.2, endRadius: s * 0.36))
+                    .frame(width: s * 0.7, height: s * 0.7)
+                    .shadow(color: .black.opacity(0.35), radius: s * 0.02)
+                // Black ribbed cap.
+                Circle().fill(Color(white: 0.07)).frame(width: s * 0.54, height: s * 0.54)
+                ForEach(0..<36, id: \.self) { i in
+                    Rectangle().fill(Color(white: 0.24))
+                        .frame(width: s * 0.012, height: s * 0.05)
+                        .offset(y: -s * 0.245)
+                        .rotationEffect(.degrees(Double(i) * 10))
+                }
+                Circle()
+                    .fill(RadialGradient(colors: [Color(white: 0.2), Color(white: 0.03)], center: UnitPoint(x: 0.4, y: 0.35), startRadius: 1, endRadius: s * 0.25))
+                    .frame(width: s * 0.42, height: s * 0.42)
+                Capsule().fill(Color.white.opacity(0.8))
+                    .frame(width: s * 0.022, height: s * 0.08)
+                    .offset(y: -s * 0.15)
+                    .rotationEffect(.degrees(-135 + 270 * min(1, max(0, value))))
+            }
+            .frame(width: s, height: s)
+            .position(x: g.size.width / 2, y: g.size.height / 2)
+        }
+    }
+}
+
+/// The pedal's play screen: memory badge and number, rainbow rules, the
+/// preset name, and the three knob readouts with bars.
+struct PedalHomeScreen: View {
+    let device: VE22Device
+
+    static let rainbow = LinearGradient(colors: [.red, .orange, .yellow, .green, .cyan, .blue, .purple, .red], startPoint: .leading, endPoint: .trailing)
+
+    /// The pedal writes harmony intervals as ▲3,▼4.
+    static func pedalText(_ text: String) -> String {
+        text.replacingOccurrences(of: "↑", with: "▲").replacingOccurrences(of: "↓", with: "▼")
+            .replacingOccurrences(of: " ▲", with: ",▲").replacingOccurrences(of: " ▼", with: ",▼")
+    }
+
+    var body: some View {
+        GeometryReader { g in
+            let w = g.size.width, h = g.size.height
+            VStack(spacing: h * 0.025) {
+                header(h)
+                Rectangle().fill(Self.rainbow).frame(height: max(1, h * 0.01))
+                Text(Self.pedalText(device.buffer.name))
+                    .font(.system(size: h * 0.12, weight: .black))
+                    .scaleEffect(x: 1.15, y: 1)
+                    .foregroundColor(.white)
+                    .multilineTextAlignment(.center)
+                    .lineLimit(2).minimumScaleFactor(0.4)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                Rectangle().fill(Self.rainbow).frame(height: max(1, h * 0.01))
+                HStack(spacing: w * 0.035) {
+                    column("HARMONY", h)
+                    column("EFFECT", h)
+                    column("ECHO", h)
+                }
+                .frame(height: h * 0.3)
+            }
+            .padding(.horizontal, w * 0.05).padding(.vertical, h * 0.05)
+            .frame(width: w, height: h)
+            .overlay(message(h), alignment: .bottom)
+        }
+        .background(Color(white: 0.07))
+    }
+
+    private func header(_ h: CGFloat) -> some View {
+        let user = device.current.hasPrefix("U")
+        return HStack(alignment: .center, spacing: h * 0.025) {
+            Text(user ? "U" : "P").font(.system(size: h * 0.09, weight: .black)).foregroundColor(.white)
+                .frame(width: h * 0.12, height: h * 0.12)
+                .background(RoundedRectangle(cornerRadius: h * 0.02).fill(user ? Color(red: 0.1, green: 0.35, blue: 0.95) : Color(red: 0.92, green: 0.12, blue: 0.12)))
+            Text(String(device.current.dropFirst())).font(.system(size: h * 0.24, weight: .black)).foregroundColor(.white)
+                .shadow(color: .white.opacity(0.35), radius: h * 0.01)
+            if device.edited { Text("*").font(.system(size: h * 0.12, weight: .black)).foregroundColor(.white) }
+        }
+        .frame(height: h * 0.22)
+    }
+
+    private func column(_ block: String, _ h: CGFloat) -> some View {
+        let type = device.choice("\(block)/TYPE")
+        let id = VE22Catalog.playParameter(block: block, type: type)
+        let p = VE22Catalog.byId[id]
+        let on = device.value("\(block)/SW") == 1
+        let r = device.range(id)
+        let fraction = r.upperBound > r.lowerBound ? Double(device.value(id) - r.lowerBound) / Double(r.upperBound - r.lowerBound) : 0
+        let font = Font.system(size: h * 0.072, weight: .medium)
+        return VStack(spacing: 0) {
+            Text(Self.pedalText(type)).font(font).lineLimit(1).minimumScaleFactor(0.5)
+            Text(Self.shortLabel(p?.label ?? "")).font(font).lineLimit(1).minimumScaleFactor(0.5)
+            Text(Self.pedalText(device.text(id))).font(font).lineLimit(1).minimumScaleFactor(0.5)
+            GeometryReader { b in
+                ZStack(alignment: .leading) {
+                    Rectangle().fill(Color(white: 0.45))
+                    if p?.choices == nil {
+                        Rectangle().fill(on ? Color.white : Color(white: 0.75)).frame(width: b.size.width * CGFloat(fraction))
+                    }
+                }
+            }
+            .frame(height: h * 0.045)
+            .padding(.top, h * 0.01)
+        }
+        .foregroundColor(on ? .white : Color(white: 0.6))
+        .frame(maxWidth: .infinity)
+    }
+
+    /// "C:DEPTH" → "DEPTH", "SLC DEPTH" → "DEPTH"; keeps labels like "V1 DEPTH".
+    static func shortLabel(_ label: String) -> String {
+        if let colon = label.firstIndex(of: ":") { return String(label[label.index(after: colon)...]) }
+        let words = label.split(separator: " ")
+        if words.count > 1, ["SLC", "PTC", "VIB", "SDL", "RING", "RADIO", "LOFI"].contains(String(words[0])) {
+            return words.dropFirst().joined(separator: " ")
+        }
+        return label
+    }
+
+    @ViewBuilder private func message(_ h: CGFloat) -> some View {
+        if !device.message.isEmpty {
+            Text(device.message).font(.system(size: h * 0.07, weight: .heavy)).foregroundColor(.black)
+                .padding(.horizontal, 8).padding(.vertical, 3)
+                .background(Color.white).padding(.bottom, h * 0.03)
         }
     }
 }
@@ -141,8 +291,7 @@ struct RenderedPedal: View {
         LCD(device: m.device)
             .clipShape(RoundedRectangle(cornerRadius: 8))
             .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.white.opacity(0.15)))
-            .shadow(color: Theme.glow.opacity(0.25), radius: 10)
-            .frame(width: w * 0.27, height: h * 0.32)
+            .frame(width: w * 0.24, height: h * 0.34)
             .position(x: w * 0.37, y: h * 0.27)
     }
 
@@ -155,13 +304,22 @@ struct RenderedPedal: View {
         .position(x: x, y: y)
     }
 
+    private func glowKnob(_ knob: VE22Knob, _ block: String, _ x: CGFloat, _ y: CGFloat, _ size: CGFloat) -> some View {
+        ZStack {
+            GlowKnob(lit: blockOn(block), value: knobValue(knob))
+            KnobHotspot(m: m, knob: knob, outlined: false)
+        }
+        .frame(width: size, height: size)
+        .position(x: x, y: y)
+    }
+
     private func knobs(_ w: CGFloat, _ h: CGFloat) -> some View {
         ZStack {
             knob(.phones, w * 0.13, h * 0.2, w * 0.08, accent: .white)
             knob(.memory, w * 0.6, h * 0.17, w * 0.08, accent: .white)
-            knob(.harmony, w * 0.6, h * 0.37, w * 0.1, accent: blockOn("HARMONY") ? Theme.glow : .gray)
-            knob(.effect, w * 0.73, h * 0.37, w * 0.1, accent: blockOn("EFFECT") ? Theme.glow : .gray)
-            knob(.echo, w * 0.86, h * 0.37, w * 0.1, accent: blockOn("ECHO") ? Theme.glow : .gray)
+            glowKnob(.harmony, "HARMONY", w * 0.6, h * 0.37, w * 0.11)
+            glowKnob(.effect, "EFFECT", w * 0.73, h * 0.37, w * 0.11)
+            glowKnob(.echo, "ECHO", w * 0.86, h * 0.37, w * 0.11)
         }
     }
 
@@ -183,7 +341,7 @@ struct RenderedPedal: View {
         ZStack {
             ForEach(Array(VE22Footswitch.allCases.enumerated()), id: \.offset) { index, f in
                 ZStack {
-                    FootswitchVisual(lit: m.device.footswitchLit(f), color: f == .harmony ? Theme.glow : Theme.accent)
+                    FootswitchVisual(lit: m.device.footswitchLit(f))
                     FootswitchHotspot(m: m, footswitch: f, lit: false)
                 }
                 .frame(width: w * 0.16, height: w * 0.16)
@@ -896,7 +1054,7 @@ struct FaceBlock: View {
 /// Category and preset lists on a backlit screen, with the loaded name below.
 struct FaceScreen: View {
     @ObservedObject var m: Studio
-    @State private var tab = "library"
+    @State private var tab = "pedal"
     @State private var category = "All"
     @State private var query = ""
     @State private var highlighted: String?
@@ -957,8 +1115,12 @@ struct FaceScreen: View {
 
     private var glass: some View {
         ZStack {
-            Face.lcd
-            if tab == "library" { library } else { pedalScreen }
+            if tab == "library" {
+                Face.lcd
+                library
+            } else {
+                pedalScreen
+            }
         }
         .clipShape(RoundedRectangle(cornerRadius: 4))
         .padding(6)
@@ -966,13 +1128,11 @@ struct FaceScreen: View {
     }
 
     private var pedalScreen: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            barTitle("pedal screen")
-            LCD(device: m.device).foregroundColor(Face.lcdInk).padding(10)
-            Spacer(minLength: 0)
-            Text("Use the knobs, MENU and EXIT below as you would on the pedal.").font(.system(size: 11)).foregroundColor(Face.lcdInk.opacity(0.7))
-        }
-        .padding(10)
+        LCD(device: m.device)
+            .aspectRatio(4.0 / 3.0, contentMode: .fit)
+            .padding(14)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color.black)
     }
 
     private var library: some View {
@@ -1129,27 +1289,53 @@ struct FaceOutput: View {
 struct FacePedalStrip: View {
     @ObservedObject var m: Studio
 
+    static let red = LinearGradient(colors: [Color(red: 0.86, green: 0.1, blue: 0.1), Color(red: 0.62, green: 0.05, blue: 0.06)],
+                                    startPoint: .top, endPoint: .bottom)
+
     var body: some View {
-        HStack(spacing: 22) {
+        HStack(spacing: 18) {
             VStack(spacing: 4) {
                 ZStack {
-                    FaceKnobCap(value: Double(VE22Catalog.slots.firstIndex(of: m.device.current) ?? 0) / Double(max(1, VE22Catalog.slots.count - 1)))
+                    GlowKnob(lit: false, value: Double(VE22Catalog.slots.firstIndex(of: m.device.current) ?? 0) / Double(max(1, VE22Catalog.slots.count - 1)))
                     KnobHotspot(m: m, knob: .memory, outlined: false)
                 }
                 .frame(width: 54, height: 54)
-                Text("MEMORY").font(.system(size: 11, weight: .heavy)).foregroundColor(Face.ink)
+                Text("MEMORY").font(.system(size: 10, weight: .heavy)).foregroundColor(.white)
             }
             pedalButton("EXIT", .exit, "EXIT • hold to lock")
             pedalButton("MENU", .menu, "MENU • press twice for DYNAMICS")
-            Spacer(minLength: 10)
-            footswitch(.harmony, "HARMONY", "BYPASS")
-            footswitch(.effect, "▼ EFFECT", "LOOP: HOLD")
-            footswitch(.echo, "▲ ECHO", "MEMORY / MANUAL")
-            Spacer(minLength: 10)
-            Text("BOSS-style controls").font(.system(size: 10)).foregroundColor(Face.dim).frame(width: 70)
+            HStack(spacing: 14) {
+                mainKnob(.harmony, "HARMONY")
+                mainKnob(.effect, "EFFECT")
+                mainKnob(.echo, "ECHO")
+            }
+            Spacer(minLength: 6)
+            HStack(spacing: 18) {
+                footswitch(.harmony, "HARMONY", "BYPASS")
+                footswitch(.effect, "▼ EFFECT", "LOOP: HOLD")
+                footswitch(.echo, "▲ ECHO", "MEMORY / MANUAL")
+            }
         }
-        .padding(.horizontal, 16).padding(.vertical, 10)
-        .background(RoundedRectangle(cornerRadius: 10).fill(Color.black.opacity(0.25)))
+        .padding(.horizontal, 18).padding(.vertical, 8)
+        .background(RoundedRectangle(cornerRadius: 12).fill(Self.red))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.black.opacity(0.4), lineWidth: 2))
+    }
+
+    /// HARMONY, EFFECT and ECHO with the pedal's light rings.
+    private func mainKnob(_ knob: VE22Knob, _ block: String) -> some View {
+        let id = VE22Catalog.playParameter(block: block, type: m.device.choice("\(block)/TYPE"))
+        let r = m.device.range(id)
+        let f = r.upperBound > r.lowerBound ? Double(m.device.value(id) - r.lowerBound) / Double(r.upperBound - r.lowerBound) : 0
+        return VStack(spacing: 5) {
+            ZStack {
+                GlowKnob(lit: m.device.value("\(block)/SW") == 1 && !m.device.bypass, value: f)
+                KnobHotspot(m: m, knob: knob, outlined: false)
+            }
+            .frame(width: 78, height: 78)
+            Text(block).font(.system(size: 10, weight: .heavy)).foregroundColor(.white)
+                .padding(.horizontal, 12).padding(.vertical, 2)
+                .background(Capsule().fill(Color.black.opacity(0.85)))
+        }
     }
 
     private func pedalButton(_ title: String, _ button: VE22Button, _ help: String) -> some View {
@@ -1160,19 +1346,19 @@ struct FacePedalStrip: View {
                 PressHotspot(help: help, outlined: false) { m.button(button, released: $0) }
             }
             .frame(width: 34, height: 34)
-            Text(title).font(.system(size: 11, weight: .heavy)).foregroundColor(Face.ink)
+            Text(title).font(.system(size: 10, weight: .heavy)).foregroundColor(.white)
         }
     }
 
     private func footswitch(_ f: VE22Footswitch, _ title: String, _ hint: String) -> some View {
         VStack(spacing: 4) {
             ZStack {
-                FootswitchVisual(lit: m.device.footswitchLit(f), color: f == .harmony ? Theme.glow : Theme.accent)
+                FootswitchVisual(lit: m.device.footswitchLit(f))
                 FootswitchHotspot(m: m, footswitch: f, lit: false)
             }
             .frame(width: 70, height: 70)
-            Text(title).font(.system(size: 11, weight: .heavy)).foregroundColor(Face.ink)
-            Text(hint).font(.system(size: 9)).foregroundColor(Face.dim)
+            Text(title).font(.system(size: 11, weight: .heavy)).foregroundColor(.white)
+            Text(hint).font(.system(size: 9, weight: .semibold)).foregroundColor(.white.opacity(0.75))
         }
     }
 }
@@ -1197,7 +1383,7 @@ struct Faceplate: View {
                 FaceOutput(m: m).frame(width: 210)
             }
             .frame(height: 220)
-            FacePedalStrip(m: m).frame(height: 130)
+            FacePedalStrip(m: m).frame(height: 140)
         }
         .padding(.horizontal, 34).padding(.vertical, 18)
         .background(plate)
