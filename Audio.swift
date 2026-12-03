@@ -444,13 +444,17 @@ final class AudioMeasurementRun {
             throw AudioError("The VE-22's input and output run at different sample rates (\(Int(input.sampleRate)) and \(Int(out.sampleRate)) Hz). Set both to the same rate in Audio MIDI Setup.")
         }
         sampleRate = out.sampleRate
-        let samples = makeSignal(sampleRate)
+        let samples = makeSignal(out.sampleRate)
         signalCount = samples.count
-        signal = .allocate(capacity: max(1, samples.count))
-        samples.withUnsafeBufferPointer { signal.update(from: $0.baseAddress!, count: samples.count) }
-        recordingCapacity = samples.count + Int(sampleRate * 0.5)
-        recording = .allocate(capacity: recordingCapacity)
-        recording.initialize(repeating: 0, count: recordingCapacity)
+        let signalBuffer = UnsafeMutablePointer<Float>.allocate(capacity: max(1, samples.count))
+        signalBuffer.initialize(repeating: 0, count: max(1, samples.count))
+        for (i, v) in samples.enumerated() { signalBuffer[i] = v }
+        signal = signalBuffer
+        let capacity = samples.count + Int(out.sampleRate * 0.5)
+        let recordingBuffer = UnsafeMutablePointer<Float>.allocate(capacity: capacity)
+        recordingBuffer.initialize(repeating: 0, count: capacity)
+        recordingCapacity = capacity
+        recording = recordingBuffer
         playback = out
         capture = input
         let channel = min(returnPair * 2, input.channelCount - 1)
