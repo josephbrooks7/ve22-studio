@@ -55,4 +55,4 @@ jobs:
           APP_HASH=$(shasum -a 256 "$APP_ARCHIVE" | cut -d ' ' -f 1)
           APP_URL="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$APP_ARCHIVE"
           jq -n --arg appURL "$APP_URL" --arg appSHA256 "$APP_HASH" --arg version "$VERSION" --arg url "$URL" --arg sha256 "$HASH" '{version:$version,url:$url,sha256:$sha256,appURL:$appURL,appSHA256:$appSHA256,notes:"Install directly from VE-22 Studio and restart into the new version."}' > manifest.json
-          gh release create "$TAG" "$ARCHIVE" "$APP_ARCHIVE" manifest.json --target "$GITHUB_SHA" --generate-notes
+          gh release create "$TAG" "$ARCHIVE" "$APP_ARCHIVE" manifest.json --target "$GITHUB_SHA" --generate-notes --latest
