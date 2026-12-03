@@ -78,8 +78,13 @@ struct VE22ProbeLedger: Codable, Equatable {
     mutating func importHistory(_ text: String) {
         for line in text.split(separator: "\n") {
             guard let range = line.range(of: "TX F0 41") else { continue }
-            let hex = line[range.lowerBound...].dropFirst(3).split(separator: " ").prefix { $0.count == 2 }
-            let bytes = hex.compactMap { UInt8($0, radix: 16) }
+            let tail = String(line[range.lowerBound...].dropFirst(3))
+            let tokens: [String] = tail.components(separatedBy: " ")
+            var bytes: [UInt8] = []
+            for token in tokens {
+                guard token.count == 2, let byte = UInt8(token, radix: 16) else { break }
+                bytes.append(byte)
+            }
             if bytes.last == 0xF7 { previous.insert(VE22SysEx.hex(bytes)) }
         }
     }
