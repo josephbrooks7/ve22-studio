@@ -1462,6 +1462,12 @@ struct PluginWindow: View {
                     .frame(width: g.size.width, height: g.size.height)
             }
             .padding(14)
+            if m.appMode == .software {
+                ChainRack(m: m, title: "Your vocal chain")
+                    .padding(.horizontal, 16).padding(.vertical, 10)
+                    .background(RoundedRectangle(cornerRadius: 14).fill(Color.white.opacity(0.05)))
+                    .padding(.horizontal, 14).padding(.bottom, 10)
+            }
             statusLine
         }
         .background(Color(white: 0.06))

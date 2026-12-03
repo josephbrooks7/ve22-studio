@@ -45,6 +45,8 @@ struct VE22ChainFile: Codable {
     var version = 1
     var name: String
     var items: [VE22ChainItem]
+    /// The rack layout (slots and where the VE-22 sits), when saved by the app.
+    var layout: [String]?
 }
 
 enum VST3Scanner {

@@ -129,6 +129,7 @@ final class Studio: ObservableObject {
     }
 
     func tick() {
+        followPresetChain()
         guard device.loop == .recording else { return }
         device.tick(now: Date().timeIntervalSinceReferenceDate)
     }
@@ -720,6 +721,36 @@ final class Studio: ObservableObject {
     /// The chain rack: a plug-in's chain id, "" for an empty slot, or the VE-22 itself.
     @Published var chainLayout: [String] = UserDefaults.standard.stringArray(forKey: "VE22ChainLayout") ?? []
     static let pedalCell = "VE22"
+
+    /// Plug-in chains saved with user presets, by memory slot.
+    @Published var presetChains: [String: VE22ChainFile] = {
+        let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Documents/VE22 Studio/preset-chains.json")
+        return (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode([String: VE22ChainFile].self, from: $0) } ?? [:]
+    }()
+    private var chainSlot = ""
+
+    /// Keeps the current chain (and its rack layout) with a user preset.
+    func storeChain(for slot: String) {
+        captureChainStates()
+        var file = VE22ChainFile(name: device.memories[slot]?.name ?? slot, items: chain)
+        file.layout = chainLayout
+        presetChains[slot] = file
+        chainSlot = slot
+        try? JSONEncoder().encode(presetChains).write(to: folder.appendingPathComponent("preset-chains.json"), options: .atomic)
+    }
+
+    /// When a preset with a saved chain is loaded, its chain comes with it.
+    func followPresetChain() {
+        guard device.current != chainSlot else { return }
+        chainSlot = device.current
+        guard appMode == .software, let file = presetChains[device.current] else { return }
+        PluginWindows.closeAll()
+        chain = file.items
+        chainLayout = file.layout ?? []
+        fixLayout()
+        chainStatus = "Loaded the chain saved with \(file.name)."
+        chainChanged()
+    }
 
     /// Plug-ins switched on in the Plug-In Manager, for the library.
     var usablePlugins: [VE22Plugin] { plugins.filter { !pluginsOff.contains($0.id) } }

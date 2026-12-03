@@ -402,15 +402,35 @@ struct SaveSheet: View {
     @Binding var isPresented: Bool
     @State private var name = ""
     @State private var slot = "U01"
+    @State private var withChain = true
 
     private var userSlots: [String] { VE22Catalog.slots.filter { $0.hasPrefix("U") } }
+
+    /// What the pedal's screen will show once it is saved.
+    private var preview: VE22Device {
+        var d = m.device
+        d.current = slot
+        d.buffer.name = name.isEmpty ? m.device.buffer.name : String(name.prefix(VE22Device.nameLength))
+        d.edited = false
+        d.message = ""
+        d.screen = .play
+        return d
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Save preset").font(.title3.bold())
-            TextField("Name", text: $name).textFieldStyle(.roundedBorder)
+            PedalHomeScreen(device: preview)
+                .aspectRatio(4.0 / 3.0, contentMode: .fit)
+                .frame(height: 220)
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+                .frame(maxWidth: .infinity)
+            TextField("Preset name", text: $name).textFieldStyle(.roundedBorder).font(.title3)
             Picker("Save to", selection: $slot) {
                 ForEach(userSlots, id: \.self) { s in Text("\(s)   \(m.device.memories[s]?.name ?? "")").tag(s) }
+            }
+            if m.appMode == .software {
+                Toggle("Save my plug-in chain with this preset (\(m.chain.count) plug-in\(m.chain.count == 1 ? "" : "s"))", isOn: $withChain)
             }
             Text("Up to \(VE22Device.nameLength) characters. Saving replaces what's in that slot in the app.").font(.caption).foregroundColor(.secondary)
             HStack {
@@ -418,18 +438,20 @@ struct SaveSheet: View {
                 Button("Cancel") { isPresented = false }.keyboardShortcut(.cancelAction)
                 Button("Save") {
                     m.device.write(to: slot, name: name)
+                    if m.appMode == .software && withChain { m.storeChain(for: slot) }
                     m.scheduleSave()
                     isPresented = false
                 }.keyboardShortcut(.defaultAction)
             }
         }
         .padding(20)
-        .frame(width: 420)
+        .frame(width: 460)
         .onAppear {
             name = m.device.buffer.name
             slot = m.device.current.hasPrefix("U") ? m.device.current
                 : (userSlots.first { m.device.memories[$0]?.origin == .initialized } ?? "U51")
         }
+        .onChange(of: name) { n in if n.count > VE22Device.nameLength { name = String(n.prefix(VE22Device.nameLength)) } }
     }
 }
 
@@ -565,56 +587,7 @@ struct ChainView: View {
     // MARK: Rack
 
     private var rack: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("Vocal chain").font(.title2.bold())
-                Spacer()
-                Button(action: { m.loadChainFile() }) { Label("Open…", systemImage: "folder") }
-                Button(action: { m.saveChainFile() }) { Label("Save…", systemImage: "square.and.arrow.down") }
-            }
-            ScrollView(.horizontal, showsIndicators: true) {
-                HStack(spacing: 10) {
-                    endPill("Input", "mic.fill")
-                    arrow
-                    ForEach(Array(m.chainLayout.enumerated()), id: \.offset) { index, cell in
-                        RackCell(m: m, index: index, cell: cell)
-                        arrow
-                    }
-                    addSlotButton
-                    arrow
-                    endPill("Output", "headphones")
-                }
-                .padding(.vertical, 10).padding(.horizontal, 4)
-            }
-            Text("Drag plug-ins from your library into a slot. Drag a slot to move it. The VE-22 tile can move too: plug-ins to its left run before the pedal, to its right after it.")
-                .font(.caption).foregroundColor(.secondary)
-            if !m.chainStatus.isEmpty { Text(m.chainStatus).font(.caption).foregroundColor(.secondary) }
-        }
-        .card()
-    }
-
-    private var arrow: some View {
-        Image(systemName: "chevron.right").font(.caption.bold()).foregroundColor(.secondary)
-    }
-
-    private func endPill(_ title: String, _ icon: String) -> some View {
-        VStack(spacing: 6) {
-            Image(systemName: icon).font(.title3)
-            Text(title).font(.caption.bold())
-        }
-        .foregroundColor(.secondary)
-        .frame(width: 64, height: 128)
-    }
-
-    private var addSlotButton: some View {
-        Button(action: { m.addSlot() }) {
-            Image(systemName: "plus").font(.system(size: 14, weight: .bold)).foregroundColor(.white)
-                .frame(width: 32, height: 32)
-                .background(Circle().fill(Color.black.opacity(0.85)))
-        }
-        .buttonStyle(.plain)
-        .help("Add another plug-in slot")
-        .onDrop(of: [UTType.plainText], isTargeted: nil) { RackDrop.handle($0, m: m, at: m.chainLayout.count) }
+        ChainRack(m: m, title: "Vocal chain").card()
     }
 
     // MARK: Library
@@ -716,6 +689,110 @@ struct ChainView: View {
     }
 }
 
+/// The vocal chain as rounded-square slots, used on Play and Vocal chain.
+struct ChainRack: View {
+    @ObservedObject var m: Studio
+    var title = "Vocal chain"
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(title).font(.title3.bold())
+                if !m.chainStatus.isEmpty { Text(m.chainStatus).font(.caption).foregroundColor(.secondary).lineLimit(1) }
+                Spacer()
+                Button(action: { m.loadChainFile() }) { Label("Open…", systemImage: "folder") }
+                Button(action: { m.saveChainFile() }) { Label("Save…", systemImage: "square.and.arrow.down") }
+            }
+            ScrollView(.horizontal, showsIndicators: true) {
+                HStack(spacing: 10) {
+                    endPill("Input", "mic.fill")
+                    arrow
+                    ForEach(Array(m.chainLayout.enumerated()), id: \.offset) { index, cell in
+                        RackCell(m: m, index: index, cell: cell)
+                        arrow
+                    }
+                    addSlotButton
+                    arrow
+                    endPill("Output", "headphones")
+                }
+                .padding(.vertical, 8).padding(.horizontal, 4)
+            }
+            Text("Click an empty slot to pick a plug-in, or drag plug-ins in from the library. Drag slots to reorder. Plug-ins left of the VE-22 run before it, right of it after.")
+                .font(.caption).foregroundColor(.secondary)
+        }
+        .onAppear {
+            m.fixLayout()
+            if m.plugins.isEmpty { m.scanPlugins() }
+        }
+    }
+
+    private var arrow: some View {
+        Image(systemName: "chevron.right").font(.caption.bold()).foregroundColor(.secondary)
+    }
+
+    private func endPill(_ title: String, _ icon: String) -> some View {
+        VStack(spacing: 6) {
+            Image(systemName: icon).font(.title3)
+            Text(title).font(.caption.bold())
+        }
+        .foregroundColor(.secondary)
+        .frame(width: 64, height: 128)
+    }
+
+    private var addSlotButton: some View {
+        Button(action: { m.addSlot() }) {
+            Image(systemName: "plus").font(.system(size: 14, weight: .bold)).foregroundColor(.white)
+                .frame(width: 32, height: 32)
+                .background(Circle().fill(Color.black.opacity(0.85)))
+                .overlay(Circle().stroke(Color.white.opacity(0.25)))
+        }
+        .buttonStyle(.plain)
+        .help("Add another plug-in slot")
+        .onDrop(of: [UTType.plainText], isTargeted: nil) { RackDrop.handle($0, m: m, at: m.chainLayout.count) }
+    }
+}
+
+/// Search the library and pick a plug-in for one slot.
+struct PluginPicker: View {
+    @ObservedObject var m: Studio
+    let index: Int
+    @Binding var isPresented: Bool
+    @State private var query = ""
+
+    private var rows: [VE22Plugin] {
+        m.usablePlugins.filter { p in query.isEmpty || [p.name, p.vendor, p.category].contains { $0.localizedCaseInsensitiveContains(query) } }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            TextField("Search plug-ins", text: $query).textFieldStyle(.roundedBorder)
+            if m.usablePlugins.isEmpty {
+                Text(m.scanning ? "Scanning…" : "No plug-ins yet.").foregroundColor(.secondary)
+                Button("Scan for plug-ins") { m.scanPlugins() }.disabled(m.scanning)
+            }
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 1) {
+                    ForEach(rows) { p in
+                        Button(action: { m.dropPlugins([p.id], at: index); isPresented = false }) {
+                            HStack {
+                                Text(p.format.rawValue).font(.caption2.bold()).foregroundColor(.secondary).frame(width: 34, alignment: .leading)
+                                Text(p.name).lineLimit(1)
+                                Spacer()
+                                Text(p.vendor).font(.caption).foregroundColor(.secondary).lineLimit(1)
+                            }
+                            .padding(.vertical, 4).padding(.horizontal, 6)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .frame(width: 380, height: 420)
+    }
+}
+
 /// Drops onto a rack slot: plug-ins from the library, or another slot being moved.
 enum RackDrop {
     static func handle(_ providers: [NSItemProvider], m: Studio, at index: Int) -> Bool {
@@ -760,16 +837,21 @@ struct RackCell: View {
         }
     }
 
+    @State private var picking = false
+
     private var empty: some View {
         ZStack {
             RoundedRectangle(cornerRadius: 22).fill(Color.secondary.opacity(0.06))
             RoundedRectangle(cornerRadius: 22).stroke(Color.secondary.opacity(0.4), style: StrokeStyle(lineWidth: 2, dash: [7, 5]))
             VStack(spacing: 6) {
                 Image(systemName: "plus").font(.title2)
-                Text("Drop a plug-in").font(.caption)
+                Text("Add plug-in").font(.caption)
             }
             .foregroundColor(.secondary)
         }
+        .contentShape(RoundedRectangle(cornerRadius: 22))
+        .onTapGesture { picking = true }
+        .popover(isPresented: $picking, arrowEdge: .bottom) { PluginPicker(m: m, index: index, isPresented: $picking) }
         .contextMenu { Button("Remove slot") { m.removeSlot(index) } }
     }
 
