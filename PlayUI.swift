@@ -183,28 +183,12 @@ struct RenderedPedal: View {
         ZStack {
             ForEach(Array(VE22Footswitch.allCases.enumerated()), id: \.offset) { index, f in
                 ZStack {
-                    FootswitchVisual(lit: footswitchLit(f), color: f == .harmony ? Theme.glow : Theme.accent)
+                    FootswitchVisual(lit: m.device.footswitchLit(f), color: f == .harmony ? Theme.glow : Theme.accent)
                     FootswitchHotspot(m: m, footswitch: f, lit: false)
                 }
                 .frame(width: w * 0.16, height: w * 0.16)
                 .position(x: w * [0.17, 0.5, 0.83][index], y: h * 0.78)
             }
-        }
-    }
-
-    private func footswitchLit(_ f: VE22Footswitch) -> Bool {
-        let d = m.device
-        guard !d.bypass else { return false }
-        if d.mode == .manual {
-            let function = d.choice("MANUAL PEDAL/\(f.rawValue.uppercased()) FUNCTION")
-            return ["HARMONY", "EFFECT", "ECHO"].contains(function) && d.value("\(function)/SW") == 1
-        }
-        switch f {
-        case .harmony:
-            let function = d.choice("MEMORY PEDAL/FUNCTION")
-            return ["HARMONY", "EFFECT", "ECHO"].contains(function) && d.value("\(function)/SW") == 1
-        case .effect: return d.loop != .off
-        case .echo: return d.loop == .recording || d.loop == .overdubbing
         }
     }
 
@@ -240,29 +224,29 @@ struct PlayView: View {
     private let meters = Timer.publish(every: 0.1, on: .main, in: .common).autoconnect()
 
     var body: some View {
-        HStack(alignment: .top, spacing: 18) {
-            PresetBrowser(m: m).frame(width: 270)
-                .onReceive(meters) { _ in m.updateLevels() }
-            VStack(alignment: .leading, spacing: 14) {
-                PresetBar(m: m)
-                HStack(alignment: .center, spacing: 12) {
-                    if m.audioMode == .pedal { LevelMeter(level: m.sourceLevel, label: "IN").frame(height: 300) }
-                    RenderedPedal(m: m)
-                        .overlay(RoundedRectangle(cornerRadius: 30).stroke(Theme.glow, lineWidth: dropTargeted ? 4 : 0))
-                        .onDrop(of: [UTType.plainText], isTargeted: $dropTargeted) { providers in
-                            guard let provider = providers.first else { return false }
-                            _ = provider.loadObject(ofClass: NSString.self) { object, _ in
-                                guard let slot = object as? String, VE22Catalog.slots.contains(slot) else { return }
-                                DispatchQueue.main.async { m.device.select(slot); m.scheduleSave() }
-                            }
-                            return true
-                        }
-                    LevelMeter(level: m.audioMode == .pedal ? m.returnLevel : m.sourceLevel, label: "OUT").frame(height: 300)
+        VStack(alignment: .leading, spacing: 12) {
+            PresetBar(m: m)
+            Color.clear
+                .aspectRatio(Faceplate.width / Faceplate.height, contentMode: .fit)
+                .frame(maxWidth: Faceplate.width * 1.2)
+                .overlay(GeometryReader { g in
+                    Faceplate(m: m)
+                        .frame(width: Faceplate.width, height: Faceplate.height)
+                        .scaleEffect(g.size.width / Faceplate.width)
+                        .frame(width: g.size.width, height: g.size.height)
+                })
+                .overlay(RoundedRectangle(cornerRadius: 22).stroke(Theme.glow, lineWidth: dropTargeted ? 4 : 0))
+                .onDrop(of: [UTType.plainText], isTargeted: $dropTargeted) { providers in
+                    guard let provider = providers.first else { return false }
+                    _ = provider.loadObject(ofClass: NSString.self) { object, _ in
+                        guard let slot = object as? String, VE22Catalog.slots.contains(slot) else { return }
+                        DispatchQueue.main.async { m.device.select(slot); m.scheduleSave() }
+                    }
+                    return true
                 }
-                BlockPanel(m: m)
-            }
-            .frame(maxWidth: .infinity)
+                .frame(maxWidth: .infinity)
         }
+        .onReceive(meters) { _ in m.updateLevels() }
     }
 
     private var topBar: some View {
@@ -638,5 +622,604 @@ struct PresetBar: View {
             .buttonStyle(.borderless)
             .padding(.horizontal, 8).padding(.vertical, 6)
             .background(RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(0.07)))
+    }
+}
+
+// MARK: - Faceplate
+//
+// The Play page drawn as one instrument panel: sections around a central
+// screen, the way Nexus lays out its synth, in the VE-22's dark body with
+// its blocks, knobs, screen and footswitches.
+
+extension VE22Device {
+    /// Whether a footswitch's light is on, following the pedal's rules.
+    func footswitchLit(_ f: VE22Footswitch) -> Bool {
+        guard !bypass else { return false }
+        if mode == .manual {
+            let function = choice("MANUAL PEDAL/\(f.rawValue.uppercased()) FUNCTION")
+            return ["HARMONY", "EFFECT", "ECHO"].contains(function) && value("\(function)/SW") == 1
+        }
+        switch f {
+        case .harmony:
+            let function = choice("MEMORY PEDAL/FUNCTION")
+            return ["HARMONY", "EFFECT", "ECHO"].contains(function) && value("\(function)/SW") == 1
+        case .effect: return loop != .off
+        case .echo: return loop == .recording || loop == .overdubbing
+        }
+    }
+}
+
+enum Face {
+    static let plate = LinearGradient(colors: [Color(white: 0.19), Color(white: 0.10)], startPoint: .top, endPoint: .bottom)
+    static let section = Color.white.opacity(0.035)
+    static let ink = Color.white.opacity(0.9)
+    static let dim = Color.white.opacity(0.4)
+    static let lcd = LinearGradient(colors: [Color(red: 0.70, green: 0.84, blue: 0.96), Color(red: 0.52, green: 0.70, blue: 0.90)],
+                                    startPoint: .top, endPoint: .bottom)
+    static let lcdInk = Color(red: 0.05, green: 0.12, blue: 0.25)
+    static let lcdBar = Color(red: 0.28, green: 0.45, blue: 0.68)
+    static let led = Theme.glow
+}
+
+/// Section title in a dark tab, with slashes and a rule.
+struct FaceHeader: View {
+    let title: String
+    var more: (() -> Void)?
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Text(title).font(.system(size: 15, weight: .heavy)).foregroundColor(.white)
+                .padding(.leading, 10).padding(.trailing, 14).padding(.vertical, 3)
+                .background(Color.black.opacity(0.6))
+            Text("//").font(.system(size: 15, weight: .heavy)).italic().foregroundColor(Face.dim)
+            Rectangle().fill(Color.black.opacity(0.55)).frame(height: 2)
+            if let more = more {
+                Button(action: more) { Image(systemName: "slider.horizontal.3").foregroundColor(Face.dim) }
+                    .buttonStyle(.plain).help("All settings for \(title)")
+            }
+        }
+    }
+}
+
+/// Knob with a ring of tick marks that light up to the value.
+struct FaceKnobCap: View {
+    let value: Double
+
+    var body: some View {
+        GeometryReader { g in
+            let s = min(g.size.width, g.size.height)
+            ZStack {
+                ForEach(0..<21, id: \.self) { i in
+                    Capsule().fill(Double(i) / 20 <= value + 0.001 ? Face.led : Color.black.opacity(0.65))
+                        .frame(width: s * 0.04, height: s * 0.1)
+                        .offset(y: -s * 0.45)
+                        .rotationEffect(.degrees(-135 + 270 * Double(i) / 20))
+                }
+                Circle()
+                    .fill(RadialGradient(colors: [Color(white: 0.34), Color(white: 0.05)], center: UnitPoint(x: 0.35, y: 0.3),
+                                         startRadius: 1, endRadius: s * 0.45))
+                    .frame(width: s * 0.72, height: s * 0.72)
+                    .shadow(color: .black.opacity(0.7), radius: 4, y: 3)
+                Capsule().fill(Color.white)
+                    .frame(width: s * 0.05, height: s * 0.2)
+                    .offset(y: -s * 0.24)
+                    .rotationEffect(.degrees(-135 + 270 * min(1, max(0, value))))
+            }
+            .frame(width: s, height: s)
+            .position(x: g.size.width / 2, y: g.size.height / 2)
+        }
+    }
+}
+
+/// A parameter knob: drag up or down, double-click to reset.
+struct FaceKnob: View {
+    @ObservedObject var m: Studio
+    let parameter: VE22Parameter
+    var size: CGFloat = 46
+    @State private var dragStart: Int?
+
+    var body: some View {
+        let range = m.device.range(parameter.id)
+        let value = m.device.value(parameter.id)
+        let span = max(1, range.upperBound - range.lowerBound)
+        let fraction = Double(value - range.lowerBound) / Double(span)
+        return VStack(spacing: 3) {
+            FaceKnobCap(value: fraction)
+                .frame(width: size, height: size)
+                .contentShape(Circle())
+                .gesture(DragGesture(minimumDistance: 1)
+                    .onChanged { g in
+                        if dragStart == nil { dragStart = value }
+                        let delta = Int((-g.translation.height / 150 * Double(span)).rounded())
+                        m.setParameter(parameter.id, min(range.upperBound, max(range.lowerBound, (dragStart ?? value) + delta)))
+                    }
+                    .onEnded { _ in dragStart = nil })
+                .onTapGesture(count: 2) { m.setParameter(parameter.id, parameter.initial) }
+                .help("\(VE22Names.label(parameter)) • drag up or down • double-click to reset")
+            Text(VE22Names.label(parameter).lowercased()).font(.system(size: 12, weight: .semibold)).foregroundColor(Face.ink)
+                .lineLimit(1).minimumScaleFactor(0.6)
+            Text(VE22Names.display(m.device, parameter)).font(.system(size: 10, weight: .bold).monospacedDigit())
+                .foregroundColor(dragStart == nil ? Face.dim : Face.led).lineLimit(1)
+        }
+        .frame(width: size + 34)
+    }
+}
+
+/// Square on/off button with an LED above it.
+struct FaceSwitch: View {
+    let on: Bool
+    let label: String
+    let action: () -> Void
+
+    var body: some View {
+        VStack(spacing: 5) {
+            Circle().fill(on ? Face.led : Color.black.opacity(0.7)).frame(width: 9, height: 9)
+                .shadow(color: on ? Face.led : .clear, radius: 5)
+            Button(action: action) {
+                RoundedRectangle(cornerRadius: 3)
+                    .fill(LinearGradient(colors: [Color(white: 0.36), Color(white: 0.17)], startPoint: .top, endPoint: .bottom))
+                    .frame(width: 40, height: 40)
+                    .overlay(RoundedRectangle(cornerRadius: 3).stroke(Color.black.opacity(0.7)))
+                    .shadow(color: .black.opacity(0.5), radius: 2, y: 2)
+            }
+            .buttonStyle(.plain)
+            .help(on ? "Turn off" : "Turn on")
+            Text(label).font(.system(size: 12, weight: .semibold)).foregroundColor(Face.ink)
+        }
+    }
+}
+
+/// A choice: LED radio list for a few options, a screen-style list otherwise.
+struct FaceChoice: View {
+    @ObservedObject var m: Studio
+    let id: String
+    let block: String
+    let label: String
+    var width: CGFloat = 150
+    @State private var open = false
+
+    private var choices: [String] { VE22Catalog.byId[id]?.choices ?? [] }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if choices.count <= 4 { radios } else { picker }
+            Text(label).font(.system(size: 12, weight: .semibold)).foregroundColor(Face.ink)
+        }
+    }
+
+    private var radios: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(choices.indices, id: \.self) { i in
+                Button(action: { m.setParameter(id, i) }) {
+                    HStack(spacing: 6) {
+                        Circle().fill(i == m.device.value(id) ? Face.led : Color.black.opacity(0.7)).frame(width: 9, height: 9)
+                        Text(VE22Names.value(choices[i], block: block).lowercased()).font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(Face.ink)
+                    }
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private var picker: some View {
+        Button(action: { open.toggle() }) {
+            HStack(spacing: 4) {
+                Text(VE22Names.value(choices[safe: m.device.value(id)] ?? "", block: block)).lineLimit(1).minimumScaleFactor(0.7)
+                Spacer(minLength: 2)
+                Image(systemName: "chevron.up.chevron.down")
+            }
+            .font(.system(size: 12, weight: .bold))
+            .foregroundColor(Face.lcdInk)
+            .padding(.horizontal, 8).padding(.vertical, 5)
+            .frame(width: width)
+            .background(RoundedRectangle(cornerRadius: 4).fill(Face.lcd))
+            .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color.black.opacity(0.6), lineWidth: 2))
+        }
+        .buttonStyle(.plain)
+        .popover(isPresented: $open, arrowEdge: .bottom) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 1) {
+                    ForEach(choices.indices, id: \.self) { i in
+                        Button(action: { m.setParameter(id, i); open = false }) {
+                            Text(VE22Names.value(choices[i], block: block))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.vertical, 4).padding(.horizontal, 8)
+                                .background(i == m.device.value(id) ? Theme.accent.opacity(0.85) : Color.clear)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(6)
+            }
+            .frame(width: 220, height: min(360, CGFloat(choices.count) * 26 + 12))
+        }
+    }
+}
+
+/// One effect block as a panel section.
+struct FaceBlock: View {
+    @ObservedObject var m: Studio
+    let block: String
+    /// Side panels stack the switch above the knobs; bottom panels put it on the left.
+    let side: Bool
+
+    private var on: Bool { m.device.value("\(block)/SW") == 1 }
+
+    private var knobs: [VE22Parameter] {
+        m.device.visible(in: block).filter { $0.label != "SW" && $0.label != "TYPE" && $0.choices == nil && !$0.label.contains("PAN") }
+            .prefix(block == "DYNAMICS" ? 9 : 6).map { $0 }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            FaceHeader(title: VE22Names.blocks[block] ?? block.capitalized, more: { m.page = block })
+            if side {
+                VStack(alignment: .leading, spacing: 12) {
+                    controls
+                    grid
+                }
+            } else {
+                HStack(alignment: .top, spacing: 14) {
+                    controls
+                    grid
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 10).fill(Face.section))
+    }
+
+    private var controls: some View {
+        HStack(alignment: .top, spacing: 14) {
+            FaceSwitch(on: on, label: "on") { m.setParameter("\(block)/SW", on ? 0 : 1) }
+            VStack(alignment: .leading, spacing: 10) {
+                if VE22Catalog.byId["\(block)/TYPE"] != nil {
+                    FaceChoice(m: m, id: "\(block)/TYPE", block: block, label: "type", width: side ? 160 : 140)
+                }
+                if block == "HARMONY" { FaceChoice(m: m, id: "HARMONY/KEY", block: block, label: "key", width: 160) }
+                if block == "DYNAMICS" { FaceChoice(m: m, id: "DYNAMICS/MID FREQ", block: block, label: "mid freq", width: 160) }
+            }
+        }
+    }
+
+    private var grid: some View {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: 3), spacing: 8) {
+            ForEach(knobs) { p in FaceKnob(m: m, parameter: p) }
+        }
+        .opacity(on ? 1 : 0.45)
+    }
+}
+
+/// Category and preset lists on a backlit screen, with the loaded name below.
+struct FaceScreen: View {
+    @ObservedObject var m: Studio
+    @State private var tab = "library"
+    @State private var category = "All"
+    @State private var query = ""
+    @State private var highlighted: String?
+
+    private static let categories = ["All", "My presets", "HARMONY", "ECHO", "EFFECT", "MUSIC", "SFX", "INSTRUMENT"]
+
+    private var slots: [String] {
+        VE22Catalog.slots.filter { slot in
+            let patch = m.device.memories[slot]
+            let factory = VE22Factory.sound(for: slot)
+            switch category {
+            case "All": break
+            case "My presets": if !(patch?.origin == .user || patch?.origin == .imported || patch?.origin == .pedal) { return false }
+            default: if factory?.category != category || patch?.origin != .factory { return false }
+            }
+            let q = query.trimmingCharacters(in: .whitespaces)
+            return q.isEmpty || [slot, patch?.name ?? "", factory?.category ?? ""].contains { $0.localizedCaseInsensitiveContains(q) }
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            VStack(spacing: 6) {
+                sideTab("library")
+                sideTab("pedal")
+                Spacer()
+            }
+            .padding(.top, 40)
+            VStack(spacing: 0) {
+                HStack {
+                    Text("VE-22").font(.system(size: 22, weight: .black)).italic().foregroundColor(.white)
+                    Text("STUDIO").font(.system(size: 13, weight: .heavy)).foregroundColor(Face.dim)
+                    Spacer()
+                    Circle().fill(m.audioRunning ? Face.led : Color.black.opacity(0.7)).frame(width: 9, height: 9)
+                    Text(m.appMode == .software ? "virtual" : "pedal").font(.system(size: 13, weight: .semibold)).foregroundColor(Face.ink)
+                }
+                .padding(.horizontal, 6).padding(.bottom, 8)
+                glass
+            }
+        }
+        .padding(14)
+        .background(RoundedRectangle(cornerRadius: 16).fill(LinearGradient(colors: [Color(white: 0.24), Color(white: 0.13)],
+                                                                          startPoint: .top, endPoint: .bottom)))
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.white.opacity(0.08)))
+        .shadow(color: .black.opacity(0.5), radius: 8, y: 4)
+    }
+
+    private func sideTab(_ name: String) -> some View {
+        Button(action: { tab = name }) {
+            Text(name).font(.system(size: 11, weight: .semibold))
+                .foregroundColor(tab == name ? Face.lcdInk : Face.ink)
+                .frame(width: 58).padding(.vertical, 6)
+                .background(RoundedRectangle(cornerRadius: 3).fill(tab == name ? Color.white.opacity(0.85) : Color.white.opacity(0.08)))
+        }
+        .buttonStyle(.plain)
+        .padding(.trailing, 6)
+    }
+
+    private var glass: some View {
+        ZStack {
+            Face.lcd
+            if tab == "library" { library } else { pedalScreen }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 4))
+        .padding(6)
+        .background(RoundedRectangle(cornerRadius: 6).fill(Color.black))
+    }
+
+    private var pedalScreen: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            barTitle("pedal screen")
+            LCD(device: m.device).foregroundColor(Face.lcdInk).padding(10)
+            Spacer(minLength: 0)
+            Text("Use the knobs, MENU and EXIT below as you would on the pedal.").font(.system(size: 11)).foregroundColor(Face.lcdInk.opacity(0.7))
+        }
+        .padding(10)
+    }
+
+    private var library: some View {
+        VStack(spacing: 8) {
+            HStack(alignment: .top, spacing: 10) {
+                VStack(alignment: .leading, spacing: 4) {
+                    barTitle("category")
+                    categoryList
+                }
+                .frame(width: 170)
+                VStack(alignment: .leading, spacing: 4) {
+                    searchBar
+                    presetList
+                }
+            }
+            nameBar
+        }
+        .padding(10)
+    }
+
+    private func barTitle(_ text: String) -> some View {
+        HStack(spacing: 4) {
+            Text(text).font(.system(size: 12, weight: .semibold)).foregroundColor(.white)
+            Text("///").font(.system(size: 12, weight: .heavy)).italic().foregroundColor(.white.opacity(0.4))
+            Spacer()
+        }
+        .padding(.horizontal, 8).padding(.vertical, 3)
+        .background(Face.lcdBar)
+    }
+
+    private var categoryList: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 1) {
+                ForEach(Self.categories, id: \.self) { c in
+                    Button(action: { category = c }) {
+                        HStack(spacing: 6) {
+                            Image(systemName: c == "My presets" ? "person.crop.circle" : "folder")
+                            Text(c == "All" || c == "My presets" ? c : VE22Names.category(c)).lineLimit(1)
+                            Spacer(minLength: 0)
+                        }
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundColor(category == c ? .white : Face.lcdInk)
+                        .padding(.vertical, 3).padding(.horizontal, 6)
+                        .background(category == c ? Face.lcdBar : Color.clear)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    private var searchBar: some View {
+        HStack(spacing: 6) {
+            Text("preset").font(.system(size: 12, weight: .semibold)).foregroundColor(.white)
+            Text("///").font(.system(size: 12, weight: .heavy)).italic().foregroundColor(.white.opacity(0.4))
+            Spacer()
+            Image(systemName: "magnifyingglass").font(.system(size: 11)).foregroundColor(.white.opacity(0.8))
+            TextField("search", text: $query).textFieldStyle(.plain).font(.system(size: 12)).foregroundColor(.white).frame(width: 120)
+            if !query.isEmpty {
+                Button(action: { query = "" }) { Image(systemName: "xmark.circle.fill").foregroundColor(.white.opacity(0.8)) }.buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 8).padding(.vertical, 3)
+        .background(Face.lcdBar)
+    }
+
+    private var presetList: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    ForEach(slots, id: \.self) { slot in row(slot).id(slot) }
+                }
+            }
+            .onAppear { proxy.scrollTo(m.device.current, anchor: .center) }
+        }
+    }
+
+    private func row(_ slot: String) -> some View {
+        let loaded = m.device.current == slot
+        let lit = loaded || highlighted == slot
+        return HStack(spacing: 8) {
+            Text(slot).font(.system(size: 11, design: .monospaced)).frame(width: 28, alignment: .leading).opacity(0.7)
+            Text(m.device.memories[slot]?.name ?? "—").font(.system(size: 14, weight: .medium)).lineLimit(1)
+            Spacer(minLength: 0)
+            if loaded { Image(systemName: "speaker.wave.2.fill").font(.system(size: 10)) }
+        }
+        .foregroundColor(lit ? .white : Face.lcdInk)
+        .padding(.vertical, 3).padding(.horizontal, 6)
+        .background(lit ? Face.lcdBar.opacity(loaded ? 1 : 0.6) : Color.clear)
+        .contentShape(Rectangle())
+        .onTapGesture(count: 2) { m.device.select(slot); m.scheduleSave() }
+        .onTapGesture { highlighted = slot }
+        .onDrag { NSItemProvider(object: slot as NSString) }
+        .help("Double-click to load")
+    }
+
+    private var nameBar: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 8) {
+                barTitle("name")
+                Button(action: { m.device.step(-1); m.scheduleSave() }) { Image(systemName: "arrowtriangle.left.fill") }
+                    .buttonStyle(.plain).foregroundColor(Face.lcdInk).help("Previous preset")
+                Button(action: { m.device.step(1); m.scheduleSave() }) { Image(systemName: "arrowtriangle.right.fill") }
+                    .buttonStyle(.plain).foregroundColor(Face.lcdInk).help("Next preset")
+                barTitle("info").frame(width: 150)
+            }
+            HStack(alignment: .lastTextBaseline) {
+                Text(m.device.buffer.name).font(.system(size: 30, weight: .regular)).foregroundColor(Face.lcdInk).lineLimit(1)
+                if m.device.edited { Text("edited").font(.system(size: 12, weight: .semibold)).foregroundColor(.orange) }
+                Spacer()
+                VStack(alignment: .trailing, spacing: 1) {
+                    Text("memory \(m.device.current)")
+                    Text("key \(VE22Catalog.keys[safe: m.device.value("HARMONY/KEY")] ?? "–")")
+                }
+                .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                .foregroundColor(Face.lcdInk.opacity(0.75))
+                .frame(width: 150, alignment: .trailing)
+            }
+        }
+    }
+}
+
+/// Meters and the PHONES knob.
+struct FaceOutput: View {
+    @ObservedObject var m: Studio
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            FaceHeader(title: "Output")
+            HStack(alignment: .top, spacing: 10) {
+                if m.audioMode == .pedal { LevelMeter(level: m.sourceLevel, label: "IN").frame(height: 140) }
+                LevelMeter(level: m.audioMode == .pedal ? m.returnLevel : m.sourceLevel, label: "OUT").frame(height: 140)
+                Spacer(minLength: 0)
+                VStack(spacing: 4) {
+                    ZStack {
+                        FaceKnobCap(value: Double(m.device.phones) / 100)
+                        KnobHotspot(m: m, knob: .phones, outlined: false)
+                    }
+                    .frame(width: 54, height: 54)
+                    Text("phones").font(.system(size: 12, weight: .semibold)).foregroundColor(Face.ink)
+                    Text("\(m.device.phones)").font(.system(size: 10, weight: .bold).monospacedDigit()).foregroundColor(Face.dim)
+                }
+                .padding(.top, 30)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 10).fill(Face.section))
+    }
+}
+
+/// The pedal's own controls: MEMORY, EXIT, MENU and the three footswitches.
+struct FacePedalStrip: View {
+    @ObservedObject var m: Studio
+
+    var body: some View {
+        HStack(spacing: 22) {
+            VStack(spacing: 4) {
+                ZStack {
+                    FaceKnobCap(value: Double(VE22Catalog.slots.firstIndex(of: m.device.current) ?? 0) / Double(max(1, VE22Catalog.slots.count - 1)))
+                    KnobHotspot(m: m, knob: .memory, outlined: false)
+                }
+                .frame(width: 54, height: 54)
+                Text("MEMORY").font(.system(size: 11, weight: .heavy)).foregroundColor(Face.ink)
+            }
+            pedalButton("EXIT", .exit, "EXIT • hold to lock")
+            pedalButton("MENU", .menu, "MENU • press twice for DYNAMICS")
+            Spacer(minLength: 10)
+            footswitch(.harmony, "HARMONY", "BYPASS")
+            footswitch(.effect, "▼ EFFECT", "LOOP: HOLD")
+            footswitch(.echo, "▲ ECHO", "MEMORY / MANUAL")
+            Spacer(minLength: 10)
+            Text("BOSS-style controls").font(.system(size: 10)).foregroundColor(Face.dim).frame(width: 70)
+        }
+        .padding(.horizontal, 16).padding(.vertical, 10)
+        .background(RoundedRectangle(cornerRadius: 10).fill(Color.black.opacity(0.25)))
+    }
+
+    private func pedalButton(_ title: String, _ button: VE22Button, _ help: String) -> some View {
+        VStack(spacing: 4) {
+            ZStack {
+                Circle().fill(RadialGradient(colors: [Color(white: 0.35), Color(white: 0.06)], center: .topLeading, startRadius: 1, endRadius: 26))
+                    .shadow(color: .black.opacity(0.6), radius: 3, y: 2)
+                PressHotspot(help: help, outlined: false) { m.button(button, released: $0) }
+            }
+            .frame(width: 34, height: 34)
+            Text(title).font(.system(size: 11, weight: .heavy)).foregroundColor(Face.ink)
+        }
+    }
+
+    private func footswitch(_ f: VE22Footswitch, _ title: String, _ hint: String) -> some View {
+        VStack(spacing: 4) {
+            ZStack {
+                FootswitchVisual(lit: m.device.footswitchLit(f), color: f == .harmony ? Theme.glow : Theme.accent)
+                FootswitchHotspot(m: m, footswitch: f, lit: false)
+            }
+            .frame(width: 70, height: 70)
+            Text(title).font(.system(size: 11, weight: .heavy)).foregroundColor(Face.ink)
+            Text(hint).font(.system(size: 9)).foregroundColor(Face.dim)
+        }
+    }
+}
+
+/// The whole instrument panel, drawn at a fixed size and scaled to fit.
+struct Faceplate: View {
+    @ObservedObject var m: Studio
+    static let width: CGFloat = 1180
+    static let height: CGFloat = 860
+
+    var body: some View {
+        VStack(spacing: 10) {
+            HStack(alignment: .top, spacing: 10) {
+                FaceBlock(m: m, block: "DYNAMICS", side: true).frame(width: 290)
+                FaceScreen(m: m)
+                FaceBlock(m: m, block: "HARMONY", side: true).frame(width: 290)
+            }
+            .frame(height: 440)
+            HStack(alignment: .top, spacing: 10) {
+                FaceBlock(m: m, block: "EFFECT", side: false)
+                FaceBlock(m: m, block: "ECHO", side: false)
+                FaceOutput(m: m).frame(width: 210)
+            }
+            .frame(height: 220)
+            FacePedalStrip(m: m).frame(height: 130)
+        }
+        .padding(.horizontal, 34).padding(.vertical, 18)
+        .background(plate)
+    }
+
+    private var plate: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 22).fill(Face.plate)
+            RoundedRectangle(cornerRadius: 22).stroke(Color.white.opacity(0.1), lineWidth: 1)
+            VStack {
+                HStack { screw; Spacer(); screw }
+                Spacer()
+                HStack { screw; Spacer(); screw }
+            }
+            .padding(10)
+        }
+        .shadow(color: .black.opacity(0.45), radius: 16, y: 8)
+    }
+
+    private var screw: some View {
+        Circle().fill(RadialGradient(colors: [Color(white: 0.5), Color(white: 0.15)], center: .topLeading, startRadius: 1, endRadius: 10))
+            .frame(width: 13, height: 13)
+            .overlay(Rectangle().fill(Color.black.opacity(0.6)).frame(width: 8, height: 1.5).rotationEffect(.degrees(35)))
     }
 }
