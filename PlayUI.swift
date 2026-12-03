@@ -1251,16 +1251,57 @@ struct PluginWindow: View {
     }
 
     private var statusLine: some View {
-        HStack(spacing: 16) {
-            Text("\(m.installedVersion)  APP")
-            Text(m.appMode == .software ? "Virtual VE-22" : "VE-22 pedal")
-            Text(m.audioRunning ? m.audioStatus : "Not listening").lineLimit(1)
-            Spacer()
-            Text("Double-click a preset to load it • double-click a knob to reset it")
+        HStack(spacing: 12) {
+            HStack(spacing: 12) {
+                Text("\(m.installedVersion)  APP")
+                Divider().frame(height: 16)
+                Text(m.appMode == .software ? "Virtual VE-22" : "VE-22 pedal")
+                Divider().frame(height: 16)
+            }
+            Spacer(minLength: 8)
+            pill(.harmony, "Harmony")
+            pill(.effect, "Effect")
+            pill(.echo, "Echo")
+            Spacer(minLength: 8)
+            stepper("Key", VE22Catalog.keys[safe: m.device.value("HARMONY/KEY")] ?? "–", "HARMONY/KEY")
+            stepper("BPM", "\(m.device.value("MEMORY SETTING/BPM"))", "MEMORY SETTING/BPM")
         }
         .font(.system(size: 11)).foregroundColor(Face.dim)
-        .padding(.horizontal, 16).padding(.vertical, 6)
+        .padding(.horizontal, 16).padding(.vertical, 5)
         .background(Color.black.opacity(0.5))
+    }
+
+    /// One of the pedal's three main knobs, as a small pill like a macro control.
+    private func pill(_ knob: VE22Knob, _ title: String) -> some View {
+        let block = title.uppercased()
+        let id = VE22Catalog.playParameter(block: block, type: m.device.choice("\(block)/TYPE"))
+        let r = m.device.range(id)
+        let f = r.upperBound > r.lowerBound ? Double(m.device.value(id) - r.lowerBound) / Double(r.upperBound - r.lowerBound) : 0
+        return HStack(spacing: 8) {
+            Image(systemName: "arrow.up.and.down.and.arrow.left.and.right").font(.system(size: 10))
+            Text(title).font(.system(size: 12, weight: .medium)).foregroundColor(Face.ink).frame(width: 56, alignment: .leading)
+            ZStack {
+                Circle().stroke(Color.white.opacity(0.12), lineWidth: 3)
+                Circle().trim(from: 0, to: 0.75 * f).stroke(Face.led, style: StrokeStyle(lineWidth: 3, lineCap: .round)).rotationEffect(.degrees(135))
+                KnobHotspot(m: m, knob: knob, outlined: false)
+            }
+            .frame(width: 20, height: 20)
+        }
+        .padding(.horizontal, 10).padding(.vertical, 4)
+        .background(Capsule().fill(Color.white.opacity(0.07)))
+        .help("The pedal's \(title.uppercased()) knob: drag to turn")
+    }
+
+    private func stepper(_ title: String, _ value: String, _ id: String) -> some View {
+        HStack(spacing: 6) {
+            Text(title).foregroundColor(Face.dim)
+            Button(action: { m.setParameter(id, m.device.value(id) - 1) }) { Image(systemName: "minus") }.buttonStyle(.plain)
+            Text(value).font(.system(size: 12, weight: .bold).monospacedDigit()).foregroundColor(.white).frame(minWidth: 44)
+            Button(action: { m.setParameter(id, m.device.value(id) + 1) }) { Image(systemName: "plus") }.buttonStyle(.plain)
+        }
+        .foregroundColor(Face.ink)
+        .padding(.horizontal, 10).padding(.vertical, 4)
+        .background(RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(0.07)))
     }
 }
 
@@ -1291,6 +1332,15 @@ struct PluginTopBar: View {
                 page("waveform", "AUDIO", "Audio")
                 page("gearshape.fill", "SYS", "Settings")
             }
+            VStack(spacing: 2) {
+                ZStack {
+                    FaceKnobCap(value: Double(m.device.phones) / 100)
+                    KnobHotspot(m: m, knob: .phones, outlined: false)
+                }
+                .frame(width: 30, height: 30)
+                Text("Output").font(.system(size: 9, weight: .semibold)).foregroundColor(Face.ink)
+            }
+            .help("PHONES/LINE level: drag to turn")
             listen
         }
         .padding(.horizontal, 16).padding(.vertical, 10)
