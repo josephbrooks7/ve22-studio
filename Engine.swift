@@ -664,3 +664,73 @@ struct VE22Device: Codable, Equatable {
 extension Array {
     subscript(safe index: Int) -> Element? { indices.contains(index) ? self[index] : nil }
 }
+
+// MARK: Signal flow and custom presets
+
+struct VE22FlowBlock: Equatable {
+    var name: String
+    var on: Bool
+    var detail: String
+}
+
+extension VE22Device {
+    /// The signal path of the edit buffer, in the order the Reference Manual
+    /// gives: MIC → DYNAMICS (with EQ) → HARMONY → EFFECT → memory VOLUME →
+    /// ECHO → OUT LEVEL → OUTPUT. USB audio from the computer joins at the
+    /// last stage (MIX IN). USB INPUT feeds the effects in VENDOR mode.
+    var signalFlow: [VE22FlowBlock] {
+        var blocks: [VE22FlowBlock] = []
+        blocks.append(VE22FlowBlock(name: "MIC", on: true, detail: "GAIN \(choice("MIC/GAIN")) • LOW CUT \(choice("MIC/LOW CUT"))"))
+        let dynamics = ["ENHANCE", "COMP", "DE-ESSER", "NS"].filter { value("DYNAMICS/\($0)") > 0 }
+            .map { "\($0) \(value("DYNAMICS/\($0)"))" }
+        let eq = ["EQ LEVEL", "LOW GAIN", "MID GAIN", "HIGH GAIN"].contains { value("DYNAMICS/\($0)") != 0 }
+        blocks.append(VE22FlowBlock(name: "DYNAMICS", on: value("DYNAMICS/SW") == 1,
+                                    detail: (dynamics + (eq ? ["EQ"] : [])).joined(separator: " • ").ifEmpty("No processing set")))
+        blocks.append(VE22FlowBlock(name: "HARMONY", on: value("HARMONY/SW") == 1,
+                                    detail: "\(choice("HARMONY/TYPE")) • KEY \(choice("HARMONY/KEY")) • E.LEVEL \(value("HARMONY/E.LEVEL"))"))
+        let effectType = choice("EFFECT/TYPE")
+        let effectMain = VE22Catalog.playParameter(block: "EFFECT", type: effectType)
+        blocks.append(VE22FlowBlock(name: "EFFECT", on: value("EFFECT/SW") == 1,
+                                    detail: "\(effectType) • \(VE22Catalog.byId[effectMain]?.label ?? "") \(text(effectMain))"))
+        blocks.append(VE22FlowBlock(name: "VOLUME", on: true, detail: "\(liveVolume)"))
+        blocks.append(VE22FlowBlock(name: "ECHO", on: value("ECHO/SW") == 1,
+                                    detail: "\(choice("ECHO/TYPE")) • LEVEL \(value("ECHO/LEVEL")) • MASTER \(value("ECHO/MST LEVEL"))"))
+        blocks.append(VE22FlowBlock(name: "OUT LEVEL", on: true, detail: "\(value("MEMORY SETTING/OUT LEVEL"))"))
+        blocks.append(VE22FlowBlock(name: "OUTPUT", on: !bypass,
+                                    detail: "\(choice("OUTPUT/MODE")) • MASTER \(value("OUTPUT/MST LEVEL"))\(bypass ? " • BYPASS" : "")"))
+        return blocks
+    }
+
+    /// Starts a new preset from initial settings in the edit buffer.
+    mutating func newPreset(name: String = "NEW PRESET") {
+        buffer = VE22Patch(name: name, values: [:], origin: .user)
+        edited = true
+        screen = .play
+    }
+
+    /// Steps to enter the edit buffer on the pedal by hand and write it to
+    /// a memory. Lists each block's switch and type, and every setting that
+    /// differs from its initial value.
+    func dialInSheet(writeTo slot: String) -> [String] {
+        var lines = ["On the pedal, select any memory. Changes stay temporary until you write them."]
+        for block in ["DYNAMICS", "HARMONY", "EFFECT", "ECHO", "MEMORY SETTING", "MEMORY PEDAL", "MANUAL PEDAL", "CTL 1,2/EXP"] {
+            let settings = visible(in: block).filter { p in
+                p.scope != .system && (p.label == "SW" || p.label == "TYPE" || value(p.id) != p.initial)
+            }
+            guard !settings.isEmpty else { continue }
+            let list = settings.map { "\($0.label) \(text($0.id))" }.joined(separator: ", ")
+            let hint = ["HARMONY", "EFFECT", "ECHO"].contains(block) ? " (push the knob for on/off, push and turn it for TYPE)" : ""
+            lines.append("MENU → \(block): \(list)\(hint)")
+        }
+        for n in 1...8 where choice(VE22Catalog.assignId(n, "SW")) == "ON" {
+            let parts = ["SOURCE", "CATEGORY", "TARGET", "MODE", "MIN", "MAX"].map { "\($0) \(text(VE22Catalog.assignId(n, $0)))" }
+            lines.append("MENU → ASSIGN \(n): SW ON, \(parts.joined(separator: ", "))")
+        }
+        lines.append("Press EXIT and MENU together (WRITE). Turn MEMORY to \(slot), enter the name \"\(buffer.name)\", then press MEMORY to write.")
+        return lines
+    }
+}
+
+private extension String {
+    func ifEmpty(_ fallback: String) -> String { isEmpty ? fallback : self }
+}

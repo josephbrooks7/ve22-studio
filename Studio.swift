@@ -249,7 +249,7 @@ final class Studio: ObservableObject {
     @Published var running = false
     @Published var checks = 0
     @Published var replies = 0
-    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.7.0"
+    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.8.0"
     let updateURL = "https://github.com/josephbrooks7/ve22-studio/releases/latest/download/manifest.json"
     @Published var updateStatus = "No release feed configured"
     private var connectionMonitor: AnyCancellable?
@@ -1352,6 +1352,7 @@ struct MemoriesView: View {
     @State private var exchangeWith = "U02"
     @State private var libraryName = ""
     @State private var confirmInitialize = false
+    @State private var showSheet = false
 
     private var userSlots: [String] { VE22Catalog.slots.filter { $0.hasPrefix("U") } }
 
@@ -1376,6 +1377,17 @@ struct MemoriesView: View {
                 Button("Cancel", role: .cancel) {}
             } message: { Text("Its settings are replaced by the initial settings. This can't be undone.") }
             if !m.device.message.isEmpty { Text(m.device.message).foregroundColor(.green) }
+          }
+          Group {
+            Text("Signal flow").font(.headline)
+            SignalFlowView(blocks: m.device.signalFlow)
+            HStack {
+                Button("New preset") { m.device.newPreset(); writeName = m.device.buffer.name; m.scheduleSave() }
+                Button(showSheet ? "Hide pedal steps" : "Put this preset on the pedal…") { showSheet.toggle() }
+            }
+            if showSheet {
+                PedalSheetView(lines: m.device.dialInSheet(writeTo: destination))
+            }
           }
           Group {
             Divider()
@@ -1776,5 +1788,56 @@ struct ResponseChart: View {
             Text("\(Int(db)) dB").font(.system(size: 9)).foregroundColor(.secondary)
                 .position(x: 22, y: y(db, size) - 6)
         }
+    }
+}
+
+// MARK: - Signal flow and pedal steps
+
+struct SignalFlowView: View {
+    let blocks: [VE22FlowBlock]
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 4) {
+                ForEach(Array(blocks.enumerated()), id: \.offset) { index, block in
+                    if index > 0 { Image(systemName: "arrow.right").foregroundColor(.secondary) }
+                    box(block)
+                }
+            }.padding(.vertical, 4)
+        }
+    }
+
+    private func box(_ block: VE22FlowBlock) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(block.name).font(.caption.bold())
+            Text(block.detail).font(.system(size: 10)).lineLimit(2).frame(width: 120, alignment: .leading)
+        }
+        .padding(6)
+        .background(block.on ? Color.green.opacity(0.18) : Color.secondary.opacity(0.12))
+        .overlay(RoundedRectangle(cornerRadius: 6).stroke(block.on ? Color.green.opacity(0.6) : Color.secondary.opacity(0.3)))
+        .cornerRadius(6)
+        .opacity(block.on ? 1 : 0.6)
+    }
+}
+
+/// Steps for entering a preset on the pedal by hand. The app can't write
+/// to the pedal until a write command is verified.
+struct PedalSheetView: View {
+    let lines: [String]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("The pedal doesn't accept presets over USB yet, so enter these on the pedal:").font(.caption).foregroundColor(.secondary)
+            ForEach(Array(lines.enumerated()), id: \.offset) { index, line in
+                Text("\(index + 1). \(line)").font(.caption).textSelection(.enabled)
+            }
+            Button("Copy steps") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(lines.enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: "\n"), forType: .string)
+            }
+        }
+        .padding(8)
+        .background(Color.secondary.opacity(0.08))
+        .cornerRadius(8)
     }
 }

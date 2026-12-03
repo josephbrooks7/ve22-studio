@@ -460,5 +460,25 @@ expect(controlMap.background.contains("Control Change ch1 #20"), "messages at re
 expect(controlMap.silent.contains("knob.phones"), "controls that send nothing are listed")
 expect(controlMap.control(for: VE22MIDIMessage(kind: .control, channel: 1, number: 16, value: 3, bytes: [0xB0, 16, 3])) == "knob.harmony", "live messages are named")
 
+
+// MARK: Signal flow and custom presets
+
+var custom = VE22Device()
+custom.newPreset(name: "STAGE VOX")
+custom.set("HARMONY/SW", 1)
+custom.set("HARMONY/TYPE", VE22Catalog.harmonyTypes.firstIndex(of: "↑3")!)
+custom.set("HARMONY/KEY", VE22Catalog.keys.firstIndex(of: "G/Em")!)
+custom.set("ECHO/SW", 1)
+custom.set("ECHO/TYPE", VE22Catalog.echoTypes.firstIndex(of: "PLATE")!)
+let flow = custom.signalFlow
+expect(flow.map { $0.name } == ["MIC", "DYNAMICS", "HARMONY", "EFFECT", "VOLUME", "ECHO", "OUT LEVEL", "OUTPUT"], "signal flow order")
+expect(flow[2].on && flow[2].detail.hasPrefix("↑3 • KEY G/Em"), "harmony block: \(flow[2].detail)")
+expect(!flow[3].on && flow[5].on && flow[5].detail.hasPrefix("PLATE"), "effect off, echo plate")
+let sheet = custom.dialInSheet(writeTo: "U12")
+expect(sheet.contains { $0.contains("MENU → HARMONY") && $0.contains("TYPE ↑3") && $0.contains("KEY G/Em") }, "dial-in sheet lists harmony settings: \(sheet)")
+expect(sheet.last?.contains("U12") == true && sheet.last?.contains("STAGE VOX") == true, "dial-in sheet ends with WRITE")
+expect(!sheet.contains { $0.contains("MENU → USB") || $0.contains("MENU → OUTPUT") }, "system settings are not part of a preset")
+expect(custom.write(to: "U12", name: "STAGE VOX") && custom.memories["U12"]?.origin == .user, "custom preset written in the app")
+
 print("\(checks - failures)/\(checks) checks passed")
 exit(failures == 0 ? 0 : 1)
