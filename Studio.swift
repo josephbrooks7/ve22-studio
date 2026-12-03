@@ -1143,6 +1143,7 @@ struct MemoriesView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
+          Group {
             Text("Memories").font(.title2.bold())
             Text("Editing \(m.device.current)\(m.device.edited ? " (edited)" : ""): \(m.device.buffer.name)").font(.headline)
             Text(VE22Factory.provenance(for: m.device.current)).font(.caption).foregroundColor(.secondary)
@@ -1161,7 +1162,8 @@ struct MemoriesView: View {
                 Button("Cancel", role: .cancel) {}
             } message: { Text("Its settings are replaced by the initial settings. This can't be undone.") }
             if !m.device.message.isEmpty { Text(m.device.message).foregroundColor(.green) }
-
+          }
+          Group {
             Divider()
             Text("Local library").font(.headline)
             HStack {
@@ -1181,6 +1183,8 @@ struct MemoriesView: View {
                 }
             }
 
+          }
+          Group {
             Divider()
             Text("All memories").font(.headline)
             TextField("Search slot, name, or category", text: $query)
@@ -1189,6 +1193,7 @@ struct MemoriesView: View {
                     MemoryRow(m: m, slot: slot)
                 }
             }
+          }
         }
         .onAppear { destination = m.device.current.hasPrefix("U") ? m.device.current : "U01"; writeName = m.device.buffer.name }
     }
@@ -1241,6 +1246,7 @@ struct LearnView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
+          Group {
             Text("Hardware discovery").font(.title2.bold())
             Text(m.stage)
             HStack {
@@ -1253,6 +1259,8 @@ struct LearnView: View {
             Text("Documented menus: \(VE22Catalog.menu.count)  •  Documented parameters: \(VE22Catalog.all.count)  •  Memory slots: \(VE22Catalog.slots.count)")
             Text("Identity replies: \(m.replies)  •  Verified parameter addresses: 0  •  Presets read from pedal: 0")
             Text(m.knowledge.blocked).foregroundColor(.orange)
+          }
+          Group {
             Text("Automatic MIDI monitoring").font(.headline)
             Text("\(m.packetsReceived) incoming packets outside identity checks. Monitoring starts when the pedal connects.")
             Text("To label an example, start a sample, change one memory on the pedal, and enter the transition it shows. Repeat the same transition to check for a matching message.")
@@ -1265,6 +1273,7 @@ struct LearnView: View {
             Text(m.observationResult)
             Text("No preset changes or speculative hardware writes are sent. Discovery stops when no verified read method is available.").foregroundColor(.secondary)
             Text(m.log.suffix(40).joined(separator: "\n")).font(.system(size: 11, design: .monospaced)).textSelection(.enabled)
+          }
         }
     }
 }

@@ -462,7 +462,7 @@ final class AudioMeasurementRun {
             guard let p = buffers[channel].mData?.assumingMemoryBound(to: Float.self) else { return }
             if self.recordStart == 0 { self.recordStart = hostTime }
             let count = min(n, self.recordingCapacity - self.recorded)
-            if count > 0 { (self.recording + self.recorded).update(from: p, count: count); self.recorded += count }
+            if count > 0 { memcpy(self.recording + self.recorded, p, count * 4); self.recorded += count }
         }
         out.source = { [unowned self] l, r, n, hostTime in
             if self.playStart == 0 { self.playStart = hostTime }
