@@ -229,7 +229,7 @@ final class Studio: ObservableObject {
     @Published var running = false
     @Published var checks = 0
     @Published var replies = 0
-    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.10.0"
+    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.11.0"
     let updateURL = "https://github.com/josephbrooks7/ve22-studio/releases/latest/download/manifest.json"
     @Published var updateStatus = "No release feed configured"
     private var connectionMonitor: AnyCancellable?
@@ -632,6 +632,126 @@ final class Studio: ObservableObject {
         }
     }
 
+    // MARK: Plug-ins and vocal chain
+
+    @Published var plugins: [VE22Plugin] = []
+    @Published var scanning = false
+    @Published var chain: [VE22ChainItem] = {
+        let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Documents/VE22 Studio/chain.json")
+        return (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode([VE22ChainItem].self, from: $0) } ?? []
+    }()
+    @Published var chainStatus = ""
+    private(set) var beforeChain: PluginChain?
+    private(set) var afterChain: PluginChain?
+    private var chainURL: URL { folder.appendingPathComponent("chain.json") }
+
+    func scanPlugins() {
+        guard !scanning else { return }
+        scanning = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            let found = AUScanner.scan() + VST3Scanner.scan()
+            DispatchQueue.main.async {
+                self.plugins = found
+                self.scanning = false
+                let au = found.filter { $0.format == .au }.count
+                self.chainStatus = "Found \(au) Audio Unit and \(found.count - au) VST3 plug-in(s)."
+            }
+        }
+    }
+
+    func addToChain(_ plugin: VE22Plugin, _ position: VE22ChainItem.Position) {
+        chain.append(VE22ChainItem(plugin: plugin, position: position))
+        chainChanged()
+    }
+
+    func removeFromChain(_ id: UUID) {
+        PluginWindows.open[id]?.close()
+        PluginWindows.open[id] = nil
+        chain.removeAll { $0.id == id }
+        chainChanged()
+    }
+
+    func moveInChain(_ id: UUID, by offset: Int) {
+        guard let i = chain.firstIndex(where: { $0.id == id }) else { return }
+        let position = chain[i].position
+        let same = chain.indices.filter { chain[$0].position == position }
+        guard let k = same.firstIndex(of: i), same.indices.contains(k + offset) else { return }
+        chain.swapAt(i, same[k + offset])
+        chainChanged()
+    }
+
+    func setBypass(_ id: UUID, _ bypassed: Bool) {
+        guard let i = chain.firstIndex(where: { $0.id == id }) else { return }
+        chain[i].bypassed = bypassed
+        (beforeChain?.slot(for: id) ?? afterChain?.slot(for: id))?.bypassed = bypassed
+        persistChain()
+    }
+
+    func openPlugin(_ id: UUID) {
+        guard let slot = beforeChain?.slot(for: id) ?? afterChain?.slot(for: id) else {
+            chainStatus = "Start audio on the Audio page to open plug-in windows."
+            return
+        }
+        PluginWindows.show(slot)
+    }
+
+    /// Keeps each running plug-in's settings in the chain.
+    func captureChainStates() {
+        var states: [UUID: Data] = [:]
+        for chain in [beforeChain, afterChain].compactMap({ $0 }) { states.merge(chain.states()) { a, _ in a } }
+        for i in chain.indices { if let s = states[chain[i].id] { chain[i].state = s } }
+        persistChain()
+    }
+
+    private func chainChanged() {
+        persistChain()
+        if audioRunning {
+            captureChainStates()
+            stopAudio()
+            startAudio()
+        }
+    }
+
+    func persistChain() {
+        try? JSONEncoder().encode(chain).write(to: chainURL, options: .atomic)
+    }
+
+    func saveChainFile() {
+        captureChainStates()
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "Vocal chain.ve22chain"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let file = VE22ChainFile(name: url.deletingPathExtension().lastPathComponent, items: chain)
+        do { try JSONEncoder().encode(file).write(to: url, options: .atomic); chainStatus = "Saved \(url.lastPathComponent)." }
+        catch { chainStatus = "Couldn't save: \(error.localizedDescription)" }
+    }
+
+    func loadChainFile() {
+        let panel = NSOpenPanel()
+        guard panel.runModal() == .OK, let url = panel.url,
+              let data = try? Data(contentsOf: url), let file = try? JSONDecoder().decode(VE22ChainFile.self, from: data) else { return }
+        PluginWindows.closeAll()
+        chain = file.items
+        chainStatus = "Loaded \(file.name)."
+        chainChanged()
+    }
+
+    /// Loads the chain's plug-ins at the right sample rates, then calls back.
+    private func buildChains(sourceRate: Double, afterRate: Double, then: @escaping () -> Void) {
+        beforeChain?.shutdown(); afterChain?.shutdown()
+        beforeChain = nil; afterChain = nil
+        let before = chain.filter { $0.position == .before }, after = chain.filter { $0.position == .after }
+        PluginChain.make(before, sampleRate: sourceRate) { first, problems1 in
+            PluginChain.make(after, sampleRate: afterRate) { second, problems2 in
+                self.beforeChain = first
+                self.afterChain = second
+                let problems = problems1 + problems2
+                if !problems.isEmpty { self.chainStatus = problems.joined(separator: " • ") }
+                then()
+            }
+        }
+    }
+
     func startAudio() {
         withMicrophoneAccess { [self] in
             guard let source = audioDevice(sourceUID), let monitor = audioDevice(monitorUID) else {
@@ -648,8 +768,12 @@ final class Studio: ObservableObject {
                 processor?.update(.from(device))
             }
             virtualPedal = processor
+            let sourceRate = AudioRouter.sampleRate(of: source)
+            let afterRate = audioMode == .pedal ? AudioRouter.sampleRate(of: pedalDevice ?? source) : sourceRate
+            buildChains(sourceRate: sourceRate, afterRate: afterRate) { [self] in
             let route = AudioRoute(source: source, sourceChannel: sourceChannel, pedal: pedalDevice ?? source,
-                                   returnPair: returnPair, monitor: monitor, monitorPair: monitorPair, mode: audioMode, processor: processor)
+                                   returnPair: returnPair, monitor: monitor, monitorPair: monitorPair, mode: audioMode, processor: processor,
+                                   before: beforeChain, after: afterChain)
             do {
                 try router.start(route)
                 audioRunning = true
@@ -666,11 +790,16 @@ final class Studio: ObservableObject {
                 audioRunning = false
                 audioStatus = error.localizedDescription
             }
+            }
         }
     }
 
     func stopAudio() {
+        if beforeChain != nil || afterChain != nil { captureChainStates() }
         router.stop()
+        PluginWindows.closeAll()
+        beforeChain?.shutdown(); afterChain?.shutdown()
+        beforeChain = nil; afterChain = nil
         virtualPedal = nil
         audioRunning = false
         sourceLevel = 0

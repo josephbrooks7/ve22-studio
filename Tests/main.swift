@@ -630,5 +630,44 @@ for (index, type) in VE22Catalog.echoTypes.enumerated() {
     expect(out.allSatisfy { $0.isFinite }, "echo \(type) stays finite")
 }
 
+
+// MARK: Plug-in scanning
+
+let moduleInfo = """
+{
+  // written by the plug-in's build
+  "Name": "Vox",
+  "Factory Info": { "Vendor": "Acme Audio", },
+  "Classes": [
+    { "Category": "Audio Module Class", "Name": "Vox Comp", "Version": "1.2", "Sub Categories": ["Fx", "Dynamics"], },
+    { "Category": "Component Controller Class", "Name": "Vox Comp Controller" },
+  ],
+  /* end */
+}
+"""
+let vstClasses = VST3Scanner.audioClasses(moduleInfo)
+expect(vstClasses?.count == 1 && vstClasses?.first?.name == "Vox Comp" && vstClasses?.first?.vendor == "Acme Audio", "moduleinfo audio classes")
+expect(vstClasses?.first?.category == "Fx | Dynamics", "moduleinfo sub-categories")
+expect((VST3Scanner.lenientJSON("{\"a\": \"http://x // kept\",}") as? [String: String]) == ["a": "http://x // kept"], "comments inside strings are kept")
+
+let scanRoot = FileManager.default.temporaryDirectory.appendingPathComponent("vst3-test-\(UUID().uuidString)")
+let voxResources = scanRoot.appendingPathComponent("Acme/Vox.vst3/Contents/Resources")
+try! FileManager.default.createDirectory(at: voxResources, withIntermediateDirectories: true)
+try! moduleInfo.write(to: voxResources.appendingPathComponent("moduleinfo.json"), atomically: true, encoding: .utf8)
+let plainContents = scanRoot.appendingPathComponent("Plain.vst3/Contents")
+try! FileManager.default.createDirectory(at: plainContents, withIntermediateDirectories: true)
+let plist: [String: Any] = ["CFBundleName": "Plain Reverb", "CFBundleIdentifier": "com.plainaudio.reverb", "CFBundleShortVersionString": "2.0"]
+try! PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0).write(to: plainContents.appendingPathComponent("Info.plist"))
+let foundPlugins = VST3Scanner.scan([scanRoot])
+expect(foundPlugins.map { $0.name } == ["Plain Reverb", "Vox Comp"], "VST3 bundles found, including vendor folders: \(foundPlugins.map { $0.name })")
+expect(foundPlugins.first?.vendor == "plainaudio" && foundPlugins.first?.version == "2.0", "bundle without moduleinfo uses Info.plist")
+expect(foundPlugins.allSatisfy { $0.format == .vst3 && !$0.hostable }, "VST3 plug-ins are listed")
+try? FileManager.default.removeItem(at: scanRoot)
+
+let chainItem = VE22ChainItem(plugin: foundPlugins[0], position: .after, bypassed: true, state: Data([1, 2, 3]))
+let chainData = try! JSONEncoder().encode(VE22ChainFile(name: "Test", items: [chainItem]))
+let chainBack = try! JSONDecoder().decode(VE22ChainFile.self, from: chainData)
+expect(chainBack.items == [chainItem] && chainBack.name == "Test", "chain files round-trip")
+
 print("\(checks - failures)/\(checks) checks passed")
 exit(failures == 0 ? 0 : 1)

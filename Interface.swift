@@ -30,7 +30,8 @@ enum Navigation {
         NavSection(title: "Perform", items: [
             NavItem(page: "Pedal", title: "Pedal", icon: "slider.horizontal.3"),
             NavItem(page: "Presets", title: "Presets", icon: "square.stack.3d.up"),
-            NavItem(page: "Audio", title: "Audio", icon: "waveform")
+            NavItem(page: "Audio", title: "Audio", icon: "waveform"),
+            NavItem(page: "Chain", title: "Vocal chain", icon: "square.stack.3d.forward.dottedline")
         ]),
         NavSection(title: "Edit sound", items: [
             NavItem(page: "HARMONY", title: "Harmony", icon: "person.3"),
@@ -107,6 +108,7 @@ struct Dashboard: View {
             ControlSurface(m: m)
         case "Presets", "Memories": PresetsView(m: m)
         case "Audio": AudioView(m: m)
+        case "Chain": ChainView(m: m)
         case "Learn Device": LearnView(m: m)
         case "Updates": UpdatesView(m: m)
         default: BlockEditor(m: m, block: m.page)
@@ -532,5 +534,136 @@ extension Studio {
             return
         }
         fileStatus = "\(url.lastPathComponent) isn't a VE-22 Studio preset or bank."
+    }
+}
+
+// MARK: - Vocal chain
+
+struct ChainView: View {
+    @ObservedObject var m: Studio
+    @State private var query = ""
+    @State private var format = "All"
+
+    private var visible: [VE22Plugin] {
+        m.plugins.filter { p in
+            (format == "All" || p.format.rawValue == format) &&
+            (query.isEmpty || [p.name, p.vendor, p.category].contains { $0.localizedCaseInsensitiveContains(query) })
+        }
+    }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 18) {
+            library.frame(width: 360)
+            chainList
+        }
+        .onAppear { if m.plugins.isEmpty { m.scanPlugins() } }
+    }
+
+    private var library: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Installed plug-ins").font(.headline)
+                Spacer()
+                Button(action: { m.scanPlugins() }) { Label(m.scanning ? "Scanning…" : "Scan", systemImage: "arrow.clockwise") }
+                    .disabled(m.scanning)
+            }
+            TextField("Search name, maker or type", text: $query)
+            Picker("Format", selection: $format) {
+                ForEach(["All", "AU", "VST3"], id: \.self) { Text($0).tag($0) }
+            }.pickerStyle(.segmented).labelsHidden()
+            Text("\(visible.count) shown. Scans /Library/Audio/Plug-Ins (Components and VST3) and the same folders in your user Library, plus AUv3 plug-ins from apps.")
+                .font(.caption2).foregroundColor(.secondary)
+            LazyVStack(alignment: .leading, spacing: 4) {
+                ForEach(visible) { plugin in
+                    PluginRow(m: m, plugin: plugin)
+                }
+            }
+        }
+    }
+
+    private var chainList: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Your chain").font(.headline)
+                Spacer()
+                Button(action: { m.loadChainFile() }) { Label("Open…", systemImage: "folder") }
+                Button(action: { m.saveChainFile() }) { Label("Save…", systemImage: "square.and.arrow.down") }
+            }
+            stage("Input", "mic", m.audioRunning ? m.audioStatus : "Start audio on the Audio page to hear the chain")
+            ForEach(m.chain.filter { $0.position == .before }) { ChainSlotRow(m: m, item: $0) }
+            stage(m.audioMode == .pedal ? "VE-22 pedal" : (m.audioMode == .virtual ? "Virtual VE-22" : "VE-22 (off in Direct mode)"),
+                  "slider.horizontal.3", "\(m.device.current) \(m.device.buffer.name)")
+            ForEach(m.chain.filter { $0.position == .after }) { ChainSlotRow(m: m, item: $0) }
+            stage("Output", "headphones", "")
+            if !m.chainStatus.isEmpty { Text(m.chainStatus).font(.caption).foregroundColor(.secondary) }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func stage(_ title: String, _ icon: String, _ detail: String) -> some View {
+        HStack {
+            Image(systemName: icon).frame(width: 20)
+            Text(title).bold()
+            Text(detail).font(.caption).foregroundColor(.secondary).lineLimit(1)
+            Spacer()
+        }
+        .padding(8)
+        .background(Color.accentColor.opacity(0.12))
+        .cornerRadius(8)
+    }
+}
+
+struct PluginRow: View {
+    @ObservedObject var m: Studio
+    let plugin: VE22Plugin
+
+    var body: some View {
+        HStack(alignment: .top) {
+            Text(plugin.format.rawValue).font(.caption2.bold()).padding(.horizontal, 4).padding(.vertical, 1)
+                .background(plugin.format == .au ? Color.blue.opacity(0.2) : Color.purple.opacity(0.2)).cornerRadius(3)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(plugin.name).lineLimit(1)
+                Text([plugin.vendor, plugin.category, plugin.version].filter { !$0.isEmpty }.joined(separator: " • "))
+                    .font(.caption2).foregroundColor(.secondary).lineLimit(1)
+            }
+            Spacer()
+            if plugin.hostable {
+                Menu("Add") {
+                    Button("Before the VE-22") { m.addToChain(plugin, .before) }
+                    Button("After the VE-22") { m.addToChain(plugin, .after) }
+                }
+                .frame(width: 70)
+            } else {
+                Text("Hosting soon").font(.caption2).foregroundColor(.secondary)
+                    .help("VST3 plug-ins are found and listed. Running them in the chain comes in the next update; use the AU version of the same plug-in for now.")
+            }
+        }
+        .padding(6)
+        .background(Color.secondary.opacity(0.06))
+        .cornerRadius(6)
+    }
+}
+
+struct ChainSlotRow: View {
+    @ObservedObject var m: Studio
+    let item: VE22ChainItem
+
+    var body: some View {
+        HStack {
+            Image(systemName: "arrow.down").foregroundColor(.secondary)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(item.plugin.name).bold().opacity(item.bypassed ? 0.5 : 1)
+                Text("\(item.plugin.vendor) • \(item.plugin.format.rawValue)").font(.caption2).foregroundColor(.secondary)
+            }
+            Spacer()
+            Toggle("On", isOn: Binding(get: { !item.bypassed }, set: { m.setBypass(item.id, !$0) }))
+                .toggleStyle(.switch).labelsHidden()
+            Button("Open") { m.openPlugin(item.id) }
+            Button(action: { m.moveInChain(item.id, by: -1) }) { Image(systemName: "chevron.up") }.buttonStyle(.borderless)
+            Button(action: { m.moveInChain(item.id, by: 1) }) { Image(systemName: "chevron.down") }.buttonStyle(.borderless)
+            Button(action: { m.removeFromChain(item.id) }) { Image(systemName: "trash") }.buttonStyle(.borderless)
+        }
+        .padding(8)
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.3)))
     }
 }

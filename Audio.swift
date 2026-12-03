@@ -360,6 +360,9 @@ struct AudioRoute {
     var mode: AudioMode
     /// Used in virtual mode.
     var processor: VE22Processor?
+    /// Plug-ins before and after the VE-22.
+    var before: PluginChain?
+    var after: PluginChain?
 }
 
 final class AudioRouter {
@@ -383,17 +386,23 @@ final class AudioRouter {
         if route.mode != .pedal {
             let ring = AudioRing(inputRate: capture.sampleRate, outputRate: monitor.sampleRate)
             let processor = route.mode == .virtual ? route.processor : nil
+            let before = route.before, after = route.after
             let left = UnsafeMutablePointer<Float>.allocate(capacity: 8192)
             let right = UnsafeMutablePointer<Float>.allocate(capacity: 8192)
-            scratch = [left, right]
+            let mono = UnsafeMutablePointer<Float>.allocate(capacity: 8192)
+            scratch = [left, right, mono]
             capture.onAudio = { buffers, n, _ in
                 guard let p = buffers[channel].mData?.assumingMemoryBound(to: Float.self) else { return }
+                let m = min(n, 4096)
+                memcpy(left, p, m * 4)
+                memcpy(right, p, m * 4)
+                before?.process(left: left, right: right, frames: m)
                 if let processor = processor {
-                    processor.process(input: p, left: left, right: right, frames: min(n, 8192))
-                    ring.write(left: left, right: right, frames: min(n, 8192))
-                } else {
-                    ring.write(left: p, right: p, frames: n)
+                    for i in 0..<m { mono[i] = 0.5 * (left[i] + right[i]) }
+                    processor.process(input: mono, left: left, right: right, frames: m)
                 }
+                after?.process(left: left, right: right, frames: m)
+                ring.write(left: left, right: right, frames: m)
             }
             monitor.source = { l, r, n, _ in ring.read(left: l, right: r, frames: n) }
             sourceRing = ring
@@ -403,9 +412,20 @@ final class AudioRouter {
             let fromPedal = try AudioCapture(device: route.pedal)
             let sendRing = AudioRing(inputRate: capture.sampleRate, outputRate: toPedal.sampleRate)
             let backRing = AudioRing(inputRate: fromPedal.sampleRate, outputRate: monitor.sampleRate)
+            let before = route.before, after = route.after
+            let sendL = UnsafeMutablePointer<Float>.allocate(capacity: 8192)
+            let sendR = UnsafeMutablePointer<Float>.allocate(capacity: 8192)
+            let backL = UnsafeMutablePointer<Float>.allocate(capacity: 8192)
+            let backR = UnsafeMutablePointer<Float>.allocate(capacity: 8192)
+            scratch = [sendL, sendR, backL, backR]
             capture.onAudio = { buffers, n, _ in
                 guard let p = buffers[channel].mData?.assumingMemoryBound(to: Float.self) else { return }
-                sendRing.write(left: p, right: p, frames: n)
+                guard let before = before else { sendRing.write(left: p, right: p, frames: n); return }
+                let m = min(n, 4096)
+                memcpy(sendL, p, m * 4)
+                memcpy(sendR, p, m * 4)
+                before.process(left: sendL, right: sendR, frames: m)
+                sendRing.write(left: sendL, right: sendR, frames: m)
             }
             toPedal.source = { l, r, n, _ in sendRing.read(left: l, right: r, frames: n) }
             let l = min(route.returnPair * 2, fromPedal.channelCount - 1)
@@ -413,7 +433,12 @@ final class AudioRouter {
             fromPedal.onAudio = { buffers, n, _ in
                 guard let pl = buffers[l].mData?.assumingMemoryBound(to: Float.self),
                       let pr = buffers[r].mData?.assumingMemoryBound(to: Float.self) else { return }
-                backRing.write(left: pl, right: pr, frames: n)
+                guard let after = after else { backRing.write(left: pl, right: pr, frames: n); return }
+                let m = min(n, 4096)
+                memcpy(backL, pl, m * 4)
+                memcpy(backR, pr, m * 4)
+                after.process(left: backL, right: backR, frames: m)
+                backRing.write(left: backL, right: backR, frames: m)
             }
             monitor.source = { l, r, n, _ in backRing.read(left: l, right: r, frames: n) }
             sourceRing = sendRing
