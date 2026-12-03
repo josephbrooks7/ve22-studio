@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
 
 // The Play page: a drawn, live pedal with big tiles for the three main
 // blocks and a strip of presets. The pedal follows the VE-22's control
@@ -235,18 +236,30 @@ struct RenderedPedal: View {
 
 struct PlayView: View {
     @ObservedObject var m: Studio
+    @State private var dropTargeted = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            topBar
-            RenderedPedal(m: m).frame(maxWidth: 1400).frame(maxWidth: .infinity)
-            HStack(alignment: .top, spacing: 12) {
-                BlockTile(m: m, block: "HARMONY", icon: "person.3.fill")
-                BlockTile(m: m, block: "EFFECT", icon: "wand.and.stars")
-                BlockTile(m: m, block: "ECHO", icon: "dot.radiowaves.right")
+        HStack(alignment: .top, spacing: 18) {
+            PresetBrowser(m: m).frame(width: 270)
+            VStack(alignment: .leading, spacing: 14) {
+                topBar
+                RenderedPedal(m: m)
+                    .overlay(RoundedRectangle(cornerRadius: 30).stroke(Theme.glow, lineWidth: dropTargeted ? 4 : 0))
+                    .onDrop(of: [UTType.plainText], isTargeted: $dropTargeted) { providers in
+                        guard let provider = providers.first else { return false }
+                        _ = provider.loadObject(ofClass: NSString.self) { object, _ in
+                            guard let slot = object as? String, VE22Catalog.slots.contains(slot) else { return }
+                            DispatchQueue.main.async { m.device.select(slot); m.scheduleSave() }
+                        }
+                        return true
+                    }
+                HStack(spacing: 10) {
+                    BlockTile(m: m, block: "HARMONY", icon: "person.3.fill")
+                    BlockTile(m: m, block: "EFFECT", icon: "wand.and.stars")
+                    BlockTile(m: m, block: "ECHO", icon: "dot.radiowaves.right")
+                }
             }
-            .frame(maxWidth: 1400)
-            PresetStrip(m: m)
+            .frame(maxWidth: .infinity)
         }
     }
 
@@ -271,7 +284,6 @@ struct PlayView: View {
             .buttonStyle(.plain)
             .help(m.audioRunning ? m.audioStatus : "Play your mic through the \(m.appMode == .software ? "virtual VE-22" : "pedal")")
         }
-        .frame(maxWidth: 1400)
     }
 }
 
@@ -362,47 +374,80 @@ struct QuickControls: View {
     }
 }
 
-/// Swipeable presets.
-struct PresetStrip: View {
+/// Preset browser in the style of a synth library: search, categories,
+/// and a list. Double-click or drag onto the pedal to load.
+struct PresetBrowser: View {
     @ObservedObject var m: Studio
+    @State private var query = ""
+    @State private var category = "All"
+    @State private var highlighted: String?
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("Presets").font(.subheadline.bold()).foregroundColor(.secondary)
-                Spacer()
-                Button("See all") { m.page = "Presets" }.buttonStyle(.link)
+    private static let categories = ["All", "My presets", "HARMONY", "ECHO", "EFFECT", "MUSIC", "SFX", "INSTRUMENT"]
+
+    private var slots: [String] {
+        VE22Catalog.slots.filter { slot in
+            let patch = m.device.memories[slot]
+            let factory = VE22Factory.sound(for: slot)
+            switch category {
+            case "All": break
+            case "My presets": if !(patch?.origin == .user || patch?.origin == .imported || patch?.origin == .pedal) { return false }
+            default: if factory?.category != category || patch?.origin != .factory { return false }
             }
-            ScrollViewReader { proxy in
-                ScrollView(.horizontal, showsIndicators: false) {
-                    LazyHStack(spacing: 6) {
-                        ForEach(VE22Catalog.slots, id: \.self) { slot in
-                            presetCard(slot).id(slot)
-                        }
-                    }
-                    .padding(.vertical, 3)
-                }
-                .frame(height: 50)
-                .onAppear { proxy.scrollTo(m.device.current, anchor: .center) }
-                .onChange(of: m.device.current) { slot in withAnimation { proxy.scrollTo(slot, anchor: .center) } }
-            }
+            let q = query.trimmingCharacters(in: .whitespaces)
+            return q.isEmpty || [slot, patch?.name ?? "", factory?.category ?? ""].contains { $0.localizedCaseInsensitiveContains(q) }
         }
-        .frame(maxWidth: 980)
     }
 
-    private func presetCard(_ slot: String) -> some View {
-        let selected = m.device.current == slot
-        return Button(action: { m.device.select(slot); m.scheduleSave() }) {
-            HStack(spacing: 6) {
-                Text(slot).font(.caption2.monospaced()).foregroundColor(selected ? .white.opacity(0.8) : .secondary)
-                Text(m.device.memories[slot]?.name ?? "—").font(.caption.bold()).lineLimit(1)
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Image(systemName: "magnifyingglass").foregroundColor(.secondary)
+                TextField("Search presets", text: $query).textFieldStyle(.plain)
+                if !query.isEmpty { Button(action: { query = "" }) { Image(systemName: "xmark.circle.fill") }.buttonStyle(.borderless) }
             }
-            .padding(.horizontal, 10).padding(.vertical, 7)
-            .frame(maxWidth: 170)
-            .background(Capsule().fill(selected ? Theme.accent : Color(nsColor: .controlBackgroundColor)))
-            .overlay(Capsule().stroke(Color.secondary.opacity(selected ? 0 : 0.2)))
-            .foregroundColor(selected ? .white : .primary)
+            .padding(8)
+            .background(RoundedRectangle(cornerRadius: 8).fill(Color.secondary.opacity(0.12)))
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 78), spacing: 4)], spacing: 4) {
+                ForEach(Self.categories, id: \.self) { c in
+                    Button(action: { category = c }) {
+                        Text(c == "All" || c == "My presets" ? c : VE22Names.category(c)).font(.caption.bold()).lineLimit(1)
+                            .frame(maxWidth: .infinity).padding(.vertical, 4)
+                            .background(RoundedRectangle(cornerRadius: 6).fill(category == c ? Theme.accent : Color.secondary.opacity(0.12)))
+                            .foregroundColor(category == c ? .white : .primary)
+                    }.buttonStyle(.plain)
+                }
+            }
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 1) {
+                        ForEach(slots, id: \.self) { slot in row(slot).id(slot) }
+                    }
+                }
+                .frame(minHeight: 300, maxHeight: 640)
+                .onAppear { proxy.scrollTo(m.device.current, anchor: .center) }
+            }
+            Text("Double-click or drag a preset onto the pedal to load it.").font(.caption2).foregroundColor(.secondary)
         }
-        .buttonStyle(.plain)
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 16).fill(Color(nsColor: .controlBackgroundColor)))
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.secondary.opacity(0.15)))
+    }
+
+    private func row(_ slot: String) -> some View {
+        let loaded = m.device.current == slot
+        let lit = loaded || highlighted == slot
+        return HStack(spacing: 8) {
+            Text(slot).font(.caption.monospaced()).foregroundColor(loaded ? .white.opacity(0.85) : .secondary).frame(width: 30, alignment: .leading)
+            Text(m.device.memories[slot]?.name ?? "—").font(.callout).lineLimit(1)
+            Spacer()
+            if loaded { Image(systemName: "speaker.wave.2.fill").font(.caption) }
+        }
+        .padding(.vertical, 5).padding(.horizontal, 8)
+        .background(RoundedRectangle(cornerRadius: 6).fill(loaded ? Theme.accent : (lit ? Theme.accent.opacity(0.15) : Color.clear)))
+        .foregroundColor(loaded ? .white : .primary)
+        .contentShape(Rectangle())
+        .onTapGesture(count: 2) { m.device.select(slot); m.scheduleSave() }
+        .onTapGesture { highlighted = slot }
+        .onDrag { NSItemProvider(object: slot as NSString) }
     }
 }
