@@ -353,7 +353,7 @@ var badChecksum = VE22SysEx.request(device: 0x10, model: [0, 0, 0, 8], address: 
 badChecksum[badChecksum.count - 2] ^= 1
 expect(!VE22SysEx.isReadRequest(badChecksum), "bad checksum is refused")
 expect(VE22SysEx.linear([0x10, 0x01, 0x00, 0x05]) == (0x10 << 21) + (1 << 14) + 5, "7-bit addresses")
-expect(VE22SysEx.address(VE22SysEx.linear([0x12, 0x34, 0x56, 0x78 & 0x7F])) == [0x12, 0x34, 0x56, 0x78], "address round trip")
+expect(VE22SysEx.address(VE22SysEx.linear([0x12, 0x34, 0x56, 0x78])) == [0x12, 0x34, 0x56, 0x78], "address round trip")
 
 var pedalSim = SimulatedPedal()
 var learner = VE22Learner(identity: identityReply, ledger: VE22ProbeLedger())
