@@ -67,3 +67,9 @@ The learner is tested in CI against a simulated pedal with a hidden Model ID and
 - **No SysEx inside:** the MIDI plugin is Roland's generic USB-MIDI transport (`Template_MIDI11`). It contains no Roland SysEx messages (`F0 41 …`) and no address map, so the Model ID and parameter addresses have to come from the pedal itself. **Learn automatically** does that.
 - **Audio:** the audio plug-in does its own sample-rate conversion (`SmplRateConv`) and mixing (`processMix`, `writeMix`). This matches the USB MIX IN / LPBCK / DRY OUT settings in the Reference Manual.
 - Nothing from the driver was run. The archive was unpacked with a small Python reader in an isolated folder.
+
+## v0.7 learning by listening, and a wider search
+
+**Learn controls** works like mapping a game controller. The app asks for one control at a time and records what the VE-22 sends, for 8 seconds per control: the HARMONY, EFFECT, ECHO, MEMORY and PHONES knobs, knob pushes, MENU/EXIT, each footswitch, bypass, memory/manual mode, CTL 1/2 and EXP. A short rest period first records background messages. A message counts as learned for a control only if that control alone sent it. Memory up and down may share a Program Change. Results go to `control-map.json`. **Live from the pedal** names each incoming message by the control learned for it. Nothing is sent to the pedal.
+
+**Learn automatically** now goes further when the quick candidates get no answer. For each Model ID guess, on the reported device ID and 7Fh, it tries every top-level address `tt 00 00 00` (00–7E): about 2,000 read requests at 0.25 s each. Requests from earlier runs are skipped, so a second run continues where the first stopped. When every request has been tried, it reports that the pedal doesn't answer data requests rather than retrying.

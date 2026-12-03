@@ -283,7 +283,7 @@ struct SimulatedPedal {
     var keys: [Int] = []
     var requests = 0
 
-    init() {
+    init(system: UInt8 = 0x00, user: UInt8 = 0x10, preset: UInt8 = 0x11) {
         var mem: [Int: UInt8] = [:]
         var seed: UInt32 = 99
         func random(_ n: Int) -> UInt8 { seed = seed &* 1103515245 &+ 12345; return UInt8(Int(seed >> 16) % n) }
@@ -301,20 +301,21 @@ struct SimulatedPedal {
         for k in 1...99 {
             let slot = String(format: "U%02d", k)
             if k == 60 {
-                put(0x10, k, "MY ↑3 SONG", harmony: 7, effect: 11, echo: 4)
+                put(user, k, "MY ↑3 SONG", harmony: 7, effect: 11, echo: 4)
             } else {
                 let patch = VE22Factory.patch(for: slot)
                 let known = VE22Factory.sound(for: slot)
                 let hinted = { (id: String) -> Int? in (known?.fromName[id] != nil || known?.photo[id] != nil) ? patch.values[id] : nil }
-                put(0x10, k, patch.name, harmony: hinted("HARMONY/TYPE"), effect: hinted("EFFECT/TYPE"), echo: hinted("ECHO/TYPE"))
+                put(user, k, patch.name, harmony: hinted("HARMONY/TYPE"), effect: hinted("EFFECT/TYPE"), echo: hinted("ECHO/TYPE"))
             }
         }
         for k in 1...50 {
             let slot = String(format: "P%02d", k)
             let patch = VE22Factory.patch(for: slot)
-            put(0x11, k, patch.name, harmony: nil, effect: nil, echo: nil)
+            put(preset, k, patch.name, harmony: nil, effect: nil, echo: nil)
         }
-        for i in 0..<32 { mem[i] = random(128) }
+        let systemBase = VE22SysEx.linear([system, 0, 0, 0])
+        for i in 0..<32 { mem[systemBase + i] = random(128) }
         memory = mem
         keys = mem.keys.sorted()
     }
@@ -394,6 +395,70 @@ var retryCopy = retry
 let firstRetry = retryCopy.next(now: 0)
 expect(firstRetry.map { VE22SysEx.hex($0) } != "F0 41 10 00 00 00 08 11 00 00 00 00 00 00 00 01 7F F7", "requests tried before are skipped")
 ledger.unanswered = []
+
+
+// MARK: Wider search
+
+var hiddenPedal = SimulatedPedal(system: 0x30, user: 0x31, preset: 0x32)
+var wide = VE22Learner(identity: identityReply, ledger: VE22ProbeLedger())
+clock = 0
+steps = 0
+var wideReads = true
+while wide.running && steps < 6000 {
+    steps += 1
+    if let request = wide.next(now: clock) {
+        wideReads = wideReads && VE22SysEx.isReadRequest(request)
+        for frame in hiddenPedal.respond(request) { wide.receive(frame, now: clock) }
+    }
+    clock += 5
+    wide.tick(now: clock)
+}
+expect(wideReads, "the wider search sends only read requests")
+expect(wide.phase == .done, "wider search finishes: \(wide.status)")
+expect(wide.map?.regions == [0x30, 0x31, 0x32], "regions at unusual addresses: \(String(describing: wide.map?.regions))")
+expect(wide.map?.names.count == 149, "all names read after a wider search")
+
+var silentPedal = VE22Learner(identity: identityReply, ledger: VE22ProbeLedger())
+steps = 0
+while silentPedal.running && steps < 6000 {
+    steps += 1
+    _ = silentPedal.next(now: clock)
+    clock += 5
+    silentPedal.tick(now: clock)
+}
+expect(silentPedal.phase == .failed && silentPedal.sent > 1000, "a silent pedal ends after the full bounded search: \(silentPedal.sent)")
+var resumed = VE22Learner(identity: identityReply, ledger: silentPedal.ledger)
+expect(resumed.next(now: 0) == nil && resumed.phase == .failed, "nothing is retried after a full search")
+
+// MARK: MIDI parsing and control learning
+
+var parser = VE22MIDIParser()
+var parsed = parser.feed([0xB0, 7, 100, 7, 90, 0xFE, 0xC1, 5, 0xF0, 0x41, 0x10])
+parsed += parser.feed([0x12, 0x01, 0xF7, 0x90, 60, 0])
+expect(parsed.count == 5, "parsed messages: \(parsed.map { $0.text })")
+expect(parsed[1].kind == .control && parsed[1].value == 90, "running status")
+expect(parsed[2].kind == .program && parsed[2].channel == 2 && parsed[2].value == 5, "program change on channel 2")
+expect(parsed[3].kind == .sysex && parsed[3].bytes.count == 6, "SysEx split across packets")
+expect(parsed[4].kind == .noteOff, "note on with velocity 0 is note off")
+
+var controls = VE22ControlLearner()
+controls.record(VE22MIDIMessage(kind: .control, channel: 1, number: 20, value: 1, bytes: [0xB0, 20, 1]))
+controls.advance()
+for v in [10, 40, 90] { controls.record(VE22MIDIMessage(kind: .control, channel: 1, number: 16, value: v, bytes: [0xB0, 16, UInt8(v)])) }
+controls.record(VE22MIDIMessage(kind: .control, channel: 1, number: 20, value: 2, bytes: [0xB0, 20, 2]))
+while let step = controls.current {
+    if step.id == "foot.down" || step.id == "foot.up" {
+        controls.record(VE22MIDIMessage(kind: .program, channel: 1, number: nil, value: step.id == "foot.up" ? 4 : 2, bytes: [0xC0, 3]))
+    }
+    controls.advance()
+}
+let controlMap = controls.result()
+expect(controlMap.controls["knob.harmony"]?.first?.signature == "Control Change ch1 #16", "HARMONY knob learned")
+expect(controlMap.controls["knob.harmony"]?.first.map { $0.lowest == 10 && $0.highest == 90 } ?? false, "value range learned")
+expect(controlMap.controls["foot.down"] != nil && controlMap.controls["foot.up"] != nil, "memory up and down share Program Change")
+expect(controlMap.background.contains("Control Change ch1 #20"), "messages at rest are background")
+expect(controlMap.silent.contains("knob.phones"), "controls that send nothing are listed")
+expect(controlMap.control(for: VE22MIDIMessage(kind: .control, channel: 1, number: 16, value: 3, bytes: [0xB0, 16, 3])) == "knob.harmony", "live messages are named")
 
 print("\(checks - failures)/\(checks) checks passed")
 exit(failures == 0 ? 0 : 1)

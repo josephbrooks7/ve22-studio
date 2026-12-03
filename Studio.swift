@@ -249,7 +249,7 @@ final class Studio: ObservableObject {
     @Published var running = false
     @Published var checks = 0
     @Published var replies = 0
-    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.6.0"
+    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.7.0"
     let updateURL = "https://github.com/josephbrooks7/ve22-studio/releases/latest/download/manifest.json"
     @Published var updateStatus = "No release feed configured"
     private var connectionMonitor: AnyCancellable?
@@ -537,6 +537,9 @@ final class Studio: ObservableObject {
         if autoLearning {
             feedLearner(bytes)
             return
+        }
+        if identityRequest == nil {
+            for message in midiParser.feed(bytes) { handleIncoming(message) }
         }
         guard bytes.contains(where: { $0 < 0xF8 }) else { return }
         if identityRequest == nil {
@@ -877,6 +880,72 @@ final class Studio: ObservableObject {
     func revealLearnFiles() {
         let files = [mapURL, dumpURL, ledgerURL].filter { FileManager.default.fileExists(atPath: $0.path) }
         NSWorkspace.shared.activateFileViewerSelecting(files.isEmpty ? [folder] : files)
+    }
+
+    // MARK: Control learning (listen only)
+
+    @Published var controlLearner: VE22ControlLearner?
+    @Published var controlMap: VE22ControlMap? = {
+        let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Documents/VE22 Studio/control-map.json")
+        return (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode(VE22ControlMap.self, from: $0) }
+    }()
+    @Published var liveMessages: [String] = []
+    @Published var stepSecondsLeft = 0
+    private var midiParser = VE22MIDIParser()
+    private var controlTimer: Timer?
+    private var controlMapURL: URL { folder.appendingPathComponent("control-map.json") }
+    static let stepSeconds = 8
+
+    /// Walks through every control and records what the pedal sends for it.
+    func startControlLearning() {
+        guard controlLearner == nil, !autoLearning else { return }
+        guard midiConnected else {
+            learnStatus = "Connect the VE-22 by USB with USB MODE = VENDOR, then try again."
+            return
+        }
+        controlLearner = VE22ControlLearner()
+        stepSecondsLeft = 4
+        record("Learning controls by listening.")
+        controlTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            guard let self = self else { return }
+            self.stepSecondsLeft -= 1
+            if self.stepSecondsLeft <= 0 { self.nextControlStep() }
+        }
+    }
+
+    func nextControlStep() {
+        guard controlLearner != nil else { return }
+        controlLearner?.advance()
+        if controlLearner?.done == true { finishControlLearning() } else { stepSecondsLeft = Self.stepSeconds }
+    }
+
+    func stopControlLearning() {
+        controlTimer?.invalidate()
+        controlTimer = nil
+        controlLearner = nil
+    }
+
+    private func finishControlLearning() {
+        guard let learner = controlLearner else { return }
+        let map = learner.result()
+        controlMap = map
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try? encoder.encode(map).write(to: controlMapURL, options: .atomic)
+        record("Learn controls: \(map.summary)")
+        stopControlLearning()
+    }
+
+    private func handleIncoming(_ message: VE22MIDIMessage) {
+        controlLearner?.record(message)
+        let name = controlMap?.control(for: message).map { VE22ControlLearner.name(of: $0) } ?? "Not learned"
+        let time = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
+        liveMessages.append("\(time)  \(name): \(message.text)")
+        if liveMessages.count > 30 { liveMessages.removeFirst(liveMessages.count - 30) }
+    }
+
+    func revealControlMap() {
+        NSWorkspace.shared.activateFileViewerSelecting([FileManager.default.fileExists(atPath: controlMapURL.path) ? controlMapURL : folder])
     }
 
     func export(){let url=folder.appendingPathComponent("diagnostic-\(Int(Date().timeIntervalSince1970)).txt");do{try log.joined(separator:"\n").write(to:url,atomically:true,encoding:.utf8);NSWorkspace.shared.activateFileViewerSelecting([url])}catch{record(error.localizedDescription)}}
@@ -1409,6 +1478,45 @@ struct LearnView: View {
                         Button("Apply names and settings to Memories") { m.applyPedalMap() }.disabled(map.names.isEmpty || m.autoLearning)
                         Button("Show files") { m.revealLearnFiles() }
                     }
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading)
+          }
+          GroupBox("Learn controls (like mapping a game controller)") {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("The app asks for one control at a time and records what the pedal sends when you use it. It only listens, so nothing is sent to the pedal.")
+                    .font(.caption)
+                if let learner = m.controlLearner, let step = learner.current {
+                    Text(learner.stepNumber == 0 ? "Getting ready" : "Step \(learner.stepNumber) of \(VE22ControlLearner.steps.count)").font(.headline)
+                    Text(step.prompt).font(.title3)
+                    Text("\(m.stepSecondsLeft) s left • \(learner.currentCount) message(s) received").font(.caption).foregroundColor(.secondary)
+                    HStack {
+                        Button("Next") { m.nextControlStep() }
+                        Button("Skip") { m.nextControlStep() }
+                        Button("Stop") { m.stopControlLearning() }
+                    }
+                } else {
+                    Button("Learn controls") { m.startControlLearning() }.disabled(m.autoLearning || !m.midiConnected)
+                }
+                if let map = m.controlMap, m.controlLearner == nil {
+                    Text(map.summary).font(.caption.bold())
+                    ForEach(map.controls.keys.sorted(), id: \.self) { id in
+                        Text("\(VE22ControlLearner.name(of: id)): \(map.controls[id]?.first?.example ?? "") (\(map.controls[id]?.first?.count ?? 0)×)")
+                            .font(.caption)
+                    }
+                    if !map.silent.isEmpty {
+                        Text("Sent nothing: \(map.silent.map { VE22ControlLearner.name(of: $0) }.joined(separator: ", "))").font(.caption).foregroundColor(.secondary)
+                    }
+                    Button("Show file") { m.revealControlMap() }
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading)
+          }
+          GroupBox("Live from the pedal") {
+            VStack(alignment: .leading, spacing: 2) {
+                if m.liveMessages.isEmpty {
+                    Text("Nothing received yet. Turn a knob or press a footswitch on the pedal.").font(.caption).foregroundColor(.secondary)
+                }
+                ForEach(Array(m.liveMessages.reversed().enumerated()), id: \.offset) { _, line in
+                    Text(line).font(.system(size: 11, design: .monospaced))
                 }
             }.frame(maxWidth: .infinity, alignment: .leading)
           }

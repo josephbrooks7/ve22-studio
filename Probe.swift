@@ -138,6 +138,9 @@ struct VE22Learner {
     private(set) var failure: String?
 
     private var candidates: [Request] = []
+    private var deepCandidates: [Request] = []
+    private var totalCandidates = 0
+    private var widened = false
     private var pending: Request?
     private var deadline = 0.0
     private var quietAfter = 0.0
@@ -174,14 +177,30 @@ struct VE22Learner {
                 }
             }
         }
-        note("\(candidates.count) Model ID candidates to try (\(models.count * devices.count * addresses.count - candidates.count) already tried before).")
+        // The wider search: every top-level address for each Model ID, on the
+        // reported device ID and the broadcast ID 7F.
+        var seen = Set(candidates.map { VE22SysEx.hex($0.bytes) })
+        for m in models {
+            for d in [reported, UInt8(0x7F)] where d == reported || reported != 0x7F {
+                for top in 0..<0x7F {
+                    let a: [UInt8] = [UInt8(top), 0, 0, 0]
+                    let bytes = VE22SysEx.request(device: d, model: m, address: a, size: [0, 0, 0, 1])
+                    let key = VE22SysEx.hex(bytes)
+                    if ledger.tried(bytes) || seen.contains(key) || addresses.contains(a) { continue }
+                    seen.insert(key)
+                    deepCandidates.append(Request(bytes: bytes, model: m, device: d, address: VE22SysEx.linear(a), timeout: 0.25))
+                }
+            }
+        }
+        totalCandidates = candidates.count + deepCandidates.count
+        note("\(candidates.count) quick and \(deepCandidates.count) wider Model ID requests to try; requests tried before are skipped.")
     }
 
     var running: Bool { phase != .done && phase != .failed }
 
     var progress: Double {
         switch phase {
-        case .findModel: return 0.05
+        case .findModel: return totalCandidates == 0 ? 0.05 : 0.2 * Double(sent) / Double(totalCandidates)
         case .regions: return 0.05 + 0.15 * Double(regionTop) / 127
         case .reading:
             let tops = max(1, responsiveTops.count)
@@ -193,7 +212,9 @@ struct VE22Learner {
 
     var status: String {
         switch phase {
-        case .findModel: return "\(phase.rawValue) — \(sent) request(s) sent"
+        case .findModel:
+            let left = Double(candidates.count) * 0.5 + Double(deepCandidates.count) * 0.25
+            return "\(phase.rawValue)\(widened ? " (wider search)" : "") — \(sent) of \(totalCandidates) requests, about \(Int(left / 60) + 1) min left"
         case .regions: return "\(phase.rawValue) — \(regionTop)/127"
         case .reading: return "\(phase.rawValue) — \(dump.count) bytes"
         default: return failure ?? phase.rawValue
@@ -224,8 +245,12 @@ struct VE22Learner {
     private mutating func makeNext() -> Request? {
         switch phase {
         case .findModel:
+            if candidates.isEmpty && !deepCandidates.isEmpty {
+                if !widened { widened = true; note("No answer from the quick candidates. Widening the search to every address region.") }
+                return deepCandidates.removeFirst()
+            }
             guard !candidates.isEmpty else {
-                stop("No Model ID candidate got an answer. The pedal may not support data requests over USB.")
+                stop("No read request got an answer after \(sent) tries, across every address region. The VE-22 doesn't appear to answer data requests over USB. Try Learn controls instead.")
                 return nil
             }
             return candidates.removeFirst()
