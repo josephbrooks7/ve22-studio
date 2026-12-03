@@ -1434,33 +1434,64 @@ struct AudioView: View {
 struct ResponseChart: View {
     let points: [VE22ResponsePoint]
     let relative: Bool
+    private let top = 6.0
+    private let bottom = -42.0
 
     var body: some View {
         GeometryReader { g in
-            let top = relative ? 6.0 : 6.0, bottom = -42.0
-            let x = { (f: Double) -> CGFloat in CGFloat((log10(f) - log10(20)) / (log10(20000) - log10(20))) * g.size.width }
-            let y = { (db: Double) -> CGFloat in CGFloat((top - min(top, max(bottom, db))) / (top - bottom)) * g.size.height }
             ZStack(alignment: .topLeading) {
-                ForEach([100.0, 1000.0, 10000.0], id: \.self) { f in
-                    Path { p in p.move(to: CGPoint(x: x(f), y: 0)); p.addLine(to: CGPoint(x: x(f), y: g.size.height)) }
-                        .stroke(Color.secondary.opacity(0.25))
-                    Text(f >= 1000 ? "\(Int(f / 1000))k" : "\(Int(f))").font(.system(size: 9)).foregroundColor(.secondary)
-                        .position(x: x(f) + 10, y: g.size.height - 6)
-                }
-                ForEach([0.0, -3.0, -12.0, -24.0, -36.0], id: \.self) { db in
-                    Path { p in p.move(to: CGPoint(x: 0, y: y(db))); p.addLine(to: CGPoint(x: g.size.width, y: y(db))) }
-                        .stroke(Color.secondary.opacity(db == 0 ? 0.5 : 0.2), style: StrokeStyle(lineWidth: 1, dash: db == -3 ? [4, 3] : []))
-                    Text("\(Int(db)) dB").font(.system(size: 9)).foregroundColor(.secondary).position(x: 22, y: y(db) - 6)
-                }
-                Path { p in
-                    for (i, point) in points.enumerated() {
-                        let c = CGPoint(x: x(point.frequency), y: y(point.level))
-                        if i == 0 { p.move(to: c) } else { p.addLine(to: c) }
-                    }
-                }.stroke(Color.accentColor, lineWidth: 2)
+                grid(g.size)
+                curve(g.size).stroke(Color.accentColor, lineWidth: 2)
             }
         }
         .background(Color.black.opacity(0.04))
         .cornerRadius(6)
+    }
+
+    private func x(_ f: Double, _ size: CGSize) -> CGFloat {
+        let t = (log10(f) - log10(20.0)) / (log10(20000.0) - log10(20.0))
+        return CGFloat(t) * size.width
+    }
+
+    private func y(_ db: Double, _ size: CGSize) -> CGFloat {
+        let clamped = min(top, max(bottom, db))
+        let t = (top - clamped) / (top - bottom)
+        return CGFloat(t) * size.height
+    }
+
+    private func curve(_ size: CGSize) -> Path {
+        var path = Path()
+        for (i, point) in points.enumerated() {
+            let c = CGPoint(x: x(point.frequency, size), y: y(point.level, size))
+            if i == 0 { path.move(to: c) } else { path.addLine(to: c) }
+        }
+        return path
+    }
+
+    private func line(from a: CGPoint, to b: CGPoint) -> Path {
+        var path = Path()
+        path.move(to: a)
+        path.addLine(to: b)
+        return path
+    }
+
+    private static let frequencyLines: [Double] = [100, 1000, 10000]
+    private static let levelLines: [Double] = [0, -3, -12, -24, -36]
+
+    private func frequencyLabel(_ f: Double) -> String { f >= 1000 ? "\(Int(f / 1000))k" : "\(Int(f))" }
+
+    @ViewBuilder private func grid(_ size: CGSize) -> some View {
+        ForEach(Self.frequencyLines, id: \.self) { f in
+            line(from: CGPoint(x: x(f, size), y: 0), to: CGPoint(x: x(f, size), y: size.height))
+                .stroke(Color.secondary.opacity(0.25))
+            Text(frequencyLabel(f)).font(.system(size: 9)).foregroundColor(.secondary)
+                .position(x: x(f, size) + 10, y: size.height - 6)
+        }
+        ForEach(Self.levelLines, id: \.self) { db in
+            line(from: CGPoint(x: 0, y: y(db, size)), to: CGPoint(x: size.width, y: y(db, size)))
+                .stroke(Color.secondary.opacity(db == 0 ? 0.5 : 0.2), style: StrokeStyle(lineWidth: 1, dash: db == -3 ? [4, 3] : []))
+            Text("\(Int(db)) dB").font(.system(size: 9)).foregroundColor(.secondary)
+                .position(x: 22, y: y(db, size) - 6)
+        }
     }
 }

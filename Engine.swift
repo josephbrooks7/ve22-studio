@@ -636,7 +636,10 @@ struct VE22Device: Codable, Equatable {
     private mutating func loopControl(now: Double) {
         switch loop {
         case .off: return
-        case .ready, .stopped where loopLength == 0:
+        case .ready:
+            loop = .recording
+            loopStarted = now
+        case .stopped where loopLength == 0:
             loop = .recording
             loopStarted = now
         case .recording:
