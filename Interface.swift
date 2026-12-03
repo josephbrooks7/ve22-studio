@@ -83,6 +83,24 @@ struct Dashboard: View {
     private let tick = Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
 
     var body: some View {
+        Group {
+            if m.page == "Play" { PluginWindow(m: m) } else { pages }
+        }
+        .frame(minWidth: 1040, minHeight: 720)
+        .onAppear {
+            if m.page == "Memories" { m.page = "Play" }
+            m.startConnectionMonitor()
+            m.checkUpdate()
+            m.shareOnLaunch()
+        }
+        .onReceive(tick) { _ in m.tick() }
+        .onDrop(of: [UTType.fileURL], isTargeted: nil) { providers in
+            m.importDropped(providers)
+            return true
+        }
+    }
+
+    private var pages: some View {
         HStack(spacing: 0) {
             Sidebar(m: m).frame(width: 210)
             Divider()
@@ -98,18 +116,6 @@ struct Dashboard: View {
                     .padding(20)
                 }
             }
-        }
-        .frame(minWidth: 1040, minHeight: 720)
-        .onAppear {
-            if m.page == "Memories" { m.page = "Play" }
-            m.startConnectionMonitor()
-            m.checkUpdate()
-            m.shareOnLaunch()
-        }
-        .onReceive(tick) { _ in m.tick() }
-        .onDrop(of: [UTType.fileURL], isTargeted: nil) { providers in
-            m.importDropped(providers)
-            return true
         }
     }
 

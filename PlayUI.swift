@@ -1223,3 +1223,140 @@ struct Faceplate: View {
             .overlay(Rectangle().fill(Color.black.opacity(0.6)).frame(width: 8, height: 1.5).rotationEffect(.degrees(35)))
     }
 }
+
+// MARK: - Plug-in window
+//
+// Play fills the whole window like an instrument plug-in: one top bar with
+// the preset and page buttons, the faceplate, and a thin status line.
+
+struct PluginWindow: View {
+    @ObservedObject var m: Studio
+    private let meters = Timer.publish(every: 0.1, on: .main, in: .common).autoconnect()
+
+    var body: some View {
+        VStack(spacing: 0) {
+            PluginTopBar(m: m)
+            GeometryReader { g in
+                let s = min(g.size.width / Faceplate.width, g.size.height / Faceplate.height)
+                Faceplate(m: m)
+                    .frame(width: Faceplate.width, height: Faceplate.height)
+                    .scaleEffect(s)
+                    .frame(width: g.size.width, height: g.size.height)
+            }
+            .padding(14)
+            statusLine
+        }
+        .background(Color(white: 0.06))
+        .onReceive(meters) { _ in m.updateLevels() }
+    }
+
+    private var statusLine: some View {
+        HStack(spacing: 16) {
+            Text("\(m.installedVersion)  APP")
+            Text(m.appMode == .software ? "Virtual VE-22" : "VE-22 pedal")
+            Text(m.audioRunning ? m.audioStatus : "Not listening").lineLimit(1)
+            Spacer()
+            Text("Double-click a preset to load it • double-click a knob to reset it")
+        }
+        .font(.system(size: 11)).foregroundColor(Face.dim)
+        .padding(.horizontal, 16).padding(.vertical, 6)
+        .background(Color.black.opacity(0.5))
+    }
+}
+
+struct PluginTopBar: View {
+    @ObservedObject var m: Studio
+    @State private var showSave = false
+
+    var body: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 4) {
+                Text("VE-22").font(.system(size: 24, weight: .black)).italic().foregroundColor(.white)
+                Text("STUDIO").font(.system(size: 13, weight: .heavy)).foregroundColor(Theme.accent)
+            }
+            .padding(.trailing, 8)
+            presetBox
+            box {
+                icon("arrow.uturn.backward", "Undo", enabled: m.canUndo) { m.undo() }
+                icon("arrow.uturn.forward", "Redo", enabled: m.canRedo) { m.redo() }
+            }
+            box {
+                modeButton(.hardware, "HW")
+                modeButton(.software, "SW")
+            }
+            Spacer(minLength: 8)
+            box {
+                page("square.stack.3d.up.fill", "LIB", "Presets")
+                page("square.stack.3d.forward.dottedline", "CHAIN", "Chain")
+                page("waveform", "AUDIO", "Audio")
+                page("gearshape.fill", "SYS", "Settings")
+            }
+            listen
+        }
+        .padding(.horizontal, 16).padding(.vertical, 10)
+        .background(LinearGradient(colors: [Color(white: 0.16), Color(white: 0.09)], startPoint: .top, endPoint: .bottom))
+        .sheet(isPresented: $showSave) { SaveSheet(m: m, isPresented: $showSave) }
+    }
+
+    private var presetBox: some View {
+        box {
+            Text(m.device.current).font(.system(size: 12, weight: .heavy, design: .monospaced))
+                .foregroundColor(Face.lcdInk).padding(.horizontal, 6).padding(.vertical, 3)
+                .background(RoundedRectangle(cornerRadius: 4).fill(Color.white.opacity(0.85)))
+            Text(m.device.buffer.name).font(.system(size: 18, weight: .semibold)).foregroundColor(.white).lineLimit(1)
+                .frame(width: 220, alignment: .leading)
+            if m.device.edited { Circle().fill(Color.orange).frame(width: 7, height: 7).help("Changed") }
+            icon("arrowtriangle.left.fill", "Previous preset") { m.device.step(-1); m.scheduleSave() }
+            icon("arrowtriangle.right.fill", "Next preset") { m.device.step(1); m.scheduleSave() }
+            Button(m.showingB ? "B" : "A") { m.toggleCompare() }
+                .buttonStyle(.plain).font(.system(size: 13, weight: .heavy)).foregroundColor(.white)
+                .frame(width: 24).help("Compare two versions of this preset")
+            icon("square.and.arrow.down", "Save preset") { showSave = true }
+        }
+    }
+
+    private var listen: some View {
+        Button(action: { m.toggleAudio() }) {
+            Label(m.audioRunning ? "Listening" : "Listen", systemImage: m.audioRunning ? "waveform" : "play.fill")
+                .font(.headline).padding(.horizontal, 14).padding(.vertical, 7)
+                .background(Capsule().fill(m.audioRunning ? Color.green.opacity(0.85) : Theme.accent))
+                .foregroundColor(.white)
+        }
+        .buttonStyle(.plain)
+        .help(m.audioRunning ? m.audioStatus : "Play your mic through the \(m.appMode == .software ? "virtual VE-22" : "pedal")")
+    }
+
+    private func box<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        HStack(spacing: 10) { content() }
+            .padding(.horizontal, 12).padding(.vertical, 7)
+            .background(RoundedRectangle(cornerRadius: 10).fill(Color.black.opacity(0.55)))
+    }
+
+    private func icon(_ name: String, _ help: String, enabled: Bool = true, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) { Image(systemName: name).font(.system(size: 15, weight: .semibold)) }
+            .buttonStyle(.plain).foregroundColor(enabled ? .white : Face.dim).disabled(!enabled).help(help)
+    }
+
+    private func modeButton(_ mode: AppMode, _ title: String) -> some View {
+        Button(action: { m.setAppMode(mode) }) {
+            Text(title).font(.system(size: 12, weight: .heavy))
+                .foregroundColor(m.appMode == mode ? .black : Face.ink)
+                .padding(.horizontal, 8).padding(.vertical, 3)
+                .background(RoundedRectangle(cornerRadius: 5).fill(m.appMode == mode ? Color.white.opacity(0.9) : Color.clear))
+        }
+        .buttonStyle(.plain)
+        .help(mode == .hardware ? "Hardware: use your VE-22" : "Software: the virtual VE-22 on this Mac")
+    }
+
+    private func page(_ icon: String, _ caption: String, _ target: String) -> some View {
+        Button(action: { m.page = target }) {
+            VStack(spacing: 2) {
+                Image(systemName: icon).font(.system(size: 15))
+                Text(caption).font(.system(size: 9, weight: .heavy))
+            }
+            .foregroundColor(.white).frame(width: 44)
+        }
+        .buttonStyle(.plain)
+        .help(Navigation.title(of: target))
+    }
+}
