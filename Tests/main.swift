@@ -222,5 +222,56 @@ let data = try! JSONEncoder().encode(d)
 let restored = try! JSONDecoder().decode(VE22Device.self, from: data)
 expect(restored == d, "device state round-trips through JSON")
 
+
+// MARK: Audio analysis
+
+let rate = 48000.0
+func shifted(_ x: [Float], by seconds: Double) -> [Float] { [Float](repeating: 0, count: Int(seconds * rate)) + x }
+
+let sine = (0..<4800).map { Float(0.5 * sin(2 * Double.pi * 1000 * Double($0) / rate)) }
+expect(abs(VE22Analysis.amplitude(sine, start: 0, count: 4800, frequency: 1000, sampleRate: rate) - 0.5) < 0.01, "tone amplitude")
+
+let flat = VE22Analysis.toneResponse(recording: shifted(VE22Analysis.steppedTones(sampleRate: rate), by: 0.015), sampleRate: rate)!
+expect(flat.allSatisfy { abs($0.level) < 0.5 }, "flat response reads 0 dB")
+expect(abs(VE22Analysis.latency(recording: shifted(VE22Analysis.clickSignal(sampleRate: rate, length: 1), by: 0.015), sampleRate: rate)! - 0.015) < 0.001, "latency")
+
+let highPass = VE22Analysis.steppedTones(sampleRate: rate) { f in pow(f / 200, 2) / sqrt(1 + pow(f / 200, 4)) }
+let lowResponse = VE22Analysis.relative(VE22Analysis.toneResponse(recording: shifted(highPass, by: 0.02), sampleRate: rate)!, to: flat)
+let lowCut = VE22Analysis.filters(in: lowResponse).first { $0.kind == .lowCut }
+expect(lowCut.map { abs($0.cutoff - 200) < 30 } ?? false, "low cut at 200 Hz: \(String(describing: lowCut))")
+expect(lowCut.map { (9...13).contains($0.slope) } ?? false, "low cut slope about 12 dB/oct")
+
+let lowPass = VE22Analysis.steppedTones(sampleRate: rate) { f in 1 / sqrt(1 + pow(f / 5000, 2)) }
+let highCut = VE22Analysis.filters(in: VE22Analysis.relative(VE22Analysis.toneResponse(recording: lowPass, sampleRate: rate)!, to: flat)).first { $0.kind == .highCut }
+expect(highCut.map { abs($0.cutoff - 5000) < 750 } ?? false, "high cut at 5 kHz: \(String(describing: highCut))")
+expect(highCut.map { (4...7).contains($0.slope) } ?? false, "high cut slope about 6 dB/oct")
+
+var echoSignal = VE22Analysis.clickSignal(sampleRate: rate, length: 2)
+let clickSamples = VE22Analysis.click(sampleRate: rate)
+for (delay, gain) in [(0.35, Float(0.5)), (0.70, Float(0.25))] {
+    let start = Int((VE22Analysis.clickAt + delay) * rate)
+    for (i, v) in clickSamples.enumerated() { echoSignal[start + i] += v * gain }
+}
+let found = VE22Analysis.echoes(recording: shifted(echoSignal, by: 0.01), sampleRate: rate)
+expect(found.count == 2, "two repeats found: \(found)")
+expect(found.first.map { abs($0.time - 0.35) < 0.002 && abs($0.level + 6.02) < 1 } ?? false, "first repeat 350 ms at -6 dB")
+expect(found.dropFirst().first.map { abs($0.time - 0.70) < 0.002 && abs($0.level + 12.04) < 1 } ?? false, "second repeat 700 ms at -12 dB")
+
+var seed: UInt32 = 12345
+func noise() -> Float { seed = seed &* 1664525 &+ 1013904223; return Float(Int32(bitPattern: seed)) / Float(Int32.max) }
+var reverb = VE22Analysis.clickSignal(sampleRate: rate, length: 4)
+let tailStart = Int(VE22Analysis.clickAt * rate) + 200
+for i in tailStart..<reverb.count {
+    let t = Double(i - tailStart) / rate
+    reverb[i] += 0.3 * noise() * Float(exp(-6.9078 * t / 1.2))
+}
+let rt60 = VE22Analysis.decayTime(recording: reverb, sampleRate: rate)
+expect(rt60.map { abs($0 - 1.2) < 0.12 } ?? false, "RT60 1.2 s: \(String(describing: rt60))")
+
+let measured = VE22Measurement.analyze(.delay, recording: echoSignal, sampleRate: rate, reference: nil, parameter: "ECHO/DLY TIME", setting: "350 ms")
+expect(measured.summary.contains("Delay 350"), "measurement summary: \(measured.summary)")
+let silent = VE22Measurement.analyze(.reference, recording: [Float](repeating: 0, count: 1000), sampleRate: rate, reference: nil, parameter: nil, setting: "")
+expect(silent.failed, "silence is reported as no signal")
+
 print("\(checks - failures)/\(checks) checks passed")
 exit(failures == 0 ? 0 : 1)

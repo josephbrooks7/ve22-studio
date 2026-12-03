@@ -4,6 +4,7 @@ import Combine
 import Foundation
 import CryptoKit
 import Darwin
+import AVFoundation
 
 final class Studio: ObservableObject {
     static let shared = Studio()
@@ -248,7 +249,7 @@ final class Studio: ObservableObject {
     @Published var running = false
     @Published var checks = 0
     @Published var replies = 0
-    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.4.0"
+    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.5.0"
     let updateURL = "https://github.com/josephbrooks7/ve22-studio/releases/latest/download/manifest.json"
     @Published var updateStatus = "No release feed configured"
     private var connectionMonitor: AnyCancellable?
@@ -580,6 +581,159 @@ final class Studio: ObservableObject {
         if running { finishLearning(outcome) } else { persistKnowledge() }
     }
 
+    // MARK: Audio
+
+    @Published var audioDevices: [AudioDevice] = []
+    @Published var sourceUID = UserDefaults.standard.string(forKey: "VE22AudioSource") ?? ""
+    @Published var pedalUID = UserDefaults.standard.string(forKey: "VE22AudioPedal") ?? ""
+    @Published var monitorUID = UserDefaults.standard.string(forKey: "VE22AudioMonitor") ?? ""
+    @Published var sourceChannel = 0
+    @Published var returnPair = 0
+    @Published var monitorPair = 0
+    @Published var directMonitor = false
+    @Published var audioRunning = false
+    @Published var audioStatus = "Stopped"
+    @Published var sourceLevel: Float = 0
+    @Published var returnLevel: Float = 0
+    @Published var measurements: [VE22Measurement] = []
+    @Published var measuring = false
+    private let router = AudioRouter()
+    private var measurementRun: AudioMeasurementRun?
+    private var measurementsURL: URL { folder.appendingPathComponent("measurements.json") }
+
+    func audioDevice(_ uid: String) -> AudioDevice? { audioDevices.first { $0.uid == uid } }
+    var pedalDevice: AudioDevice? { audioDevice(pedalUID) }
+
+    func refreshDevices() {
+        audioDevices = AudioDevices.all()
+        if measurements.isEmpty, let data = try? Data(contentsOf: measurementsURL),
+           let saved = try? JSONDecoder().decode([VE22Measurement].self, from: data) { measurements = saved }
+        let inputs = audioDevices.filter { $0.inputChannels > 0 }
+        let outputs = audioDevices.filter { $0.outputChannels > 0 }
+        if audioDevice(pedalUID) == nil, let ve22 = audioDevices.first(where: { $0.isVE22 && $0.inputChannels > 0 && $0.outputChannels > 0 }) {
+            pedalUID = ve22.uid
+        }
+        if audioDevice(sourceUID) == nil {
+            let fallback = AudioDevices.defaultDevice(input: true)
+            sourceUID = (inputs.first(where: { $0.id == fallback && !$0.isVE22 }) ?? inputs.first(where: { !$0.isVE22 }))?.uid ?? ""
+        }
+        if audioDevice(monitorUID) == nil {
+            let fallback = AudioDevices.defaultDevice(input: false)
+            monitorUID = (outputs.first(where: { $0.id == fallback && !$0.isVE22 }) ?? outputs.first(where: { !$0.isVE22 }))?.uid ?? ""
+        }
+    }
+
+    /// Asks for microphone access, which macOS requires for any audio input.
+    private func withMicrophoneAccess(_ then: @escaping () -> Void) {
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized: then()
+        case .notDetermined:
+            AVCaptureDevice.requestAccess(for: .audio) { granted in
+                DispatchQueue.main.async {
+                    if granted { then() } else { self.audioStatus = "Microphone access is off. Turn it on in System Settings → Privacy & Security → Microphone." }
+                }
+            }
+        default:
+            audioStatus = "Microphone access is off. Turn it on in System Settings → Privacy & Security → Microphone."
+        }
+    }
+
+    func startAudio() {
+        withMicrophoneAccess { [self] in
+            guard let source = audioDevice(sourceUID), let monitor = audioDevice(monitorUID) else {
+                audioStatus = "Choose an input and an output."
+                return
+            }
+            guard directMonitor || pedalDevice != nil else {
+                audioStatus = "The VE-22 isn't available as an audio device. Connect it by USB and set USB MODE to VENDOR."
+                return
+            }
+            let route = AudioRoute(source: source, sourceChannel: sourceChannel, pedal: pedalDevice ?? source,
+                                   returnPair: returnPair, monitor: monitor, monitorPair: monitorPair, direct: directMonitor)
+            do {
+                try router.start(route)
+                audioRunning = true
+                audioStatus = directMonitor ? "\(source.name) → \(monitor.name), without the pedal"
+                    : "\(source.name) → VE-22 → \(monitor.name)"
+                UserDefaults.standard.set(sourceUID, forKey: "VE22AudioSource")
+                UserDefaults.standard.set(pedalUID, forKey: "VE22AudioPedal")
+                UserDefaults.standard.set(monitorUID, forKey: "VE22AudioMonitor")
+            } catch {
+                router.stop()
+                audioRunning = false
+                audioStatus = error.localizedDescription
+            }
+        }
+    }
+
+    func stopAudio() {
+        router.stop()
+        audioRunning = false
+        sourceLevel = 0
+        returnLevel = 0
+        audioStatus = "Stopped"
+    }
+
+    func updateLevels() {
+        guard audioRunning else { return }
+        let (source, back) = router.levels()
+        sourceLevel = max(source, sourceLevel * 0.7)
+        returnLevel = max(back, returnLevel * 0.7)
+    }
+
+    var latestReference: VE22Measurement? { measurements.last { $0.kind == .reference && !$0.failed } }
+
+    func measure(_ kind: VE22Measurement.Kind, parameter: String?, setting: String) {
+        guard !measuring else { return }
+        guard let pedal = pedalDevice else {
+            audioStatus = "The VE-22 isn't available as an audio device. Connect it by USB and set USB MODE to VENDOR."
+            return
+        }
+        withMicrophoneAccess { [self] in
+            let wasRunning = audioRunning
+            if wasRunning { stopAudio() }
+            do {
+                let run = try AudioMeasurementRun(pedal: pedal, returnPair: returnPair) { VE22Measurement.signal(kind, sampleRate: $0) }
+                measurementRun = run
+                measuring = true
+                audioStatus = "Measuring \(kind.rawValue.lowercased())…"
+                try run.start()
+                let reference = latestReference?.response
+                DispatchQueue.main.asyncAfter(deadline: .now() + run.duration + 0.2) { [self] in
+                    let recording = run.finish()
+                    let rate = run.sampleRate
+                    measurementRun = nil
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        let result = VE22Measurement.analyze(kind, recording: recording, sampleRate: rate, reference: reference,
+                                                             parameter: parameter, setting: setting)
+                        DispatchQueue.main.async { [self] in
+                            measurements.append(result)
+                            persistMeasurements()
+                            measuring = false
+                            audioStatus = result.summary
+                            record("Measured \(kind.rawValue): \(result.summary)")
+                            if wasRunning { startAudio() }
+                        }
+                    }
+                }
+            } catch {
+                measurementRun = nil
+                measuring = false
+                audioStatus = error.localizedDescription
+            }
+        }
+    }
+
+    func deleteMeasurement(_ id: UUID) {
+        measurements.removeAll { $0.id == id }
+        persistMeasurements()
+    }
+
+    private func persistMeasurements() {
+        do { try JSONEncoder().encode(measurements).write(to: measurementsURL, options: .atomic) }
+        catch { record("Measurement save failed: \(error.localizedDescription)") }
+    }
+
     func export(){let url=folder.appendingPathComponent("diagnostic-\(Int(Date().timeIntervalSince1970)).txt");do{try log.joined(separator:"\n").write(to:url,atomically:true,encoding:.utf8);NSWorkspace.shared.activateFileViewerSelecting([url])}catch{record(error.localizedDescription)}}
 }
 
@@ -830,7 +984,7 @@ struct ControlSurface: View {
 struct Dashboard: View {
     @ObservedObject var m = Studio.shared
     private let tick = Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
-    static let pages = ["Pedal", "Memories"] + VE22Catalog.blocks + ["Learn Device", "Updates"]
+    static let pages = ["Pedal", "Memories", "Audio"] + VE22Catalog.blocks + ["Learn Device", "Updates"]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -878,6 +1032,7 @@ struct Dashboard: View {
             Pedal(m: m).frame(maxWidth: 820)
             ControlSurface(m: m)
         case "Memories": MemoriesView(m: m)
+        case "Audio": AudioView(m: m)
         case "Learn Device": LearnView(m: m)
         case "Updates": UpdatesView(m: m)
         default: BlockEditor(m: m, block: m.page)
@@ -928,6 +1083,9 @@ struct ParameterRow: View {
                 Text(parameter.source)
                 if parameter.unverifiedSteps { Text("Steps not listed in the manuals").foregroundColor(.orange) }
             }.font(.caption).foregroundColor(.secondary)
+            ForEach(m.measurements.filter { $0.parameter == parameter.id }) { measurement in
+                Text("Measured at \(measurement.setting): \(measurement.summary)").font(.caption).foregroundColor(.green)
+            }
         }
         .padding(.vertical, 4)
     }
@@ -1128,5 +1286,181 @@ struct UpdatesView: View {
             }
             Link("Official BOSS firmware and drivers", destination: URL(string: "https://www.boss.info/global/support/by_product/ve-22/updates_drivers/")!)
         }
+    }
+}
+
+// MARK: - Audio
+
+struct AudioView: View {
+    @ObservedObject var m: Studio
+    @State private var kind = VE22Measurement.Kind.reference
+    @State private var parameter = ""
+    @State private var setting = ""
+    private let meters = Timer.publish(every: 0.1, on: .main, in: .common).autoconnect()
+
+    private var inputs: [AudioDevice] { m.audioDevices.filter { $0.inputChannels > 0 } }
+    private var outputs: [AudioDevice] { m.audioDevices.filter { $0.outputChannels > 0 } }
+    private var pedals: [AudioDevice] { m.audioDevices.filter { $0.inputChannels > 0 && $0.outputChannels > 0 } }
+    private var measurable: [VE22Parameter] { VE22Catalog.all.filter { $0.scope != .system || $0.block == "MIC" } }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Audio").font(.title2.bold())
+            Text("Play your Mac's mic or another audio interface through the VE-22 over USB, and hear the result on any Mac output. The same connection measures filters, delay and reverb.")
+                .foregroundColor(.secondary)
+            GroupBox("Set up the VE-22") {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("MENU → USB: MODE = VENDOR, INPUT = 100, OUTPUT = 100, MIX IN = 0, LPBCK SW = OFF.")
+                    Text("Turn MIC SENS down if no mic is plugged in, so the XLR input stays quiet.")
+                    Text("Use headphones when the source is the Mac's built-in mic, to avoid feedback.")
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }
+            routing
+            Divider()
+            measurement
+            Divider()
+            results
+        }
+        .onAppear { m.refreshDevices() }
+        .onReceive(meters) { _ in m.updateLevels() }
+    }
+
+    private var routing: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Monitor").font(.headline)
+            HStack {
+                Picker("Input", selection: $m.sourceUID) {
+                    ForEach(inputs) { Text($0.name).tag($0.uid) }
+                }.frame(width: 340)
+                Picker("Channel", selection: $m.sourceChannel) {
+                    ForEach(0..<max(1, m.audioDevice(m.sourceUID)?.inputChannels ?? 1), id: \.self) { Text("\($0 + 1)").tag($0) }
+                }.frame(width: 140)
+            }
+            HStack {
+                Picker("VE-22", selection: $m.pedalUID) {
+                    Text("Not found").tag("")
+                    ForEach(pedals) { Text($0.name).tag($0.uid) }
+                }.frame(width: 340)
+                Picker("Return", selection: $m.returnPair) {
+                    ForEach(0..<max(1, (m.pedalDevice?.inputChannels ?? 2) / 2), id: \.self) { Text("\($0 * 2 + 1)–\($0 * 2 + 2)").tag($0) }
+                }.frame(width: 140)
+            }
+            HStack {
+                Picker("Listen on", selection: $m.monitorUID) {
+                    ForEach(outputs) { Text($0.name).tag($0.uid) }
+                }.frame(width: 340)
+                Picker("Channels", selection: $m.monitorPair) {
+                    ForEach(0..<max(1, (m.audioDevice(m.monitorUID)?.outputChannels ?? 2) / 2), id: \.self) { Text("\($0 * 2 + 1)–\($0 * 2 + 2)").tag($0) }
+                }.frame(width: 140)
+            }
+            Toggle("Hear the input directly, without the pedal (to compare)", isOn: $m.directMonitor)
+                .disabled(m.audioRunning)
+            HStack {
+                if m.audioRunning {
+                    Button("Stop") { m.stopAudio() }
+                } else {
+                    Button("Start") { m.startAudio() }.disabled(m.measuring)
+                }
+                Button("Refresh devices") { m.refreshDevices() }.disabled(m.audioRunning)
+            }
+            meter("Input", m.sourceLevel)
+            if !m.directMonitor { meter("From VE-22", m.returnLevel) }
+            Text(m.audioStatus).font(.caption).foregroundColor(.secondary)
+        }
+    }
+
+    private func meter(_ label: String, _ level: Float) -> some View {
+        HStack {
+            Text(label).frame(width: 90, alignment: .leading)
+            ProgressView(value: Double(min(1, level))).frame(width: 260)
+                .tint(level > 0.9 ? .red : .green)
+            Text(level > 0.0001 ? String(format: "%.0f dB", VE22Analysis.decibels(Double(level))) : "—").monospacedDigit().frame(width: 60)
+        }
+    }
+
+    private var measurement: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Measure").font(.headline)
+            Picker("Test", selection: $kind) {
+                ForEach(VE22Measurement.Kind.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }.pickerStyle(.segmented)
+            Text(kind.instructions).font(.caption)
+            if kind != .reference && m.latestReference == nil && kind == .response {
+                Text("Measure a reference first, so the response is shown relative to the pedal with effects off.").font(.caption).foregroundColor(.orange)
+            }
+            HStack {
+                Picker("Setting on the pedal", selection: $parameter) {
+                    Text("None").tag("")
+                    ForEach(measurable) { Text("\($0.block) • \($0.label)").tag($0.id) }
+                }.frame(width: 360)
+                .onChange(of: parameter) { id in setting = id.isEmpty ? "" : m.device.text(id) }
+                TextField("Value shown on the pedal", text: $setting).frame(width: 180)
+            }
+            HStack {
+                Button(m.measuring ? "Measuring…" : "Run test") {
+                    m.measure(kind, parameter: parameter.isEmpty ? nil : parameter, setting: setting)
+                }.disabled(m.measuring || m.pedalDevice == nil)
+                if m.measuring { ProgressView().scaleEffect(0.6) }
+                if m.pedalDevice == nil { Text("Connect the VE-22 to run tests.").font(.caption).foregroundColor(.orange) }
+            }
+        }
+    }
+
+    private var results: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Results").font(.headline)
+            if m.measurements.isEmpty { Text("No measurements yet.").foregroundColor(.secondary) }
+            ForEach(m.measurements.reversed()) { r in
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text(r.kind.rawValue).bold()
+                        if let id = r.parameter, let p = VE22Catalog.byId[id] { Text("\(p.block) • \(p.label) = \(r.setting)") }
+                        Spacer()
+                        Text(r.date, style: .date).font(.caption).foregroundColor(.secondary)
+                        Button("Delete") { m.deleteMeasurement(r.id) }
+                    }
+                    Text(r.summary).font(.caption)
+                    if !r.response.isEmpty { ResponseChart(points: r.response, relative: r.kind != .reference).frame(height: 140) }
+                }
+                .padding(8)
+                .background(Color.secondary.opacity(0.08))
+                .cornerRadius(8)
+            }
+        }
+    }
+}
+
+/// Frequency response on a log scale, 20 Hz–20 kHz.
+struct ResponseChart: View {
+    let points: [VE22ResponsePoint]
+    let relative: Bool
+
+    var body: some View {
+        GeometryReader { g in
+            let top = relative ? 6.0 : 6.0, bottom = -42.0
+            let x = { (f: Double) -> CGFloat in CGFloat((log10(f) - log10(20)) / (log10(20000) - log10(20))) * g.size.width }
+            let y = { (db: Double) -> CGFloat in CGFloat((top - min(top, max(bottom, db))) / (top - bottom)) * g.size.height }
+            ZStack(alignment: .topLeading) {
+                ForEach([100.0, 1000.0, 10000.0], id: \.self) { f in
+                    Path { p in p.move(to: CGPoint(x: x(f), y: 0)); p.addLine(to: CGPoint(x: x(f), y: g.size.height)) }
+                        .stroke(Color.secondary.opacity(0.25))
+                    Text(f >= 1000 ? "\(Int(f / 1000))k" : "\(Int(f))").font(.system(size: 9)).foregroundColor(.secondary)
+                        .position(x: x(f) + 10, y: g.size.height - 6)
+                }
+                ForEach([0.0, -3.0, -12.0, -24.0, -36.0], id: \.self) { db in
+                    Path { p in p.move(to: CGPoint(x: 0, y: y(db))); p.addLine(to: CGPoint(x: g.size.width, y: y(db))) }
+                        .stroke(Color.secondary.opacity(db == 0 ? 0.5 : 0.2), style: StrokeStyle(lineWidth: 1, dash: db == -3 ? [4, 3] : []))
+                    Text("\(Int(db)) dB").font(.system(size: 9)).foregroundColor(.secondary).position(x: 22, y: y(db) - 6)
+                }
+                Path { p in
+                    for (i, point) in points.enumerated() {
+                        let c = CGPoint(x: x(point.frequency), y: y(point.level))
+                        if i == 0 { p.move(to: c) } else { p.addLine(to: c) }
+                    }
+                }.stroke(Color.accentColor, lineWidth: 2)
+            }
+        }
+        .background(Color.black.opacity(0.04))
+        .cornerRadius(6)
     }
 }
