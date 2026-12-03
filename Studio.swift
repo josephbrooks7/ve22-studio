@@ -724,6 +724,7 @@ final class Studio: ObservableObject {
                             measuring = false
                             audioStatus = result.summary
                             record("Measured \(kind.rawValue): \(result.summary)")
+                            uploadResults("measurement")
                             if wasRunning { startAudio() }
                         }
                     }
@@ -859,6 +860,7 @@ final class Studio: ObservableObject {
             learnStatus = l.failure ?? "Stopped."
         }
         learnProgress = 1
+        uploadResults("learn")
     }
 
     /// Copies the names and settings read from the pedal into the app's memories.
@@ -934,6 +936,7 @@ final class Studio: ObservableObject {
         try? encoder.encode(map).write(to: controlMapURL, options: .atomic)
         record("Learn controls: \(map.summary)")
         stopControlLearning()
+        uploadResults("controls")
     }
 
     private func handleIncoming(_ message: VE22MIDIMessage) {
@@ -1018,6 +1021,82 @@ final class Studio: ObservableObject {
         parts.queryItems = [URLQueryItem(name: "title", value: "Pedal results from VE-22 Studio \(installedVersion)"),
                             URLQueryItem(name: "body", value: String(body.prefix(6000)))]
         if let url = parts.url { NSWorkspace.shared.open(url) }
+    }
+
+    // MARK: Automatic sharing
+
+    /// Results go to the ve22_results table, which this key can only add to.
+    static let resultsEndpoint = URL(string: "https://ihtmurlzfwlwzxrmwtqt.supabase.co/rest/v1/ve22_results")!
+    static let resultsKey = "sb_publishable_30tdnZZRBpicllo00yPkhQ_6FUx1hCe"
+
+    @Published var autoShare = UserDefaults.standard.object(forKey: "VE22AutoShare") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(autoShare, forKey: "VE22AutoShare") }
+    }
+
+    private var installID: String {
+        if let id = UserDefaults.standard.string(forKey: "VE22InstallID") { return id }
+        let id = UUID().uuidString
+        UserDefaults.standard.set(id, forKey: "VE22InstallID")
+        return id
+    }
+
+    private var pendingUploads: [String] {
+        get { UserDefaults.standard.stringArray(forKey: "VE22PendingUploads") ?? [] }
+        set { UserDefaults.standard.set(Array(Set(newValue)), forKey: "VE22PendingUploads") }
+    }
+
+    private func fileContents(_ name: String) -> Any? {
+        let url = folder.appendingPathComponent(name)
+        guard let data = try? Data(contentsOf: url), data.count < 1_500_000 else { return nil }
+        if name.hasSuffix(".json") { return try? JSONSerialization.jsonObject(with: data) }
+        let text = String(decoding: data, as: UTF8.self)
+        return text.split(separator: "\n").suffix(400).joined(separator: "\n")
+    }
+
+    /// Sends the current results without asking. Kinds: learn, controls,
+    /// measurement, summary. If it fails, it is retried on the next launch.
+    func uploadResults(_ kind: String) {
+        guard autoShare else { return }
+        let files: [String]
+        switch kind {
+        case "learn": files = ["probe-ledger.json", "pedal-map.json", "pedal-dump.json", "knowledge-v03.json", "discovery-history.txt"]
+        case "controls": files = ["control-map.json", "discovery-history.txt"]
+        case "measurement": files = ["measurements.json"]
+        default: files = Self.resultFiles
+        }
+        var contents: [String: Any] = [:]
+        for name in files { if let value = fileContents(name) { contents[name] = value } }
+        let row: [String: Any] = ["app_version": installedVersion, "install_id": installID, "kind": kind,
+                                  "summary": String(resultsSummary().prefix(20000)), "data": contents]
+        guard let body = try? JSONSerialization.data(withJSONObject: row) else { return }
+        var request = URLRequest(url: Self.resultsEndpoint)
+        request.httpMethod = "POST"
+        request.httpBody = body
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(Self.resultsKey, forHTTPHeaderField: "apikey")
+        request.setValue("return=minimal", forHTTPHeaderField: "Prefer")
+        URLSession.shared.dataTask(with: request) { _, response, error in
+            let ok = (response as? HTTPURLResponse).map { (200..<300).contains($0.statusCode) } ?? false
+            DispatchQueue.main.async {
+                if ok {
+                    self.pendingUploads = self.pendingUploads.filter { $0 != kind }
+                    self.shareStatus = "Results shared automatically (\(kind)) at \(DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .short))."
+                } else {
+                    self.pendingUploads = self.pendingUploads + [kind]
+                    self.shareStatus = "Couldn't share results (\(error?.localizedDescription ?? "server error")). They'll be sent next time the app opens."
+                }
+            }
+        }.resume()
+    }
+
+    /// On launch: sends anything that failed before, and the first summary.
+    func shareOnLaunch() {
+        guard autoShare else { return }
+        for kind in pendingUploads { uploadResults(kind) }
+        if !UserDefaults.standard.bool(forKey: "VE22SharedFirstSummary") {
+            UserDefaults.standard.set(true, forKey: "VE22SharedFirstSummary")
+            uploadResults("summary")
+        }
     }
 
     func export(){let url=folder.appendingPathComponent("diagnostic-\(Int(Date().timeIntervalSince1970)).txt");do{try log.joined(separator:"\n").write(to:url,atomically:true,encoding:.utf8);NSWorkspace.shared.activateFileViewerSelecting([url])}catch{record(error.localizedDescription)}}
@@ -1304,7 +1383,7 @@ struct Dashboard: View {
             }
         }
         .padding(20).frame(minWidth: 980, minHeight: 700)
-        .onAppear { m.startConnectionMonitor(); m.checkUpdate() }
+        .onAppear { m.startConnectionMonitor(); m.checkUpdate(); m.shareOnLaunch() }
         .onReceive(tick) { _ in m.tick() }
     }
 
@@ -1610,11 +1689,9 @@ struct LearnView: View {
           }
           GroupBox("Share results") {
             VStack(alignment: .leading, spacing: 6) {
-                Text("Packs every learning file and a summary into one zip on your Desktop, so you can send it or attach it to a report.").font(.caption)
-                HStack {
-                    Button("Share results") { m.shareResults() }
-                    Button("Post to GitHub…") { m.shareResults(); m.postResults() }
-                }
+                Toggle("Share results automatically", isOn: $m.autoShare)
+                Text("After each learn run, control test and measurement, the results are sent to your Red Velvet Supabase project for review. Nothing else from your Mac is sent.").font(.caption)
+                Button("Also save a copy to the Desktop") { m.shareResults() }
                 if !m.shareStatus.isEmpty { Text(m.shareStatus).font(.caption) }
             }.frame(maxWidth: .infinity, alignment: .leading)
           }
