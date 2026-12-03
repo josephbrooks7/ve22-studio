@@ -714,7 +714,7 @@ final class Studio: ObservableObject {
 
     @Published var plugins: [VE22Plugin] = {
         let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Documents/VE22 Studio/plugins.json")
-        return (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode([VE22Plugin].self, from: $0) } ?? []
+        return AUScanner.linkTwins((try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode([VE22Plugin].self, from: $0) } ?? [])
     }()
     /// Plug-ins switched off in the Plug-In Manager.
     @Published var pluginsOff: Set<String> = Set(UserDefaults.standard.stringArray(forKey: "VE22PluginsOff") ?? [])
@@ -744,7 +744,7 @@ final class Studio: ObservableObject {
         guard device.current != chainSlot else { return }
         chainSlot = device.current
         guard appMode == .software, let file = presetChains[device.current] else { return }
-        PluginWindows.closeAll()
+        PluginEditors.forgetAll()
         chain = file.items
         chainLayout = file.layout ?? []
         fixLayout()
@@ -753,7 +753,11 @@ final class Studio: ObservableObject {
     }
 
     /// Plug-ins switched on in the Plug-In Manager, for the library.
-    var usablePlugins: [VE22Plugin] { plugins.filter { !pluginsOff.contains($0.id) } }
+    var usablePlugins: [VE22Plugin] {
+        plugins.filter { p in
+            !pluginsOff.contains(p.id) && !(p.format == .vst3 && p.auType != nil && !pluginsOff.contains("AU:\(p.auType!)-\(p.auSubtype ?? 0)-\(p.auManufacturer ?? 0)"))
+        }
+    }
 
     func setPluginUse(_ id: String, _ use: Bool) {
         if use { pluginsOff.remove(id) } else { pluginsOff.insert(id) }
@@ -762,6 +766,7 @@ final class Studio: ObservableObject {
 
     /// Makes the rack match the chain: every plug-in once, the VE-22 once, at least three plug-in slots.
     func fixLayout() {
+        linkChainItems()
         let ids = Set(chain.map { $0.id.uuidString })
         var seen = Set<String>()
         var cells = chainLayout.filter { c in
@@ -843,7 +848,7 @@ final class Studio: ObservableObject {
     func clearCell(_ index: Int) {
         var cells = chainLayout
         guard cells.indices.contains(index) else { return }
-        if let id = UUID(uuidString: cells[index]) { PluginWindows.open[id]?.close(); PluginWindows.open[id] = nil }
+        if let id = UUID(uuidString: cells[index]) { PluginEditors.forget(id) }
         cells[index] = ""
         applyLayout(cells)
     }
@@ -871,7 +876,7 @@ final class Studio: ObservableObject {
         guard !scanning else { return }
         scanning = true
         DispatchQueue.global(qos: .userInitiated).async {
-            let found = AUScanner.scan() + VST3Scanner.scan()
+            let found = AUScanner.linkTwins(AUScanner.scan() + VST3Scanner.scan())
             DispatchQueue.main.async {
                 let added = found.filter { p in !self.plugins.contains { $0.id == p.id } }.count
                 self.plugins = found.sorted { ($0.vendor.lowercased(), $0.name.lowercased()) < ($1.vendor.lowercased(), $1.name.lowercased()) }
@@ -879,6 +884,8 @@ final class Studio: ObservableObject {
                 try? JSONEncoder().encode(self.plugins).write(to: self.folder.appendingPathComponent("plugins.json"), options: .atomic)
                 let au = found.filter { $0.format == .au }.count
                 self.chainStatus = "Library: \(au) Audio Unit and \(found.count - au) VST3 plug-ins" + (added > 0 ? " (\(added) new)." : ".")
+                self.linkChainItems()
+                self.persistChain()
             }
         }
     }
@@ -889,8 +896,7 @@ final class Studio: ObservableObject {
     }
 
     func removeFromChain(_ id: UUID) {
-        PluginWindows.open[id]?.close()
-        PluginWindows.open[id] = nil
+        PluginEditors.forget(id)
         chain.removeAll { $0.id == id }
         chainChanged()
     }
@@ -912,16 +918,21 @@ final class Studio: ObservableObject {
     }
 
     func openPlugin(_ id: UUID) {
-        guard let slot = beforeChain?.slot(for: id) ?? afterChain?.slot(for: id) else {
-            chainStatus = "Start audio on the Audio page to open plug-in windows."
-            return
+        if let slot = beforeChain?.slot(for: id) ?? afterChain?.slot(for: id) { PluginWindows.show(slot); return }
+        guard let item = chain.first(where: { $0.id == id }) else { return }
+        PluginWindows.present(item) { [weak self] problem in self?.chainStatus = problem }
+    }
+
+    /// Chain items saved before their VST3 was linked to its Audio Unit pick up the link.
+    func linkChainItems() {
+        for i in chain.indices where AUScanner.description(chain[i].plugin) == nil {
+            if let p = plugins.first(where: { $0.id == chain[i].plugin.id }), AUScanner.description(p) != nil { chain[i].plugin = p }
         }
-        PluginWindows.show(slot)
     }
 
     /// Keeps each running plug-in's settings in the chain.
     func captureChainStates() {
-        var states: [UUID: Data] = [:]
+        var states = PluginEditors.states()
         for chain in [beforeChain, afterChain].compactMap({ $0 }) { states.merge(chain.states()) { a, _ in a } }
         for i in chain.indices { if let s = states[chain[i].id] { chain[i].state = s } }
         persistChain()
@@ -954,7 +965,7 @@ final class Studio: ObservableObject {
         let panel = NSOpenPanel()
         guard panel.runModal() == .OK, let url = panel.url,
               let data = try? Data(contentsOf: url), let file = try? JSONDecoder().decode(VE22ChainFile.self, from: data) else { return }
-        PluginWindows.closeAll()
+        PluginEditors.forgetAll()
         chain = file.items
         chainLayout = []
         fixLayout()
@@ -1023,7 +1034,6 @@ final class Studio: ObservableObject {
     func stopAudio() {
         if beforeChain != nil || afterChain != nil { captureChainStates() }
         router.stop()
-        PluginWindows.closeAll()
         beforeChain?.shutdown(); afterChain?.shutdown()
         beforeChain = nil; afterChain = nil
         virtualPedal = nil

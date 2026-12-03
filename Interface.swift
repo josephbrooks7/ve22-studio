@@ -883,7 +883,7 @@ struct RackCell: View {
                 }
                 Spacer(minLength: 0)
                 Text(item.plugin.name).font(.system(size: 13, weight: .bold)).foregroundColor(.white).lineLimit(2)
-                Text(item.plugin.hostable ? item.plugin.vendor : "Listed only for now").font(.caption2).foregroundColor(.white.opacity(0.6)).lineLimit(1)
+                Text(item.plugin.hostable ? item.plugin.vendor : "Needs its AU version").font(.caption2).foregroundColor(.white.opacity(0.6)).lineLimit(1)
                 HStack {
                     Button("Edit") { m.openPlugin(item.id) }.buttonStyle(.plain).font(.caption.bold()).foregroundColor(Theme.glow)
                     Spacer()

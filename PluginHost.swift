@@ -27,6 +27,31 @@ enum AUScanner {
         return result.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
     }
 
+    /// Most VST3 plug-ins on a Mac also install an Audio Unit of the same
+    /// plug-in. Links each VST3 to that Audio Unit so it can run in the chain.
+    static func linkTwins(_ list: [VE22Plugin]) -> [VE22Plugin] {
+        func clean(_ s: String) -> String { s.lowercased().filter { $0.isLetter || $0.isNumber } }
+        func key(_ p: VE22Plugin) -> String {
+            let v = clean(p.vendor), n = clean(p.name)
+            return !v.isEmpty && n.hasPrefix(v) && n.count > v.count ? String(n.dropFirst(v.count)) : n
+        }
+        func sameVendor(_ a: String, _ b: String) -> Bool {
+            let x = clean(a), y = clean(b)
+            return x.isEmpty || y.isEmpty || x.hasPrefix(y) || y.hasPrefix(x)
+        }
+        let aus = list.filter { $0.format == .au }
+        return list.map { p in
+            guard p.format == .vst3, p.auType == nil,
+                  let twin = aus.first(where: { key($0) == key(p) && sameVendor($0.vendor, p.vendor) }) else { return p }
+            var linked = p
+            linked.auType = twin.auType
+            linked.auSubtype = twin.auSubtype
+            linked.auManufacturer = twin.auManufacturer
+            linked.hostable = true
+            return linked
+        }
+    }
+
     static func description(_ p: VE22Plugin) -> AudioComponentDescription? {
         guard let t = p.auType, let s = p.auSubtype, let m = p.auManufacturer else { return nil }
         return AudioComponentDescription(componentType: t, componentSubType: s, componentManufacturer: m,
@@ -82,30 +107,26 @@ final class PluginChain {
     /// Loads the plug-ins in order. Calls back on the main thread with the
     /// chain and a message for each plug-in that couldn't load.
     static func make(_ items: [VE22ChainItem], sampleRate: Double, completion: @escaping (PluginChain?, [String]) -> Void) {
-        let hostable = items.filter { $0.plugin.format == .au }
+        let hostable = items.filter { AUScanner.description($0.plugin) != nil }
         guard !hostable.isEmpty else { completion(nil, []); return }
         guard let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 2) else { completion(nil, ["Unsupported sample rate"]); return }
         var loaded = [Slot?](repeating: nil, count: hostable.count)
         var problems: [String] = []
         let group = DispatchGroup()
         for (index, item) in hostable.enumerated() {
-            guard let description = AUScanner.description(item.plugin) else { continue }
             group.enter()
-            AUAudioUnit.instantiate(with: description, options: []) { unit, error in
+            PluginEditors.unit(for: item) { unit, error in
                 DispatchQueue.main.async {
                     defer { group.leave() }
                     guard let unit = unit else {
-                        problems.append("\(item.plugin.name): \(error?.localizedDescription ?? "couldn't load")")
+                        problems.append("\(item.plugin.name): \(error ?? "couldn't load")")
                         return
                     }
                     do {
+                        if unit.renderResourcesAllocated { unit.deallocateRenderResources() }
                         if unit.inputBusses.count > 0 { try unit.inputBusses[0].setFormat(format) }
                         if unit.outputBusses.count > 0 { try unit.outputBusses[0].setFormat(format) }
                         unit.maximumFramesToRender = 4096
-                        if let state = item.state,
-                           let dict = try? PropertyListSerialization.propertyList(from: state, format: nil) as? [String: Any] {
-                            unit.fullState = dict
-                        }
                         try unit.allocateRenderResources()
                         loaded[index] = Slot(item: item, unit: unit, format: format)
                     } catch {
@@ -188,25 +209,92 @@ struct GenericPluginView: View {
     }
 }
 
+/// One loaded copy of each plug-in in the chain, shared by its editor window
+/// and the live audio, so a plug-in can be opened and edited before any
+/// audio is running and keeps its settings when audio starts.
+enum PluginEditors {
+    static var units: [UUID: AUAudioUnit] = [:]
+
+    static func unit(for item: VE22ChainItem, completion: @escaping (AUAudioUnit?, String?) -> Void) {
+        if let unit = units[item.id] { completion(unit, nil); return }
+        guard let description = AUScanner.description(item.plugin) else {
+            completion(nil, "this VST3 has no Audio Unit version installed, so it can't run yet")
+            return
+        }
+        AUAudioUnit.instantiate(with: description, options: []) { unit, error in
+            DispatchQueue.main.async {
+                guard let unit = unit else { completion(nil, error?.localizedDescription ?? "couldn't load"); return }
+                if let state = item.state,
+                   let dict = try? PropertyListSerialization.propertyList(from: state, format: nil) as? [String: Any] {
+                    unit.fullState = dict
+                }
+                units[item.id] = unit
+                completion(unit, nil)
+            }
+        }
+    }
+
+    /// The settings of every loaded plug-in, for saving.
+    static func states() -> [UUID: Data] {
+        var result: [UUID: Data] = [:]
+        for (id, unit) in units {
+            if let state = unit.fullState,
+               let data = try? PropertyListSerialization.data(fromPropertyList: state, format: .binary, options: 0) {
+                result[id] = data
+            }
+        }
+        return result
+    }
+
+    static func forget(_ id: UUID) {
+        PluginWindows.open[id]?.close()
+        PluginWindows.open[id] = nil
+        if let unit = units[id], unit.renderResourcesAllocated { unit.deallocateRenderResources() }
+        units[id] = nil
+    }
+
+    static func forgetAll() {
+        for id in Array(units.keys) { forget(id) }
+    }
+}
+
 enum PluginWindows {
     static var open: [UUID: NSWindow] = [:]
 
-    static func show(_ slot: PluginChain.Slot) {
-        if let window = open[slot.item.id] { window.makeKeyAndOrderFront(nil); return }
-        slot.unit.requestViewController { controller in
+    static func show(_ slot: PluginChain.Slot) { show(item: slot.item, unit: slot.unit) }
+
+    /// Opens the plug-in's own window, loading it first if needed. No audio required.
+    static func present(_ item: VE22ChainItem, failed: @escaping (String) -> Void) {
+        if let window = open[item.id] { window.makeKeyAndOrderFront(nil); return }
+        PluginEditors.unit(for: item) { unit, error in
+            guard let unit = unit else { failed("\(item.plugin.name): \(error ?? "couldn't load")"); return }
+            show(item: item, unit: unit)
+        }
+    }
+
+    static func show(item: VE22ChainItem, unit: AUAudioUnit) {
+        if let window = open[item.id] { window.makeKeyAndOrderFront(nil); return }
+        unit.requestViewController { controller in
             DispatchQueue.main.async {
                 let content: NSViewController
                 if let controller = controller {
                     content = controller
                 } else {
-                    content = NSHostingController(rootView: GenericPluginView(name: slot.item.plugin.name,
-                                                                              parameters: slot.unit.parameterTree?.allParameters ?? []))
+                    content = NSHostingController(rootView: GenericPluginView(name: item.plugin.name,
+                                                                              parameters: unit.parameterTree?.allParameters ?? []))
                 }
                 let window = NSWindow(contentViewController: content)
-                window.title = "\(slot.item.plugin.name) — \(slot.item.plugin.vendor)"
+                window.title = "\(item.plugin.name) — \(item.plugin.vendor)"
                 window.isReleasedWhenClosed = false
                 window.makeKeyAndOrderFront(nil)
-                open[slot.item.id] = window
+                open[item.id] = window
+                // Keep the plug-in's settings when its window closes.
+                var token: NSObjectProtocol?
+                token = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { _ in
+                    Studio.shared.captureChainStates()
+                    open[item.id] = nil
+                    if let token = token { NotificationCenter.default.removeObserver(token) }
+                }
             }
         }
     }
