@@ -124,11 +124,13 @@ struct GlowKnob: View {
                 Circle().fill(lit ? Self.warm : Color(white: 0.55)).frame(width: s * 0.86, height: s * 0.86)
                     .shadow(color: lit ? Self.warm : .clear, radius: s * 0.06)
                     .opacity(ring ? 1 : 0)
-                // White collar under the knob.
+                // White collar under the knob; lit from below it merges with the ring
+                // into one wide glowing band, unlit it shows inside a thin grey ring.
                 Circle()
-                    .fill(RadialGradient(colors: [Color(white: 0.97), Color(white: lit ? 0.93 : 0.82)], center: .center, startRadius: s * 0.2, endRadius: s * 0.36))
-                    .frame(width: s * 0.7, height: s * 0.7)
-                    .shadow(color: .black.opacity(0.35), radius: s * 0.02)
+                    .fill(lit ? RadialGradient(colors: [Self.warm, Self.warm], center: .center, startRadius: 0, endRadius: s)
+                              : RadialGradient(colors: [Color(white: 0.97), Color(white: 0.84)], center: .center, startRadius: s * 0.2, endRadius: s * 0.38))
+                    .frame(width: s * 0.76, height: s * 0.76)
+                    .shadow(color: .black.opacity(lit ? 0 : 0.35), radius: s * 0.02)
                 // Black ribbed cap.
                 Circle().fill(Color(white: 0.07)).frame(width: s * 0.54, height: s * 0.54)
                 ForEach(0..<36, id: \.self) { i in
@@ -1337,6 +1339,8 @@ struct FacePedalStrip: View {
                 mainKnob(.effect, "EFFECT")
                 mainKnob(.echo, "ECHO")
             }
+            // The black band that joins the three knob sockets on the pedal.
+            .background(Capsule().fill(Color(white: 0.06)).frame(height: 26).offset(y: -12))
             Spacer(minLength: 6)
             HStack(spacing: 18) {
                 footswitch(.harmony, "HARMONY", "BYPASS")
