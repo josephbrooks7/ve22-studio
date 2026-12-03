@@ -1,6 +1,7 @@
 import Foundation
 import AVFoundation
 import AudioToolbox
+import CoreAudioKit
 import AppKit
 import SwiftUI
 import os
