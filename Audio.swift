@@ -340,6 +340,12 @@ final class AudioRing {
     }
 }
 
+/// The app's top-level mode.
+enum AppMode: String, CaseIterable {
+    case hardware = "Hardware"
+    case software = "Software"
+}
+
 enum AudioMode: String, CaseIterable {
     case pedal = "Through the VE-22"
     case virtual = "Virtual VE-22 (no pedal)"

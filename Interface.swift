@@ -61,6 +61,9 @@ enum Navigation {
         ])
     ]
 
+    /// Pages that only apply to the physical pedal.
+    static let hardwareOnly: Set<String> = ["Learn Device", "USB"]
+
     static func title(of page: String) -> String {
         sections.flatMap { $0.items }.first { $0.page == page }?.title ?? page
     }
@@ -104,6 +107,13 @@ struct Dashboard: View {
     @ViewBuilder private var content: some View {
         switch m.page {
         case "Pedal":
+            if m.appMode == .software {
+                HStack {
+                    Image(systemName: "waveform.circle.fill").foregroundColor(.accentColor)
+                    Text(m.audioRunning ? "Virtual VE-22 is playing: \(m.audioStatus)" : "Virtual VE-22: press Audio off/on at the top to play your mic through it.")
+                        .font(.callout)
+                }
+            }
             Pedal(m: m).frame(maxWidth: 820)
             ControlSurface(m: m)
         case "Presets", "Memories": PresetsView(m: m)
@@ -125,12 +135,14 @@ struct Sidebar: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("VE-22 Studio").font(.title3.bold())
                     Text("Version \(m.installedVersion)").font(.caption).foregroundColor(.secondary)
+                    Text(m.appMode == .hardware ? "Hardware mode • VE-22 pedal" : "Software mode • Virtual VE-22")
+                        .font(.caption2.bold()).foregroundColor(m.appMode == .hardware ? .orange : .accentColor)
                 }
                 .padding(.horizontal, 10)
                 ForEach(Navigation.sections, id: \.title) { section in
                     VStack(alignment: .leading, spacing: 2) {
                         Text(section.title.uppercased()).font(.caption2.bold()).foregroundColor(.secondary).padding(.horizontal, 10)
-                        ForEach(section.items, id: \.self) { item in
+                        ForEach(section.items.filter { m.appMode == .hardware || !Navigation.hardwareOnly.contains($0.page) }, id: \.self) { item in
                             Button(action: { m.page = item.page }) {
                                 HStack(spacing: 8) {
                                     Image(systemName: item.icon).frame(width: 18)
@@ -168,12 +180,24 @@ struct Header: View {
                 }
             }
             Spacer()
+            Picker("Mode", selection: Binding(get: { m.appMode }, set: { m.setAppMode($0) })) {
+                ForEach(AppMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }
+            .pickerStyle(.segmented).labelsHidden().frame(width: 190)
+            .help("Hardware: use your VE-22. Software: the virtual VE-22 runs on this Mac, no pedal needed.")
+            Button(action: { m.toggleAudio() }) {
+                Label(m.audioRunning ? "Audio on" : "Audio off", systemImage: m.audioRunning ? "speaker.wave.2.fill" : "speaker.slash")
+            }
+            .foregroundColor(m.audioRunning ? .green : .primary)
+            .help(m.audioRunning ? m.audioStatus : "Start audio with the devices chosen on the Audio page")
             Button(action: { m.importPanel() }) { Label("Import", systemImage: "square.and.arrow.down") }
             Button(action: { m.exportPreset() }) { Label("Export", systemImage: "square.and.arrow.up") }
             Button(action: { m.page = "Presets"; m.presetAction = .save }) { Label("Save", systemImage: "tray.and.arrow.down") }
-            HStack(spacing: 5) {
-                Circle().fill(m.status.contains("verified") || m.status.contains("connected") ? Color.green : Color.secondary).frame(width: 8, height: 8)
-                Text(m.status).font(.caption).lineLimit(1).frame(maxWidth: 200, alignment: .leading)
+            if m.appMode == .hardware {
+                HStack(spacing: 5) {
+                    Circle().fill(m.status.contains("verified") || m.status.contains("connected") ? Color.green : Color.secondary).frame(width: 8, height: 8)
+                    Text(m.status).font(.caption).lineLimit(1).frame(maxWidth: 170, alignment: .leading)
+                }
             }
         }
         .padding(.horizontal, 20).padding(.vertical, 12)

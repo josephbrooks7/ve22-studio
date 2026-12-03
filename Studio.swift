@@ -229,7 +229,7 @@ final class Studio: ObservableObject {
     @Published var running = false
     @Published var checks = 0
     @Published var replies = 0
-    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.11.0"
+    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.12.0"
     let updateURL = "https://github.com/josephbrooks7/ve22-studio/releases/latest/download/manifest.json"
     @Published var updateStatus = "No release feed configured"
     private var connectionMonitor: AnyCancellable?
@@ -582,7 +582,26 @@ final class Studio: ObservableObject {
     @Published var sourceChannel = 0
     @Published var returnPair = 0
     @Published var monitorPair = 0
-    @Published var audioMode = AudioMode.pedal
+    @Published var audioMode: AudioMode = UserDefaults.standard.string(forKey: "VE22AppMode") == AppMode.software.rawValue ? .virtual : .pedal
+    @Published var appMode: AppMode = AppMode(rawValue: UserDefaults.standard.string(forKey: "VE22AppMode") ?? "") ?? .hardware
+
+    /// Switches between the real pedal and the virtual one.
+    func setAppMode(_ mode: AppMode) {
+        guard mode != appMode else { return }
+        appMode = mode
+        UserDefaults.standard.set(mode.rawValue, forKey: "VE22AppMode")
+        let wasRunning = audioRunning
+        if wasRunning { stopAudio() }
+        audioMode = mode == .hardware ? .pedal : .virtual
+        if mode == .software, ["Learn Device"].contains(page) { page = "Pedal" }
+        if wasRunning { startAudio() }
+    }
+
+    func toggleAudio() {
+        if audioRunning { stopAudio(); return }
+        if audioDevices.isEmpty { refreshDevices() }
+        startAudio()
+    }
     /// The software VE-22, running while Audio is in virtual mode.
     private(set) var virtualPedal: VE22Processor?
     @Published var audioRunning = false
@@ -1371,7 +1390,7 @@ struct LCD: View {
         let d = device
         switch d.screen {
         case .play:
-            var status = d.mode == .memory ? "MEMORY" : "MANUAL"
+            var status = (Studio.shared.appMode == .software ? "SOFT " : "") + (d.mode == .memory ? "MEMORY" : "MANUAL")
             if d.bypass { status += " BYPASS" }
             if d.locked { status += " LOCK" }
             if d.loop != .off { status += " LOOP \(d.loop.rawValue.uppercased())" }
@@ -1754,7 +1773,7 @@ struct AudioView: View {
                 }.frame(width: 140)
             }
             Picker("Sound", selection: $m.audioMode) {
-                ForEach(AudioMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                ForEach(AudioMode.allCases.filter { m.appMode == .hardware ? $0 != .virtual : $0 != .pedal }, id: \.self) { Text($0.rawValue).tag($0) }
             }
             .pickerStyle(.segmented)
             .disabled(m.audioRunning)
