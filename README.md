@@ -26,3 +26,11 @@ Device discovery must distinguish documented information from hardware-verified 
 See [software update design](docs/UPDATES.md). **No downloadable release or automatic update feed has been published yet.**
 
 Not affiliated with or endorsed by BOSS or Roland.
+
+## Using the app (v0.9)
+
+- **Sidebar:** grouped into Perform (Pedal, Presets, Audio), Edit sound, Pedals & controls, Pedal settings, and Tools.
+- **Presets:** search and filter all 149 memories. The selected preset shows its signal flow and on/off and type cards for HARMONY, EFFECT, ECHO and DYNAMICS. You can save it to any U slot or the library, undo changes, or reset a memory.
+- **Import and export:** single presets (`.ve22preset`) and all user memories (`.ve22bank`), from the header, the Presets page, or by dropping files on the window. Importing a bank first backs up the current U01–U99.
+- **Put it on the pedal:** the VE-22 doesn't accept presets over USB (see docs/HARDWARE-DISCOVERY.md), so the app lists the exact steps to enter and write the preset on the pedal. You can also re-test the pedal from there.
+- **Results:** learn runs, control tests and measurements are shared automatically (Learn the pedal → Share results).

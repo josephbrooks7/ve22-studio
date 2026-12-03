@@ -10,7 +10,7 @@ final class Studio: ObservableObject {
     static let shared = Studio()
     @Published var status = "Disconnected"
     @Published var log: [String] = []
-    @Published var page = "Pedal"
+    @Published var page = "Presets"
 
     // MARK: Device model
 
@@ -18,6 +18,10 @@ final class Studio: ObservableObject {
     @Published var device = VE22Device()
     /// Saved local presets that are not stored in a pedal memory.
     @Published var library: [VE22Patch] = []
+    /// Result of the last import or export.
+    @Published var fileStatus = ""
+    /// Set by the header's Save button so the Presets page prepares saving.
+    @Published var presetAction = PresetAction.none
     /// What happened when the last control or parameter was offered to the hardware.
     @Published var bridgeStatus = "Local model. No hardware commands are sent."
     var bridge: VE22HardwareBridge { VE22LocalBridge(connected: midiConnected) }
@@ -127,32 +131,6 @@ final class Studio: ObservableObject {
         persistLibrary()
     }
 
-    func exportPatch() {
-        let panel = NSSavePanel()
-        panel.nameFieldStringValue = "\(device.buffer.name).ve22patch.json"
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        do {
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            try encoder.encode(device.buffer).write(to: url, options: .atomic)
-            record("Exported \(device.buffer.name)")
-        } catch { record("Export failed: \(error.localizedDescription)") }
-    }
-
-    func importPatch() {
-        let panel = NSOpenPanel()
-        panel.allowsMultipleSelection = false
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        do {
-            var patch = try JSONDecoder().decode(VE22Patch.self, from: Data(contentsOf: url))
-            patch.values = patch.values.filter { VE22Catalog.byId[$0.key] != nil }
-            patch.origin = .imported
-            library.append(patch)
-            persistLibrary()
-            record("Imported \(patch.name)")
-        } catch { record("Import failed: \(error.localizedDescription)") }
-    }
-
     func exportCatalog() {
         let url = folder.appendingPathComponent("ve22-parameter-catalog.json")
         let rows: [[String: String]] = VE22Catalog.all.map { p in
@@ -194,7 +172,7 @@ final class Studio: ObservableObject {
         catch { record("Device state save failed: \(error.localizedDescription)") }
     }
 
-    private func persistLibrary() {
+    func persistLibrary() {
         do { try JSONEncoder().encode(library).write(to: libraryURL, options: .atomic) }
         catch { record("Library save failed: \(error.localizedDescription)") }
     }
@@ -249,7 +227,7 @@ final class Studio: ObservableObject {
     @Published var running = false
     @Published var checks = 0
     @Published var replies = 0
-    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.8.1"
+    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.9.0"
     let updateURL = "https://github.com/josephbrooks7/ve22-studio/releases/latest/download/manifest.json"
     @Published var updateStatus = "No release feed configured"
     private var connectionMonitor: AnyCancellable?
@@ -1342,69 +1320,6 @@ struct ControlSurface: View {
     }
 }
 
-// MARK: - App
-
-@main struct VE22App: App { var body: some Scene { WindowGroup { Dashboard() } } }
-
-struct Dashboard: View {
-    @ObservedObject var m = Studio.shared
-    private let tick = Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
-    static let pages = ["Pedal", "Memories", "Audio"] + VE22Catalog.blocks + ["Learn Device", "Updates"]
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("VE-22 STUDIO").font(.title.bold())
-                Text(m.installedVersion).foregroundColor(.secondary)
-                Spacer()
-                Text(m.status).foregroundColor(.green)
-                Button("Reconnect") { m.connect() }.disabled(m.observationStart != nil)
-            }
-            Text("LOCAL MODEL — no control, parameter or memory changes are sent to the pedal yet")
-                .font(.caption.bold()).foregroundColor(.orange)
-            HStack(spacing: 0) {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 4) {
-                        ForEach(Self.pages, id: \.self) { p in
-                            Button(action: { m.page = p }) {
-                                Text(title(p)).frame(maxWidth: .infinity, alignment: .leading).padding(7)
-                                    .background(m.page == p ? Color.accentColor.opacity(0.22) : Color.clear).cornerRadius(6)
-                            }.buttonStyle(.plain)
-                        }
-                    }
-                }.frame(width: 170)
-                Divider().padding(.horizontal, 12)
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 16) {
-                        content
-                        Spacer(minLength: 12)
-                    }.frame(maxWidth: .infinity, alignment: .leading).padding(4)
-                }
-            }
-        }
-        .padding(20).frame(minWidth: 980, minHeight: 700)
-        .onAppear { m.startConnectionMonitor(); m.checkUpdate(); m.shareOnLaunch() }
-        .onReceive(tick) { _ in m.tick() }
-    }
-
-    private func title(_ page: String) -> String {
-        page == page.uppercased() ? page.capitalized.replacingOccurrences(of: "Exp", with: "EXP").replacingOccurrences(of: "Ctl", with: "CTL").replacingOccurrences(of: "Usb", with: "USB").replacingOccurrences(of: "Mic", with: "MIC") : page
-    }
-
-    @ViewBuilder private var content: some View {
-        switch m.page {
-        case "Pedal":
-            Pedal(m: m).frame(maxWidth: 820)
-            ControlSurface(m: m)
-        case "Memories": MemoriesView(m: m)
-        case "Audio": AudioView(m: m)
-        case "Learn Device": LearnView(m: m)
-        case "Updates": UpdatesView(m: m)
-        default: BlockEditor(m: m, block: m.page)
-        }
-    }
-}
-
 // MARK: - Parameter editor
 
 struct BlockEditor: View {
@@ -1490,130 +1405,6 @@ struct ParameterRow: View {
                     .accessibilityLabel(parameter.label)
             }
         }
-    }
-}
-
-// MARK: - Memories
-
-struct MemoriesView: View {
-    @ObservedObject var m: Studio
-    @State private var query = ""
-    @State private var destination = "U01"
-    @State private var writeName = ""
-    @State private var exchangeWith = "U02"
-    @State private var libraryName = ""
-    @State private var confirmInitialize = false
-    @State private var showSheet = false
-
-    private var userSlots: [String] { VE22Catalog.slots.filter { $0.hasPrefix("U") } }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-          Group {
-            Text("Memories").font(.title2.bold())
-            Text("Editing \(m.device.current)\(m.device.edited ? " (edited)" : ""): \(m.device.buffer.name)").font(.headline)
-            Text(VE22Factory.provenance(for: m.device.current)).font(.caption).foregroundColor(.secondary)
-            HStack {
-                Picker("Write to", selection: $destination) { ForEach(userSlots, id: \.self) { Text($0).tag($0) } }.frame(width: 160)
-                TextField("Name (up to \(VE22Device.nameLength) characters)", text: $writeName).frame(width: 220)
-                Button("Write") { m.device.write(to: destination, name: writeName); m.scheduleSave() }
-            }
-            HStack {
-                Picker("Exchange \(m.device.current) with", selection: $exchangeWith) { ForEach(userSlots, id: \.self) { Text($0).tag($0) } }.frame(width: 260)
-                Button("Exchange") { m.device.exchange(m.device.current, exchangeWith); m.scheduleSave() }.disabled(m.device.isProtected)
-                Button("Initialize \(m.device.current)…") { confirmInitialize = true }.disabled(m.device.isProtected)
-            }
-            .alert("Initialize \(m.device.current)?", isPresented: $confirmInitialize) {
-                Button("Initialize", role: .destructive) { m.device.initialize(m.device.current); m.scheduleSave() }
-                Button("Cancel", role: .cancel) {}
-            } message: { Text("Its settings are replaced by the initial settings. This can't be undone.") }
-            if !m.device.message.isEmpty { Text(m.device.message).foregroundColor(.green) }
-          }
-          Group {
-            Text("Signal flow").font(.headline)
-            SignalFlowView(blocks: m.device.signalFlow)
-            HStack {
-                Button("New preset") { m.device.newPreset(); writeName = m.device.buffer.name; m.scheduleSave() }
-                Button(showSheet ? "Hide pedal steps" : "Put this preset on the pedal…") { showSheet.toggle() }
-            }
-            if showSheet {
-                PedalSheetView(lines: m.device.dialInSheet(writeTo: destination))
-            }
-          }
-          Group {
-            Divider()
-            Text("Local library").font(.headline)
-            HStack {
-                TextField("Library name", text: $libraryName).frame(width: 220)
-                Button("Save current to library") { m.saveToLibrary(name: libraryName) }
-                Button("Import…") { m.importPatch() }
-                Button("Export current…") { m.exportPatch() }
-                Button("Export parameter catalog") { m.exportCatalog() }
-            }
-            ForEach(Array(m.library.enumerated()), id: \.offset) { index, patch in
-                HStack {
-                    Text(patch.name)
-                    Text(patch.origin.rawValue).font(.caption).foregroundColor(.secondary)
-                    Spacer()
-                    Button("Load") { m.loadFromLibrary(patch) }
-                    Button("Remove") { m.removeFromLibrary(at: index) }
-                }
-            }
-
-          }
-          Group {
-            Divider()
-            Text("All memories").font(.headline)
-            TextField("Search slot, name, or category", text: $query)
-            LazyVStack(alignment: .leading, spacing: 6) {
-                ForEach(VE22Catalog.slots.filter(matches), id: \.self) { slot in
-                    MemoryRow(m: m, slot: slot)
-                }
-            }
-          }
-        }
-        .onAppear { destination = m.device.current.hasPrefix("U") ? m.device.current : "U01"; writeName = m.device.buffer.name }
-    }
-
-    private func matches(_ slot: String) -> Bool {
-        let q = query.trimmingCharacters(in: .whitespaces)
-        let factory = VE22Factory.sound(for: slot)
-        return q.isEmpty || [slot, m.device.memories[slot]?.name ?? "", factory?.name ?? "", factory?.category ?? ""]
-            .contains { $0.localizedCaseInsensitiveContains(q) }
-    }
-}
-
-struct MemoryRow: View {
-    @ObservedObject var m: Studio
-    let slot: String
-
-    var body: some View {
-        let patch = m.device.memories[slot]
-        HStack(alignment: .firstTextBaseline, spacing: 12) {
-            Text(slot).font(.system(.body, design: .monospaced)).frame(width: 36, alignment: .leading)
-            VStack(alignment: .leading, spacing: 2) {
-                HStack {
-                    Text(patch?.name ?? "—")
-                    if let category = VE22Factory.sound(for: slot)?.category, patch?.origin == .factory {
-                        Text(category).font(.caption).foregroundColor(.secondary)
-                    }
-                    if patch?.origin == .user { Text("Written").font(.caption).foregroundColor(.green) }
-                    if patch?.origin == .pedal { Text("Read from pedal").font(.caption).foregroundColor(.green) }
-                    if slot.hasPrefix("P") { Text("Protected").font(.caption).foregroundColor(.secondary) }
-                }
-                Text(patch.map(summary) ?? "")
-                    .font(.caption).foregroundColor(.secondary)
-            }
-            Spacer()
-            Button(m.device.current == slot ? "Selected" : "Select") { m.device.select(slot); m.scheduleSave() }
-                .disabled(m.device.current == slot)
-        }
-    }
-
-    private func summary(_ patch: VE22Patch) -> String {
-        ["HARMONY", "EFFECT", "ECHO"].map { block in
-            "\(patch.value("\(block)/SW") == 1 ? "●" : "○") \(patch.choice("\(block)/TYPE"))"
-        }.joined(separator: "   ")
     }
 }
 
