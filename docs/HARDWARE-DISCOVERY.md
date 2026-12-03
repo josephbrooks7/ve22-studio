@@ -60,3 +60,10 @@ Results go to `~/Documents/VE22 Studio/`:
 "Apply names and settings to Memories" copies the names and mapped settings into the app.
 
 The learner is tested in CI against a simulated pedal with a hidden Model ID and memory layout.
+
+## Evidence from the official macOS driver (VE22_mac12drv m100, inspected offline)
+
+- **USB IDs:** vendor `0582` (Roland), product `0301`. The MIDI plugin and the audio server plug-in load `0x0582` and `0x0301` just before building their USB matching dictionaries. The bundle IDs are `jp.co.roland.RDUSB0301Midi.plugin` and `jp.co.roland.RDUSB0301Audio.driver`, and the MIDI endpoint name is `VE-22`.
+- **No SysEx inside:** the MIDI plugin is Roland's generic USB-MIDI transport (`Template_MIDI11`). It contains no Roland SysEx messages (`F0 41 …`) and no address map, so the Model ID and parameter addresses have to come from the pedal itself. **Learn automatically** does that.
+- **Audio:** the audio plug-in does its own sample-rate conversion (`SmplRateConv`) and mixing (`processMix`, `writeMix`). This matches the USB MIX IN / LPBCK / DRY OUT settings in the Reference Manual.
+- Nothing from the driver was run. The archive was unpacked with a small Python reader in an isolated folder.
