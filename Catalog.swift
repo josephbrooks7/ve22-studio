@@ -389,7 +389,7 @@ enum VE22Catalog {
         case "HARMONY": return type == "DOUBLE" || type == "TRIPLE" ? "HARMONY/V1 DEPTH" : "HARMONY/KEY"
         case "EFFECT":
             switch type {
-            case "PTC CRCT": return "EFFECT/PTC SPEED"
+            case "PTC CRCT": return "EFFECT/PTC MODE"  // seen on the pedal screen: PTC CRCT MODE
             case "SHORT DL": return "EFFECT/SDL E.LEVEL"
             case "CHORUS": return "EFFECT/C:DEPTH"
             case "FLANGER": return "EFFECT/F:DEPTH"

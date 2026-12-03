@@ -140,6 +140,13 @@ struct GlowKnob: View {
                 Circle()
                     .fill(RadialGradient(colors: [Color(white: 0.2), Color(white: 0.03)], center: UnitPoint(x: 0.4, y: 0.35), startRadius: 1, endRadius: s * 0.25))
                     .frame(width: s * 0.42, height: s * 0.42)
+                // Min and max marks printed on the panel beside PHONES/LINE.
+                ForEach([-135.0, 135.0], id: \.self) { angle in
+                    Circle().fill(Color.white.opacity(dot ? 0.9 : 0))
+                        .frame(width: s * 0.08, height: s * 0.08)
+                        .offset(y: -s * 0.56)
+                        .rotationEffect(.degrees(angle))
+                }
                 Circle().fill(Color.white.opacity(dot ? 0.95 : 0))
                     .frame(width: s * 0.06, height: s * 0.06)
                     .offset(y: -s * 0.14)
@@ -156,7 +163,7 @@ struct GlowKnob: View {
 struct PedalHomeScreen: View {
     let device: VE22Device
 
-    static let rainbow = LinearGradient(colors: [.red, .orange, .yellow, .green, .cyan, .blue, .purple, .red], startPoint: .leading, endPoint: .trailing)
+    static let rainbow = LinearGradient(colors: [.red, .purple, .blue, .cyan, .green, .yellow, .orange], startPoint: .leading, endPoint: .trailing)
 
     /// The pedal writes harmony intervals as ▲3,▼4.
     static func pedalText(_ text: String) -> String {
@@ -194,13 +201,15 @@ struct PedalHomeScreen: View {
 
     private func header(_ h: CGFloat) -> some View {
         let user = device.current.hasPrefix("U")
-        return HStack(alignment: .center, spacing: h * 0.025) {
-            Text(user ? "U" : "P").font(.system(size: h * 0.09, weight: .black)).foregroundColor(.white)
+        return HStack(alignment: .bottom, spacing: h * 0.025) {
+            Text(user ? "u" : "P").font(.system(size: h * 0.09, weight: .black)).foregroundColor(.white)
                 .frame(width: h * 0.12, height: h * 0.12)
                 .background(BadgeShape().fill(user ? Color(red: 0.1, green: 0.35, blue: 0.95) : Color(red: 0.92, green: 0.12, blue: 0.12)))
-            Text(String(device.current.dropFirst())).font(.system(size: h * 0.24, weight: .black)).foregroundColor(.white)
+            Text(String(device.current.dropFirst())).font(.system(size: h * 0.26, weight: .black)).foregroundColor(.white)
+                .scaleEffect(x: 1.25, y: 1, anchor: .leading)
                 .shadow(color: .white.opacity(0.35), radius: h * 0.01)
             if device.edited { Text("*").font(.system(size: h * 0.12, weight: .black)).foregroundColor(.white) }
+            Spacer(minLength: 0)
         }
         .frame(height: h * 0.22)
     }
@@ -220,9 +229,7 @@ struct PedalHomeScreen: View {
             GeometryReader { b in
                 ZStack(alignment: .leading) {
                     Rectangle().fill(Color(white: 0.45))
-                    if p?.choices == nil {
-                        Rectangle().fill(on ? Color.white : Color(white: 0.75)).frame(width: b.size.width * CGFloat(fraction))
-                    }
+                    Rectangle().fill(on ? Color.white : Color(white: 0.75)).frame(width: b.size.width * CGFloat(fraction))
                 }
             }
             .frame(height: h * 0.045)
