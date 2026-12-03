@@ -239,6 +239,7 @@ enum VE22Findings {
     static let items: [(date: String, finding: String)] = [
         ("2026-12-02", "USB MIDI answers the universal identity request (Roland, family 08 05)."),
         ("2026-12-02", "No answer to Roland data requests (RQ1) for the Model ID guesses at the usual addresses."),
+        ("2026-12-02", "The wider read-only search (every top-level address for each Model ID guess) also got no answer."),
         ("2026-12-02", "Learn controls: none of 17 controls sent any USB MIDI message, and nothing arrived at rest. The pedal doesn't report knob, button, footswitch, CTL or EXP use over USB."),
         ("2026-12-02", "Official macOS driver: USB 0582:0301, generic Roland USB MIDI/audio transport, no SysEx or parameter map.")
     ]

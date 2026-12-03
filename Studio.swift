@@ -249,7 +249,7 @@ final class Studio: ObservableObject {
     @Published var running = false
     @Published var checks = 0
     @Published var replies = 0
-    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.8.0"
+    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.8.1"
     let updateURL = "https://github.com/josephbrooks7/ve22-studio/releases/latest/download/manifest.json"
     @Published var updateStatus = "No release feed configured"
     private var connectionMonitor: AnyCancellable?
@@ -948,6 +948,78 @@ final class Studio: ObservableObject {
         NSWorkspace.shared.activateFileViewerSelecting([FileManager.default.fileExists(atPath: controlMapURL.path) ? controlMapURL : folder])
     }
 
+    // MARK: Sharing results
+
+    @Published var shareStatus = ""
+    static let resultFiles = ["discovery-history.txt", "probe-ledger.json", "pedal-map.json", "pedal-dump.json", "control-map.json",
+                              "measurements.json", "knowledge-v03.json", "memory-observations.json"]
+
+    /// A plain-text summary of everything learned so far.
+    func resultsSummary() -> String {
+        var lines = ["VE-22 Studio \(installedVersion) results, \(ISO8601DateFormatter().string(from: Date()))"]
+        lines.append("Identity: \(knowledge.identity ?? "not checked")")
+        if let data = try? Data(contentsOf: ledgerURL), let ledger = try? JSONDecoder().decode(VE22ProbeLedger.self, from: data) {
+            lines.append("Read requests: \(ledger.unanswered.count) unanswered, \(ledger.answered.count) answered, \(ledger.previous.count) from earlier versions")
+        } else {
+            lines.append("Read requests: no log yet")
+        }
+        lines.append("Pedal map: \(pedalMap?.summary ?? "none")")
+        lines.append("Controls: \(controlMap?.summary ?? "not learned")")
+        lines.append("Measurements: \(measurements.count)")
+        for m in measurements.suffix(10) { lines.append("  \(m.kind.rawValue) \(m.parameter ?? "") \(m.setting): \(m.summary)") }
+        lines.append("Confirmed findings:")
+        for item in VE22Findings.items { lines.append("  \(item.date) \(item.finding)") }
+        return lines.joined(separator: "\n")
+    }
+
+    /// Zips every result file and the summary onto the Desktop.
+    func shareResults() {
+        let stamp = { () -> String in
+            let f = DateFormatter()
+            f.dateFormat = "yyyy-MM-dd-HHmm"
+            return f.string(from: Date())
+        }()
+        let name = "VE22-Studio-Results-\(stamp)"
+        let files = FileManager.default
+        let staging = files.temporaryDirectory.appendingPathComponent(name, isDirectory: true)
+        let desktop = files.homeDirectoryForCurrentUser.appendingPathComponent("Desktop", isDirectory: true)
+        let zip = desktop.appendingPathComponent("\(name).zip")
+        do {
+            try? files.removeItem(at: staging)
+            try files.createDirectory(at: staging, withIntermediateDirectories: true)
+            var count = 0
+            for file in Self.resultFiles {
+                let source = folder.appendingPathComponent(file)
+                guard files.fileExists(atPath: source.path) else { continue }
+                try files.copyItem(at: source, to: staging.appendingPathComponent(file))
+                count += 1
+            }
+            try resultsSummary().write(to: staging.appendingPathComponent("summary.txt"), atomically: true, encoding: .utf8)
+            try? files.removeItem(at: zip)
+            let task = Process()
+            task.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+            task.arguments = ["-c", "-k", "--keepParent", staging.path, zip.path]
+            try task.run()
+            task.waitUntilExit()
+            try? files.removeItem(at: staging)
+            guard task.terminationStatus == 0 else { throw AudioError("The zip file could not be created.") }
+            shareStatus = "Saved \(zip.lastPathComponent) to your Desktop with \(count) file(s) and a summary."
+            record(shareStatus)
+            NSWorkspace.shared.activateFileViewerSelecting([zip])
+        } catch {
+            shareStatus = "Couldn't save the results: \(error.localizedDescription)"
+        }
+    }
+
+    /// Opens a pre-filled report on the project's GitHub page.
+    func postResults() {
+        var parts = URLComponents(string: "https://github.com/josephbrooks7/ve22-studio/issues/new")!
+        let body = "```\n\(resultsSummary())\n```\n\nDrag the VE22-Studio-Results zip from the Desktop into this box to attach the files."
+        parts.queryItems = [URLQueryItem(name: "title", value: "Pedal results from VE-22 Studio \(installedVersion)"),
+                            URLQueryItem(name: "body", value: String(body.prefix(6000)))]
+        if let url = parts.url { NSWorkspace.shared.open(url) }
+    }
+
     func export(){let url=folder.appendingPathComponent("diagnostic-\(Int(Date().timeIntervalSince1970)).txt");do{try log.joined(separator:"\n").write(to:url,atomically:true,encoding:.utf8);NSWorkspace.shared.activateFileViewerSelecting([url])}catch{record(error.localizedDescription)}}
 }
 
@@ -1534,6 +1606,16 @@ struct LearnView: View {
                 ForEach(Array(m.liveMessages.reversed().enumerated()), id: \.offset) { _, line in
                     Text(line).font(.system(size: 11, design: .monospaced))
                 }
+            }.frame(maxWidth: .infinity, alignment: .leading)
+          }
+          GroupBox("Share results") {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Packs every learning file and a summary into one zip on your Desktop, so you can send it or attach it to a report.").font(.caption)
+                HStack {
+                    Button("Share results") { m.shareResults() }
+                    Button("Post to GitHub…") { m.shareResults(); m.postResults() }
+                }
+                if !m.shareStatus.isEmpty { Text(m.shareStatus).font(.caption) }
             }.frame(maxWidth: .infinity, alignment: .leading)
           }
           GroupBox("Confirmed on your VE-22") {
