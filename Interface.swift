@@ -8,7 +8,7 @@ import UniformTypeIdentifiers
 
 @main struct VE22App: App {
     var body: some Scene {
-        WindowGroup { Dashboard() }
+        WindowGroup { Dashboard().preferredColorScheme(.dark) }
     }
 }
 

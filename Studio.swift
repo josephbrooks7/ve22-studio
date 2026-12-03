@@ -66,8 +66,55 @@ final class Studio: ObservableObject {
         scheduleSave()
     }
 
+    // MARK: Undo, redo and A/B
+
+    private var undoStack: [VE22Patch] = []
+    private var redoStack: [VE22Patch] = []
+    private var lastUndoMark = Date.distantPast
+    @Published var compareB: VE22Patch?
+    @Published var showingB = false
+    var canUndo: Bool { !undoStack.isEmpty }
+    var canRedo: Bool { !redoStack.isEmpty }
+
+    /// Records the edit buffer before a change. Changes within half a
+    /// second (one knob drag) become one undo step.
+    private func markUndo() {
+        if Date().timeIntervalSince(lastUndoMark) > 0.5 {
+            undoStack.append(device.buffer)
+            if undoStack.count > 100 { undoStack.removeFirst() }
+            redoStack.removeAll()
+        }
+        lastUndoMark = Date()
+    }
+
+    func undo() {
+        guard let previous = undoStack.popLast() else { return }
+        redoStack.append(device.buffer)
+        device.buffer = previous
+        device.edited = true
+        objectWillChange.send()
+    }
+
+    func redo() {
+        guard let next = redoStack.popLast() else { return }
+        undoStack.append(device.buffer)
+        device.buffer = next
+        device.edited = true
+        objectWillChange.send()
+    }
+
+    /// Swaps between two versions of the preset to compare them.
+    func toggleCompare() {
+        let current = device.buffer
+        device.buffer = compareB ?? current
+        compareB = current
+        showingB.toggle()
+        device.edited = true
+    }
+
     func setParameter(_ id: String, _ value: Int) {
         guard device.value(id) != value else { return }
+        markUndo()
         device.set(id, value)
         report(bridge.send(parameter: id, value: device.value(id)), "\(id) = \(device.text(id))")
         scheduleSave()
@@ -239,7 +286,7 @@ final class Studio: ObservableObject {
     @Published var running = false
     @Published var checks = 0
     @Published var replies = 0
-    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.15.0"
+    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.16.0"
     let updateURL = "https://github.com/josephbrooks7/ve22-studio/releases/latest/download/manifest.json"
     @Published var updateStatus = "No release feed configured"
     private var connectionMonitor: AnyCancellable?

@@ -237,27 +237,29 @@ struct RenderedPedal: View {
 struct PlayView: View {
     @ObservedObject var m: Studio
     @State private var dropTargeted = false
+    private let meters = Timer.publish(every: 0.1, on: .main, in: .common).autoconnect()
 
     var body: some View {
         HStack(alignment: .top, spacing: 18) {
             PresetBrowser(m: m).frame(width: 270)
+                .onReceive(meters) { _ in m.updateLevels() }
             VStack(alignment: .leading, spacing: 14) {
-                topBar
-                RenderedPedal(m: m)
-                    .overlay(RoundedRectangle(cornerRadius: 30).stroke(Theme.glow, lineWidth: dropTargeted ? 4 : 0))
-                    .onDrop(of: [UTType.plainText], isTargeted: $dropTargeted) { providers in
-                        guard let provider = providers.first else { return false }
-                        _ = provider.loadObject(ofClass: NSString.self) { object, _ in
-                            guard let slot = object as? String, VE22Catalog.slots.contains(slot) else { return }
-                            DispatchQueue.main.async { m.device.select(slot); m.scheduleSave() }
+                PresetBar(m: m)
+                HStack(alignment: .center, spacing: 12) {
+                    if m.audioMode == .pedal { LevelMeter(level: m.sourceLevel, label: "IN").frame(height: 300) }
+                    RenderedPedal(m: m)
+                        .overlay(RoundedRectangle(cornerRadius: 30).stroke(Theme.glow, lineWidth: dropTargeted ? 4 : 0))
+                        .onDrop(of: [UTType.plainText], isTargeted: $dropTargeted) { providers in
+                            guard let provider = providers.first else { return false }
+                            _ = provider.loadObject(ofClass: NSString.self) { object, _ in
+                                guard let slot = object as? String, VE22Catalog.slots.contains(slot) else { return }
+                                DispatchQueue.main.async { m.device.select(slot); m.scheduleSave() }
+                            }
+                            return true
                         }
-                        return true
-                    }
-                HStack(spacing: 10) {
-                    BlockTile(m: m, block: "HARMONY", icon: "person.3.fill")
-                    BlockTile(m: m, block: "EFFECT", icon: "wand.and.stars")
-                    BlockTile(m: m, block: "ECHO", icon: "dot.radiowaves.right")
+                    LevelMeter(level: m.audioMode == .pedal ? m.returnLevel : m.sourceLevel, label: "OUT").frame(height: 300)
                 }
+                BlockPanel(m: m)
             }
             .frame(maxWidth: .infinity)
         }
@@ -449,5 +451,192 @@ struct PresetBrowser: View {
         .onTapGesture(count: 2) { m.device.select(slot); m.scheduleSave() }
         .onTapGesture { highlighted = slot }
         .onDrag { NSItemProvider(object: slot as NSString) }
+    }
+}
+
+// MARK: - Plug-in style controls
+
+/// A knob with a value arc, label above and value below. Drag up or down to
+/// turn it; double-click to return to its starting value.
+struct ValueKnob: View {
+    @ObservedObject var m: Studio
+    let parameter: VE22Parameter
+    var size: CGFloat = 64
+    @State private var dragStart: Int?
+
+    var body: some View {
+        let range = m.device.range(parameter.id)
+        let value = m.device.value(parameter.id)
+        let span = max(1, range.upperBound - range.lowerBound)
+        let fraction = Double(value - range.lowerBound) / Double(span)
+        return VStack(spacing: 6) {
+            Text(VE22Names.label(parameter)).font(.caption).foregroundColor(.secondary).lineLimit(1)
+            KnobVisual(value: fraction, label: parameter.label, accent: Theme.glow)
+                .frame(width: size, height: size)
+                .contentShape(Circle())
+                .gesture(DragGesture(minimumDistance: 1)
+                    .onChanged { g in
+                        if dragStart == nil { dragStart = value }
+                        let delta = Int((-g.translation.height / 150 * Double(span)).rounded())
+                        m.setParameter(parameter.id, min(range.upperBound, max(range.lowerBound, (dragStart ?? value) + delta)))
+                    }
+                    .onEnded { _ in dragStart = nil })
+                .onTapGesture(count: 2) { m.setParameter(parameter.id, parameter.initial) }
+                .help("Drag up or down to change • double-click to reset")
+            Text(VE22Names.display(m.device, parameter)).font(.callout.bold()).foregroundColor(Theme.glow).monospacedDigit().lineLimit(1)
+        }
+        .frame(width: max(size + 30, 92))
+    }
+}
+
+/// Segmented level meter with a green target zone, red at the top, and a
+/// peak readout that resets when clicked.
+struct LevelMeter: View {
+    let level: Float
+    let label: String
+    @State private var peak: Float = 0
+
+    private static let segments = 24
+    /// Segment i lights at this level (0 dB at the top, -48 dB at the bottom).
+    private func threshold(_ i: Int) -> Float { pow(10, (-48 + 48 * Float(Self.segments - 1 - i) / Float(Self.segments - 1)) / 20) }
+    private func color(_ i: Int) -> Color {
+        let db = -48 + 48 * Float(Self.segments - 1 - i) / Float(Self.segments - 1)
+        if db > -3 { return .red }
+        if db >= -18 { return .green }
+        return Theme.glow
+    }
+
+    var body: some View {
+        VStack(spacing: 6) {
+            Text(label).font(.caption2.bold()).foregroundColor(.secondary)
+            GeometryReader { g in
+                VStack(spacing: 2) {
+                    ForEach(0..<Self.segments, id: \.self) { i in
+                        RoundedRectangle(cornerRadius: 1.5)
+                            .fill(level >= threshold(i) ? color(i) : color(i).opacity(0.12))
+                            .frame(height: max(2, g.size.height / CGFloat(Self.segments) - 2))
+                    }
+                }
+            }
+            .frame(width: 12)
+            Button(action: { peak = 0 }) {
+                Text(peak > 0.00001 ? String(format: "%.0f", 20 * log10(peak)) : "–∞").font(.caption2.monospacedDigit())
+                    .foregroundColor(peak >= 1 ? .red : .secondary)
+            }
+            .buttonStyle(.plain).help("Peak level in dB. Click to reset. Aim for the green zone.")
+        }
+        .frame(width: 36)
+        .onChange(of: level) { value in if value > peak { peak = value } }
+    }
+}
+
+/// Tabs for Harmony, Effect and Echo with that block's type and knobs.
+struct BlockPanel: View {
+    @ObservedObject var m: Studio
+    @State private var block = "HARMONY"
+    private static let order = [("DYNAMICS", "speedometer"), ("HARMONY", "person.3.fill"), ("EFFECT", "wand.and.stars"), ("ECHO", "dot.radiowaves.right")]
+
+    private var knobs: [VE22Parameter] {
+        m.device.visible(in: block).filter { $0.label != "SW" && $0.label != "TYPE" && $0.choices == nil && !$0.label.contains("PAN") }
+            .prefix(block == "DYNAMICS" ? 9 : 6).map { $0 }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                ForEach(Self.order, id: \.0) { b, icon in
+                    tab(b, icon)
+                    if b != "ECHO" { Image(systemName: "chevron.right").font(.caption2).foregroundColor(.secondary) }
+                }
+                Spacer()
+                if let types = VE22Catalog.byId["\(block)/TYPE"]?.choices {
+                    Picker("", selection: Binding(get: { m.device.value("\(block)/TYPE") }, set: { m.setParameter("\(block)/TYPE", $0) })) {
+                        ForEach(types.indices, id: \.self) { Text(VE22Names.value(types[$0], block: block)).tag($0) }
+                    }
+                    .labelsHidden().frame(width: 210)
+                }
+                if block == "HARMONY" {
+                    Picker("", selection: Binding(get: { m.device.value("HARMONY/KEY") }, set: { m.setParameter("HARMONY/KEY", $0) })) {
+                        ForEach(VE22Catalog.keys.indices, id: \.self) { Text("Key \(VE22Catalog.keys[$0])").tag($0) }
+                    }
+                    .labelsHidden().frame(width: 120)
+                }
+                Button("More…") { m.page = block }.buttonStyle(.link)
+            }
+            HStack(alignment: .top, spacing: 10) {
+                ForEach(knobs) { p in ValueKnob(m: m, parameter: p) }
+                Spacer(minLength: 0)
+            }
+            .opacity(m.device.value("\(block)/SW") == 1 ? 1 : 0.45)
+        }
+        .padding(14)
+        .background(RoundedRectangle(cornerRadius: 16).fill(Color.black.opacity(0.35)))
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.white.opacity(0.08)))
+    }
+
+    private func tab(_ b: String, _ icon: String) -> some View {
+        let on = m.device.value("\(b)/SW") == 1
+        return HStack(spacing: 6) {
+            Button(action: { m.setParameter("\(b)/SW", on ? 0 : 1) }) {
+                Image(systemName: "power").font(.caption.bold()).foregroundColor(on ? Theme.glow : .secondary)
+            }.buttonStyle(.borderless).help(on ? "Turn off" : "Turn on")
+            Button(action: { block = b }) {
+                HStack(spacing: 5) {
+                    Image(systemName: icon)
+                    Text(VE22Names.blocks[b] ?? b).font(.callout.bold())
+                }
+                .foregroundColor(block == b ? .white : .secondary)
+            }.buttonStyle(.plain)
+        }
+        .padding(.horizontal, 10).padding(.vertical, 6)
+        .background(Capsule().fill(block == b ? Theme.accent.opacity(0.85) : Color.white.opacity(0.06)))
+    }
+}
+
+/// Plug-in style bar: preset arrows and name, A/B, undo/redo, save, listen.
+struct PresetBar: View {
+    @ObservedObject var m: Studio
+    @State private var showSave = false
+
+    var body: some View {
+        HStack(spacing: 8) {
+            group {
+                Button(action: { m.device.step(-1); m.scheduleSave() }) { Image(systemName: "chevron.left") }
+                Button(action: { m.device.step(1); m.scheduleSave() }) { Image(systemName: "chevron.right") }
+            }
+            HStack(spacing: 6) {
+                Text(m.device.current).font(.caption.monospaced()).foregroundColor(.secondary)
+                Text(m.device.buffer.name).font(.headline).lineLimit(1)
+                if m.device.edited { Circle().fill(Color.orange).frame(width: 6, height: 6).help("Changed") }
+                Spacer()
+            }
+            .padding(.horizontal, 10).padding(.vertical, 6)
+            .frame(maxWidth: 360)
+            .background(RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(0.07)))
+            group {
+                Button(m.showingB ? "B" : "A") { m.toggleCompare() }.help("Compare two versions of this preset")
+            }
+            group {
+                Button(action: { m.undo() }) { Image(systemName: "arrow.uturn.backward") }.disabled(!m.canUndo).help("Undo")
+                Button(action: { m.redo() }) { Image(systemName: "arrow.uturn.forward") }.disabled(!m.canRedo).help("Redo")
+            }
+            group { Button("Save") { showSave = true } }
+            Spacer()
+            Button(action: { m.toggleAudio() }) {
+                Label(m.audioRunning ? "Listening" : "Listen", systemImage: m.audioRunning ? "waveform" : "play.fill")
+                    .font(.headline).padding(.horizontal, 14).padding(.vertical, 6)
+                    .background(Capsule().fill(m.audioRunning ? Color.green.opacity(0.85) : Theme.accent))
+                    .foregroundColor(.white)
+            }
+            .buttonStyle(.plain)
+        }
+        .sheet(isPresented: $showSave) { SaveSheet(m: m, isPresented: $showSave) }
+    }
+
+    private func group<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        HStack(spacing: 0) { content() }
+            .buttonStyle(.borderless)
+            .padding(.horizontal, 8).padding(.vertical, 6)
+            .background(RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(0.07)))
     }
 }
