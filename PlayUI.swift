@@ -74,18 +74,25 @@ struct FootswitchVisual: View {
         GeometryReader { g in
             let size = min(g.size.width, g.size.height)
             ZStack {
-                Circle().fill(Color.black.opacity(0.55)).frame(width: size, height: size)
-                Circle().stroke(Color(white: 0.3), lineWidth: size * 0.04).frame(width: size * 0.86, height: size * 0.86)
-                // The pedal's small white light, low on the left of the switch.
-                Circle().trim(from: 0.6, to: 0.68)
-                    .stroke(lit ? Color.white : Color(white: 0.25), style: StrokeStyle(lineWidth: size * 0.06, lineCap: .round))
-                    .frame(width: size * 0.92, height: size * 0.92)
-                    .shadow(color: lit ? .white : .clear, radius: lit ? size * 0.06 : 0)
-                    .shadow(color: lit ? .white.opacity(0.7) : .clear, radius: lit ? size * 0.15 : 0)
+                // Housing: round, with a squared lobe at the upper left.
+                RoundedRectangle(cornerRadius: size * 0.08).fill(Color(white: 0.07))
+                    .frame(width: size * 0.5, height: size * 0.5)
+                    .offset(x: -size * 0.22, y: -size * 0.22)
+                Circle().fill(Color(white: 0.07)).frame(width: size, height: size)
+                // The LED lens on the lobe.
+                RoundedRectangle(cornerRadius: size * 0.02)
+                    .fill(lit ? Color.white : Color(white: 0.22))
+                    .frame(width: size * 0.16, height: size * 0.055)
+                    .rotationEffect(.degrees(-45))
+                    .offset(x: -size * 0.36, y: -size * 0.36)
+                    .shadow(color: lit ? .white : .clear, radius: lit ? size * 0.04 : 0)
+                    .shadow(color: lit ? .white.opacity(0.6) : .clear, radius: lit ? size * 0.1 : 0)
+                // Chrome rim and the rubber top.
+                Circle().stroke(Color(white: 0.55), lineWidth: size * 0.02).frame(width: size * 0.74, height: size * 0.74)
                 Circle()
-                    .fill(RadialGradient(colors: [Color(white: 0.3), Color(white: 0.04)], center: UnitPoint(x: 0.4, y: 0.35), startRadius: 2, endRadius: size * 0.45))
-                    .frame(width: size * 0.7, height: size * 0.7)
-                    .shadow(color: .black.opacity(0.7), radius: 6, y: 4)
+                    .fill(RadialGradient(colors: [Color(white: 0.24), Color(white: 0.03)], center: UnitPoint(x: 0.4, y: 0.35), startRadius: 2, endRadius: size * 0.4))
+                    .frame(width: size * 0.66, height: size * 0.66)
+                    .shadow(color: .black.opacity(0.7), radius: 5, y: 3)
             }
             .frame(width: size, height: size)
             .position(x: g.size.width / 2, y: g.size.height / 2)
@@ -98,6 +105,10 @@ struct FootswitchVisual: View {
 struct GlowKnob: View {
     let lit: Bool
     var value: Double = 0
+    /// The three block knobs sit in a light ring; MEMORY and PHONES do not.
+    var ring = true
+    /// PHONES/LINE has a white dot on its cap; the endless knobs have none.
+    var dot = false
 
     static let warm = Color(red: 1.0, green: 0.97, blue: 0.88)
 
@@ -108,10 +119,11 @@ struct GlowKnob: View {
                 // Halo the light throws onto the red panel.
                 Circle().fill(Self.warm.opacity(lit ? 0.55 : 0)).frame(width: s * 1.05, height: s * 1.05).blur(radius: s * 0.1)
                 // Black socket.
-                Circle().fill(Color(white: 0.06)).frame(width: s * 0.98, height: s * 0.98)
+                Circle().fill(Color(white: 0.06)).frame(width: s * 0.98, height: s * 0.98).opacity(ring ? 1 : 0)
                 // Light ring: glowing when on, grey when off.
                 Circle().fill(lit ? Self.warm : Color(white: 0.55)).frame(width: s * 0.86, height: s * 0.86)
                     .shadow(color: lit ? Self.warm : .clear, radius: s * 0.06)
+                    .opacity(ring ? 1 : 0)
                 // White collar under the knob.
                 Circle()
                     .fill(RadialGradient(colors: [Color(white: 0.97), Color(white: lit ? 0.93 : 0.82)], center: .center, startRadius: s * 0.2, endRadius: s * 0.36))
@@ -128,9 +140,9 @@ struct GlowKnob: View {
                 Circle()
                     .fill(RadialGradient(colors: [Color(white: 0.2), Color(white: 0.03)], center: UnitPoint(x: 0.4, y: 0.35), startRadius: 1, endRadius: s * 0.25))
                     .frame(width: s * 0.42, height: s * 0.42)
-                Capsule().fill(Color.white.opacity(0.8))
-                    .frame(width: s * 0.022, height: s * 0.08)
-                    .offset(y: -s * 0.15)
+                Circle().fill(Color.white.opacity(dot ? 0.95 : 0))
+                    .frame(width: s * 0.06, height: s * 0.06)
+                    .offset(y: -s * 0.14)
                     .rotationEffect(.degrees(-135 + 270 * min(1, max(0, value))))
             }
             .frame(width: s, height: s)
@@ -185,7 +197,7 @@ struct PedalHomeScreen: View {
         return HStack(alignment: .center, spacing: h * 0.025) {
             Text(user ? "U" : "P").font(.system(size: h * 0.09, weight: .black)).foregroundColor(.white)
                 .frame(width: h * 0.12, height: h * 0.12)
-                .background(RoundedRectangle(cornerRadius: h * 0.02).fill(user ? Color(red: 0.1, green: 0.35, blue: 0.95) : Color(red: 0.92, green: 0.12, blue: 0.12)))
+                .background(BadgeShape().fill(user ? Color(red: 0.1, green: 0.35, blue: 0.95) : Color(red: 0.92, green: 0.12, blue: 0.12)))
             Text(String(device.current.dropFirst())).font(.system(size: h * 0.24, weight: .black)).foregroundColor(.white)
                 .shadow(color: .white.opacity(0.35), radius: h * 0.01)
             if device.edited { Text("*").font(.system(size: h * 0.12, weight: .black)).foregroundColor(.white) }
@@ -304,6 +316,15 @@ struct RenderedPedal: View {
         .position(x: x, y: y)
     }
 
+    private func plainKnob(_ knob: VE22Knob, _ x: CGFloat, _ y: CGFloat, _ size: CGFloat, dot: Bool) -> some View {
+        ZStack {
+            GlowKnob(lit: false, value: knobValue(knob), ring: false, dot: dot)
+            KnobHotspot(m: m, knob: knob, outlined: false)
+        }
+        .frame(width: size, height: size)
+        .position(x: x, y: y)
+    }
+
     private func glowKnob(_ knob: VE22Knob, _ block: String, _ x: CGFloat, _ y: CGFloat, _ size: CGFloat) -> some View {
         ZStack {
             GlowKnob(lit: blockOn(block), value: knobValue(knob))
@@ -315,8 +336,8 @@ struct RenderedPedal: View {
 
     private func knobs(_ w: CGFloat, _ h: CGFloat) -> some View {
         ZStack {
-            knob(.phones, w * 0.13, h * 0.2, w * 0.08, accent: .white)
-            knob(.memory, w * 0.6, h * 0.17, w * 0.08, accent: .white)
+            plainKnob(.phones, w * 0.13, h * 0.2, w * 0.08, dot: true)
+            plainKnob(.memory, w * 0.6, h * 0.17, w * 0.08, dot: false)
             glowKnob(.harmony, "HARMONY", w * 0.6, h * 0.37, w * 0.11)
             glowKnob(.effect, "EFFECT", w * 0.73, h * 0.37, w * 0.11)
             glowKnob(.echo, "ECHO", w * 0.86, h * 0.37, w * 0.11)
@@ -1296,7 +1317,7 @@ struct FacePedalStrip: View {
         HStack(spacing: 18) {
             VStack(spacing: 4) {
                 ZStack {
-                    GlowKnob(lit: false, value: Double(VE22Catalog.slots.firstIndex(of: m.device.current) ?? 0) / Double(max(1, VE22Catalog.slots.count - 1)))
+                    GlowKnob(lit: false, value: Double(VE22Catalog.slots.firstIndex(of: m.device.current) ?? 0) / Double(max(1, VE22Catalog.slots.count - 1)), ring: false)
                     KnobHotspot(m: m, knob: .memory, outlined: false)
                 }
                 .frame(width: 54, height: 54)
@@ -1594,5 +1615,24 @@ struct PluginTopBar: View {
         }
         .buttonStyle(.plain)
         .help(Navigation.title(of: target))
+    }
+}
+
+/// The memory badge on the pedal's screen: a square with the lower-right corner cut.
+struct BadgeShape: Shape {
+    func path(in r: CGRect) -> Path {
+        let c = min(r.width, r.height) * 0.28, rr = min(r.width, r.height) * 0.12
+        var p = Path()
+        p.move(to: CGPoint(x: r.minX + rr, y: r.minY))
+        p.addLine(to: CGPoint(x: r.maxX - rr, y: r.minY))
+        p.addQuadCurve(to: CGPoint(x: r.maxX, y: r.minY + rr), control: CGPoint(x: r.maxX, y: r.minY))
+        p.addLine(to: CGPoint(x: r.maxX, y: r.maxY - c))
+        p.addLine(to: CGPoint(x: r.maxX - c, y: r.maxY))
+        p.addLine(to: CGPoint(x: r.minX + rr, y: r.maxY))
+        p.addQuadCurve(to: CGPoint(x: r.minX, y: r.maxY - rr), control: CGPoint(x: r.minX, y: r.maxY))
+        p.addLine(to: CGPoint(x: r.minX, y: r.minY + rr))
+        p.addQuadCurve(to: CGPoint(x: r.minX + rr, y: r.minY), control: CGPoint(x: r.minX, y: r.minY))
+        p.closeSubpath()
+        return p
     }
 }
