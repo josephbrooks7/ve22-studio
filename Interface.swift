@@ -38,7 +38,8 @@ enum Navigation {
     /// Every page inside Settings.
     static var settingsPages: Set<String> { Set(sections.flatMap { $0.items.map { $0.page } }) }
 
-    /// Detailed pedal settings, shown inside Settings.
+    /// Detailed pedal settings, shown inside Settings. Sections marked
+    /// `more` start collapsed.
     static let sections: [NavSection] = [
         NavSection(title: "Sound", items: [
             NavItem(page: "HARMONY", title: "Harmony", icon: "person.3"),
@@ -46,24 +47,24 @@ enum Navigation {
             NavItem(page: "ECHO", title: "Echo", icon: "dot.radiowaves.right"),
             NavItem(page: "DYNAMICS", title: "Dynamics & EQ", icon: "speedometer"),
             NavItem(page: "MEMORY SETTING", title: "Level & tempo", icon: "slider.vertical.3"),
-            NavItem(page: "MIC", title: "Mic input", icon: "mic")
+            NavItem(page: "MIC", title: "Mic", icon: "mic")
         ]),
-        NavSection(title: "Pedals & controls", items: [
-            NavItem(page: "Pedal", title: "Pedal controls", icon: "slider.horizontal.3"),
-            NavItem(page: "MEMORY PEDAL", title: "Memory mode pedal", icon: "switch.2"),
-            NavItem(page: "MANUAL PEDAL", title: "Manual mode pedals", icon: "switch.2"),
-            NavItem(page: "CTL 1,2/EXP", title: "CTL 1, 2 & EXP", icon: "gamecontroller"),
-            NavItem(page: "ASSIGN", title: "Assign", icon: "link")
-        ]),
-        NavSection(title: "Pedal settings", items: [
-            NavItem(page: "OUTPUT", title: "Output", icon: "speaker.wave.2"),
+        NavSection(title: "Pedal", items: [
+            NavItem(page: "MEMORY PEDAL", title: "Footswitch (memory mode)", icon: "switch.2"),
+            NavItem(page: "MANUAL PEDAL", title: "Footswitches (manual mode)", icon: "switch.2"),
             NavItem(page: "LOOP", title: "Looper", icon: "repeat"),
-            NavItem(page: "MEMORY EXTENT", title: "Memory range", icon: "list.number"),
-            NavItem(page: "EXP HOLD", title: "EXP hold", icon: "hand.raised"),
-            NavItem(page: "DISPLAY", title: "Display", icon: "display"),
-            NavItem(page: "USB", title: "USB", icon: "cable.connector")
+            NavItem(page: "OUTPUT", title: "Output", icon: "speaker.wave.2")
         ]),
-        NavSection(title: "Tools", items: [
+        NavSection(title: "Accessories", items: [
+            NavItem(page: "CTL 1,2/EXP", title: "Footswitches & expression", icon: "gamecontroller"),
+            NavItem(page: "EXP HOLD", title: "Expression hold", icon: "hand.raised")
+        ]),
+        NavSection(title: "More", items: [
+            NavItem(page: "ASSIGN", title: "Assign", icon: "link"),
+            NavItem(page: "MEMORY EXTENT", title: "Memory range", icon: "list.number"),
+            NavItem(page: "DISPLAY", title: "Display", icon: "display"),
+            NavItem(page: "USB", title: "USB", icon: "cable.connector"),
+            NavItem(page: "Pedal", title: "Pedal controls", icon: "slider.horizontal.3"),
             NavItem(page: "Learn Device", title: "Learn the pedal", icon: "antenna.radiowaves.left.and.right"),
             NavItem(page: "Updates", title: "Updates", icon: "arrow.down.circle")
         ])
@@ -216,13 +217,37 @@ struct Header: View {
 
 enum PresetFilter: String, CaseIterable {
     case all = "All"
-    case user = "User U01–U99"
-    case factory = "Preset P01–P50"
-    case mine = "Changed"
+    case mine = "My presets"
+    case factory = "Factory"
     case library = "Library"
 }
 
 enum PresetAction { case none, save }
+
+struct PresetCard: View {
+    let slot: String
+    let name: String
+    let detail: String
+    let selected: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(slot).font(.caption.monospaced()).foregroundColor(selected ? .white.opacity(0.8) : .secondary)
+                Text(name).font(.callout.bold()).lineLimit(2).multilineTextAlignment(.leading)
+                Spacer(minLength: 0)
+                Text(detail).font(.caption2).lineLimit(1).foregroundColor(selected ? .white.opacity(0.85) : .secondary)
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, minHeight: 92, maxHeight: 92, alignment: .topLeading)
+            .background(RoundedRectangle(cornerRadius: 14).fill(selected ? Theme.accent : Color(nsColor: .controlBackgroundColor)))
+            .foregroundColor(selected ? .white : .primary)
+            .shadow(color: .black.opacity(selected ? 0.25 : 0.08), radius: 5, y: 2)
+        }
+        .buttonStyle(.plain)
+    }
+}
 
 struct PresetsView: View {
     @ObservedObject var m: Studio
@@ -230,245 +255,174 @@ struct PresetsView: View {
     @State private var filter = PresetFilter.all
 
     var body: some View {
-        HStack(alignment: .top, spacing: 18) {
-            VStack(alignment: .leading, spacing: 8) {
-                TextField("Search name, slot or category", text: $query)
-                Picker("Show", selection: $filter) {
-                    ForEach(PresetFilter.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                }.labelsHidden()
-                Text("Drop .ve22preset or .ve22bank files anywhere in the window to import them.").font(.caption2).foregroundColor(.secondary)
-                if filter == .library { libraryList } else { memoryList }
-            }
-            .frame(width: 320)
-            PresetDetail(m: m)
-        }
-    }
-
-    private var memoryList: some View {
-        LazyVStack(alignment: .leading, spacing: 2) {
-            ForEach(VE22Catalog.slots.filter(matches), id: \.self) { slot in
-                PresetRow(m: m, slot: slot)
-            }
-        }
-    }
-
-    private var libraryList: some View {
-        LazyVStack(alignment: .leading, spacing: 4) {
-            if m.library.isEmpty { Text("Nothing in the library yet. Use Save → Library, or import a preset.").font(.caption).foregroundColor(.secondary) }
-            ForEach(Array(m.library.enumerated()), id: \.offset) { index, patch in
+        HStack(alignment: .top, spacing: 20) {
+            VStack(alignment: .leading, spacing: 12) {
                 HStack {
-                    VStack(alignment: .leading) {
-                        Text(patch.name)
-                        Text(patch.origin.rawValue.capitalized).font(.caption2).foregroundColor(.secondary)
-                    }
-                    Spacer()
-                    Button("Open") { m.loadFromLibrary(patch) }
-                    Button(action: { m.removeFromLibrary(at: index) }) { Image(systemName: "trash") }.buttonStyle(.borderless)
+                    TextField("Search presets", text: $query).textFieldStyle(.roundedBorder).frame(maxWidth: 280)
+                    Picker("", selection: $filter) {
+                        ForEach(PresetFilter.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }.pickerStyle(.segmented).labelsHidden().frame(width: 340)
                 }
-                .padding(6).background(Color.secondary.opacity(0.06)).cornerRadius(6)
+                if filter == .library { libraryGrid } else { presetGrid }
+            }
+            PresetInspector(m: m).frame(width: 330)
+        }
+    }
+
+    private var columns: [GridItem] { [GridItem(.adaptive(minimum: 140), spacing: 10)] }
+
+    private func summary(_ patch: VE22Patch?) -> String {
+        guard let patch = patch else { return "" }
+        let on = ["HARMONY", "EFFECT", "ECHO"].filter { patch.value("\($0)/SW") == 1 }
+            .map { VE22Names.value(patch.choice("\($0)/TYPE"), block: $0) }
+        return on.isEmpty ? "Dry" : on.joined(separator: " • ")
+    }
+
+    private var presetGrid: some View {
+        LazyVGrid(columns: columns, spacing: 10) {
+            ForEach(VE22Catalog.slots.filter(matches), id: \.self) { slot in
+                PresetCard(slot: slot, name: m.device.memories[slot]?.name ?? "—", detail: summary(m.device.memories[slot]),
+                           selected: m.device.current == slot) {
+                    m.device.select(slot)
+                    m.scheduleSave()
+                }
             }
         }
+    }
+
+    private var libraryGrid: some View {
+        LazyVGrid(columns: columns, spacing: 10) {
+            ForEach(Array(m.library.enumerated()), id: \.offset) { index, patch in
+                PresetCard(slot: "Library", name: patch.name, detail: summary(patch), selected: false) { m.loadFromLibrary(patch) }
+                    .contextMenu { Button("Remove from library") { m.removeFromLibrary(at: index) } }
+            }
+        }
+        .overlay(Group {
+            if m.library.isEmpty { Text("Presets you save to your library or import appear here.").foregroundColor(.secondary) }
+        })
     }
 
     private func matches(_ slot: String) -> Bool {
         let patch = m.device.memories[slot]
         switch filter {
-        case .user: if !slot.hasPrefix("U") { return false }
-        case .factory: if !slot.hasPrefix("P") { return false }
         case .mine: if !(patch?.origin == .user || patch?.origin == .imported || patch?.origin == .pedal) { return false }
+        case .factory: if patch?.origin != .factory { return false }
         default: break
         }
         let q = query.trimmingCharacters(in: .whitespaces)
-        let factory = VE22Factory.sound(for: slot)
-        return q.isEmpty || [slot, patch?.name ?? "", factory?.name ?? "", factory?.category ?? ""].contains { $0.localizedCaseInsensitiveContains(q) }
+        return q.isEmpty || [slot, patch?.name ?? "", VE22Factory.sound(for: slot)?.category ?? ""].contains { $0.localizedCaseInsensitiveContains(q) }
     }
 }
 
-struct PresetRow: View {
+struct PresetInspector: View {
     @ObservedObject var m: Studio
-    let slot: String
+    @State private var showSave = false
+    @State private var showSteps = false
+    @State private var confirmReset = false
 
     var body: some View {
-        let patch = m.device.memories[slot]
-        let selected = m.device.current == slot
-        return Button(action: { m.device.select(slot); m.scheduleSave() }) {
-            HStack(spacing: 8) {
-                Text(slot).font(.system(.caption, design: .monospaced)).frame(width: 30, alignment: .leading)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(patch?.name ?? "—").lineLimit(1)
-                    HStack(spacing: 6) {
-                        ForEach(["HARMONY", "EFFECT", "ECHO"], id: \.self) { block in
-                            Text(patch.map { $0.value("\(block)/SW") == 1 ? $0.choice("\(block)/TYPE") : "–" } ?? "")
-                                .font(.caption2).foregroundColor(patch?.value("\(block)/SW") == 1 ? .primary : .secondary)
-                        }
-                    }
-                }
-                Spacer()
-                badge(patch)
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(m.device.buffer.name).font(.title2.bold())
+                Text("\(m.device.current)\(m.device.edited ? " • changed" : "")").foregroundColor(.secondary)
             }
-            .padding(.vertical, 5).padding(.horizontal, 6)
-            .background(selected ? Color.accentColor.opacity(0.22) : Color.clear)
-            .cornerRadius(6)
-            .contentShape(Rectangle())
+            ForEach([("HARMONY", "person.3.fill"), ("EFFECT", "wand.and.stars"), ("ECHO", "dot.radiowaves.right")], id: \.0) { block, icon in
+                blockRow(block, icon)
+            }
+            HStack {
+                Button(action: { showSave = true }) {
+                    Text("Save").font(.headline).frame(maxWidth: .infinity).padding(.vertical, 8)
+                        .background(RoundedRectangle(cornerRadius: 10).fill(Theme.accent)).foregroundColor(.white)
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut("s", modifiers: .command)
+                moreMenu
+            }
+            Button("Play this preset") { m.page = "Play" }.buttonStyle(.link)
+            if !m.fileStatus.isEmpty { Text(m.fileStatus).font(.caption).foregroundColor(.secondary) }
         }
-        .buttonStyle(.plain)
+        .card()
+        .sheet(isPresented: $showSave) { SaveSheet(m: m, isPresented: $showSave) }
+        .sheet(isPresented: $showSteps) {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Put \(m.device.buffer.name) on your VE-22").font(.title3.bold())
+                PedalSheetView(lines: m.device.dialInSheet(writeTo: m.device.current.hasPrefix("U") ? m.device.current : "U51"))
+                HStack { Spacer(); Button("Done") { showSteps = false }.keyboardShortcut(.defaultAction) }
+            }
+            .padding(20).frame(width: 520)
+        }
+        .alert("Reset \(m.device.current)?", isPresented: $confirmReset) {
+            Button("Reset", role: .destructive) { m.device.initialize(m.device.current); m.scheduleSave() }
+            Button("Cancel", role: .cancel) {}
+        } message: { Text("This clears the preset in the app. Your pedal isn't changed.") }
     }
 
-    @ViewBuilder private func badge(_ patch: VE22Patch?) -> some View {
-        switch patch?.origin {
-        case .user: Text("Saved").font(.caption2).foregroundColor(.green)
-        case .imported: Text("Imported").font(.caption2).foregroundColor(.blue)
-        case .pedal: Text("From pedal").font(.caption2).foregroundColor(.green)
-        default: if slot.hasPrefix("P") { Image(systemName: "lock").font(.caption2).foregroundColor(.secondary) }
+    private func blockRow(_ block: String, _ icon: String) -> some View {
+        let on = m.device.value("\(block)/SW") == 1
+        return HStack {
+            Image(systemName: icon).foregroundColor(on ? Theme.accent : .secondary).frame(width: 24)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(VE22Names.blocks[block] ?? block).font(.caption).foregroundColor(.secondary)
+                Text(VE22Names.type(m.device, block)).font(.headline)
+            }
+            Spacer()
+            Toggle("", isOn: Binding(get: { on }, set: { m.setParameter("\(block)/SW", $0 ? 1 : 0) }))
+                .toggleStyle(.switch).labelsHidden()
         }
+    }
+
+    private var moreMenu: some View {
+        Menu {
+            Button("New preset") { m.device.newPreset(); m.scheduleSave() }
+            Button("Undo changes") { m.device.select(m.device.current); m.scheduleSave() }.disabled(!m.device.edited)
+            Button("Add to library") { m.saveToLibrary(name: m.device.buffer.name) }
+            Divider()
+            Button("Export preset…") { m.exportPreset() }
+            Button("Export all my presets…") { m.exportBank() }
+            Button("Import…") { m.importPanel() }
+            Divider()
+            Button("How to put it on the pedal…") { showSteps = true }
+            Button("Reset preset…") { confirmReset = true }.disabled(m.device.isProtected)
+        } label: {
+            Image(systemName: "ellipsis.circle").font(.title2)
+        }
+        .menuStyle(.borderlessButton)
+        .frame(width: 40)
     }
 }
 
-struct PresetDetail: View {
+struct SaveSheet: View {
     @ObservedObject var m: Studio
-    @State private var destination = "U01"
-    @State private var saveName = ""
-    @State private var showSteps = false
-    @State private var confirmInitialize = false
+    @Binding var isPresented: Bool
+    @State private var name = ""
+    @State private var slot = "U01"
 
     private var userSlots: [String] { VE22Catalog.slots.filter { $0.hasPrefix("U") } }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            title
-            SignalFlowView(blocks: m.device.signalFlow)
-            blocks
-            saveBox
-            SendToPedalBox(m: m, destination: destination, showSteps: $showSteps)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .onAppear { reset() }
-        .onChange(of: m.device.current) { _ in reset() }
-        .onChange(of: m.presetAction) { action in
-            if action == .save { saveName = m.device.buffer.name; m.presetAction = .none }
-        }
-        .alert("Reset \(m.device.current) to initial settings?", isPresented: $confirmInitialize) {
-            Button("Reset", role: .destructive) { m.device.initialize(m.device.current); m.scheduleSave() }
-            Button("Cancel", role: .cancel) {}
-        } message: { Text("This replaces the app's copy of this memory. The pedal isn't changed.") }
-    }
-
-    private func reset() {
-        destination = m.device.current.hasPrefix("U") ? m.device.current : (userSlots.first { m.device.memories[$0]?.origin == .initialized } ?? "U51")
-        saveName = m.device.buffer.name
-    }
-
-    private var title: some View {
-        VStack(alignment: .leading, spacing: 4) {
+            Text("Save preset").font(.title3.bold())
+            TextField("Name", text: $name).textFieldStyle(.roundedBorder)
+            Picker("Save to", selection: $slot) {
+                ForEach(userSlots, id: \.self) { s in Text("\(s)   \(m.device.memories[s]?.name ?? "")").tag(s) }
+            }
+            Text("Up to \(VE22Device.nameLength) characters. Saving replaces what's in that slot in the app.").font(.caption).foregroundColor(.secondary)
             HStack {
-                Text(m.device.buffer.name).font(.title2.bold())
-                if m.device.edited { Text("Edited").font(.caption.bold()).foregroundColor(.orange) }
                 Spacer()
-                Button(action: { m.device.newPreset(); m.scheduleSave() }) { Label("New preset", systemImage: "plus") }
-                Button(action: { m.device.select(m.device.current); m.scheduleSave() }) { Label("Undo changes", systemImage: "arrow.uturn.backward") }
-                    .disabled(!m.device.edited)
-            }
-            Text("\(m.device.current) • \(VE22Factory.provenance(for: m.device.current))").font(.caption).foregroundColor(.secondary)
-        }
-    }
-
-    private var blocks: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .top, spacing: 10) {
-                BlockCard(m: m, block: "HARMONY", icon: "person.3")
-                BlockCard(m: m, block: "EFFECT", icon: "wand.and.stars")
-            }
-            HStack(alignment: .top, spacing: 10) {
-                BlockCard(m: m, block: "ECHO", icon: "dot.radiowaves.right")
-                BlockCard(m: m, block: "DYNAMICS", icon: "speedometer")
+                Button("Cancel") { isPresented = false }.keyboardShortcut(.cancelAction)
+                Button("Save") {
+                    m.device.write(to: slot, name: name)
+                    m.scheduleSave()
+                    isPresented = false
+                }.keyboardShortcut(.defaultAction)
             }
         }
-    }
-
-    private var saveBox: some View {
-        GroupBox(label: Label("Save", systemImage: "tray.and.arrow.down")) {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    TextField("Name (up to \(VE22Device.nameLength) characters)", text: $saveName).frame(width: 220)
-                    Picker("to", selection: $destination) {
-                        ForEach(userSlots, id: \.self) { slot in Text("\(slot)  \(m.device.memories[slot]?.name ?? "")").tag(slot) }
-                    }.frame(width: 240)
-                    Button("Save") { m.device.write(to: destination, name: saveName); m.scheduleSave() }
-                        .keyboardShortcut("s", modifiers: .command)
-                }
-                HStack {
-                    Button(action: { m.saveToLibrary(name: saveName) }) { Label("Save to library", systemImage: "books.vertical") }
-                    Button(action: { m.exportPreset() }) { Label("Export preset…", systemImage: "square.and.arrow.up") }
-                    Button(action: { m.exportBank() }) { Label("Export all U01–U99…", systemImage: "square.stack.3d.up") }
-                    Button(action: { m.importPanel() }) { Label("Import…", systemImage: "square.and.arrow.down") }
-                    Spacer()
-                    Button("Reset memory…") { confirmInitialize = true }.disabled(m.device.isProtected)
-                }
-                if !m.device.message.isEmpty { Text(m.device.message).font(.caption).foregroundColor(.green) }
-                if !m.fileStatus.isEmpty { Text(m.fileStatus).font(.caption).foregroundColor(.secondary) }
-            }.frame(maxWidth: .infinity, alignment: .leading)
-        }
-    }
-}
-
-/// One block's switch, type and main settings, with a link to its editor.
-struct BlockCard: View {
-    @ObservedObject var m: Studio
-    let block: String
-    let icon: String
-
-    var body: some View {
-        let on = m.device.value("\(block)/SW") == 1
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Image(systemName: icon)
-                Text(Navigation.title(of: block)).bold()
-                Spacer()
-                Toggle("On", isOn: Binding(get: { m.device.value("\(block)/SW") == 1 },
-                                           set: { m.setParameter("\(block)/SW", $0 ? 1 : 0) }))
-                    .labelsHidden().toggleStyle(.switch)
-            }
-            if let types = VE22Catalog.byId["\(block)/TYPE"]?.choices {
-                Picker("Type", selection: Binding(get: { m.device.value("\(block)/TYPE") }, set: { m.setParameter("\(block)/TYPE", $0) })) {
-                    ForEach(types.indices, id: \.self) { Text(types[$0]).tag($0) }
-                }.labelsHidden()
-            }
-            Text(detail).font(.caption).foregroundColor(.secondary).lineLimit(2)
-            Button("Edit all settings…") { m.page = block }.buttonStyle(.link)
-        }
-        .padding(10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(on ? Color.green.opacity(0.10) : Color.secondary.opacity(0.07))
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(on ? Color.green.opacity(0.5) : Color.secondary.opacity(0.2)))
-        .cornerRadius(8)
-    }
-
-    private var detail: String {
-        m.device.signalFlow.first { $0.name == block }?.detail ?? ""
-    }
-}
-
-/// What happens when you want this preset on the pedal.
-struct SendToPedalBox: View {
-    @ObservedObject var m: Studio
-    let destination: String
-    @Binding var showSteps: Bool
-
-    var body: some View {
-        GroupBox(label: Label("Put it on the pedal", systemImage: "arrow.right.circle")) {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(alignment: .top) {
-                    Image(systemName: "xmark.octagon").foregroundColor(.orange)
-                    Text("Direct transfer over USB isn't possible: the VE-22 didn't accept or answer any data over USB in the tests on your pedal. Enter the preset on the pedal with the steps below. It takes about a minute.")
-                        .font(.caption)
-                }
-                HStack {
-                    Button(showSteps ? "Hide steps" : "Show steps for \(destination)") { showSteps.toggle() }
-                    Button("Test the pedal again") { m.page = "Learn Device"; m.startAutoLearn() }
-                        .disabled(m.autoLearning || !m.midiConnected)
-                }
-                if showSteps { PedalSheetView(lines: m.device.dialInSheet(writeTo: destination)) }
-            }.frame(maxWidth: .infinity, alignment: .leading)
+        .padding(20)
+        .frame(width: 420)
+        .onAppear {
+            name = m.device.buffer.name
+            slot = m.device.current.hasPrefix("U") ? m.device.current
+                : (userSlots.first { m.device.memories[$0]?.origin == .initialized } ?? "U51")
         }
     }
 }
@@ -718,29 +672,54 @@ struct SettingsView: View {
         .onChange(of: m.page) { page in if Navigation.settingsPages.contains(page) { m.lastSettingsPage = page } }
     }
 
+    @State private var showMore = false
+
+    private func items(_ section: NavSection) -> [NavItem] {
+        section.items.filter { item in
+            if m.appMode == .software && Navigation.hardwareOnly.contains(item.page) { return false }
+            if item.page == "CTL 1,2/EXP" { return m.useFootswitches || m.useExpression }
+            if item.page == "EXP HOLD" { return m.useExpression }
+            return true
+        }
+    }
+
+    private func row(_ item: NavItem) -> some View {
+        Button(action: { m.page = item.page }) {
+            HStack(spacing: 8) {
+                Image(systemName: item.icon).frame(width: 20)
+                Text(item.title)
+                Spacer()
+            }
+            .padding(.vertical, 7).padding(.horizontal, 8)
+            .background(RoundedRectangle(cornerRadius: 8).fill(m.page == item.page ? Theme.accent.opacity(0.18) : Color.clear))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
     private var list: some View {
         VStack(alignment: .leading, spacing: 14) {
-            ForEach(Navigation.sections, id: \.title) { section in
+            ForEach(Navigation.sections.filter { $0.title != "More" && !items($0).isEmpty }, id: \.title) { section in
                 VStack(alignment: .leading, spacing: 2) {
                     Text(section.title.uppercased()).font(.caption2.bold()).foregroundColor(.secondary).padding(.horizontal, 8)
-                    ForEach(section.items.filter { m.appMode == .hardware || !Navigation.hardwareOnly.contains($0.page) }, id: \.self) { item in
-                        Button(action: { m.page = item.page }) {
-                            HStack(spacing: 8) {
-                                Image(systemName: item.icon).frame(width: 20)
-                                Text(item.title)
-                                Spacer()
-                                Image(systemName: "chevron.right").font(.caption2).foregroundColor(.secondary)
-                            }
-                            .padding(.vertical, 6).padding(.horizontal, 8)
-                            .background(RoundedRectangle(cornerRadius: 8).fill(m.page == item.page ? Theme.accent.opacity(0.18) : Color.clear))
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                    }
+                    ForEach(items(section), id: \.self) { row($0) }
                 }
             }
+            if let more = Navigation.sections.first(where: { $0.title == "More" }) {
+                DisclosureGroup(isExpanded: $showMore) {
+                    VStack(alignment: .leading, spacing: 2) { ForEach(items(more), id: \.self) { row($0) } }
+                } label: { Text("More").font(.callout.bold()).foregroundColor(.secondary) }
+                .padding(.horizontal, 8)
+            }
+            Divider()
+            VStack(alignment: .leading, spacing: 6) {
+                Toggle("I use CTL footswitches", isOn: $m.useFootswitches)
+                Toggle("I use an expression pedal", isOn: $m.useExpression)
+            }
+            .font(.caption).padding(.horizontal, 8)
         }
         .card()
+        .onAppear { showMore = Navigation.sections.first { $0.title == "More" }?.items.contains { $0.page == m.page } ?? false }
     }
 
     @ViewBuilder private var detail: some View {

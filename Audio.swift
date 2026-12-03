@@ -347,9 +347,9 @@ enum AppMode: String, CaseIterable {
 }
 
 enum AudioMode: String, CaseIterable {
-    case pedal = "Through the VE-22"
-    case virtual = "Virtual VE-22 (no pedal)"
-    case direct = "Direct (dry)"
+    case pedal = "VE-22 pedal"
+    case virtual = "Virtual VE-22"
+    case direct = "Nothing (dry)"
 }
 
 /// A live route: a Mac input through the VE-22, the virtual VE-22 or

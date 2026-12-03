@@ -13,6 +13,13 @@ final class Studio: ObservableObject {
     @Published var page = "Play"
     /// The Settings page shown last, so Settings reopens where you left it.
     @Published var lastSettingsPage = "HARMONY"
+    /// Accessories the user owns. Their settings stay hidden until turned on.
+    @Published var useFootswitches = UserDefaults.standard.bool(forKey: "VE22UseCTL") {
+        didSet { UserDefaults.standard.set(useFootswitches, forKey: "VE22UseCTL") }
+    }
+    @Published var useExpression = UserDefaults.standard.bool(forKey: "VE22UseEXP") {
+        didSet { UserDefaults.standard.set(useExpression, forKey: "VE22UseEXP") }
+    }
 
     // MARK: Device model
 
@@ -36,6 +43,7 @@ final class Studio: ObservableObject {
     private var pendingSave: DispatchWorkItem?
 
     init() {
+        VE22Names.pedalNames = (UserDefaults.standard.string(forKey: "VE22AppMode") ?? AppMode.hardware.rawValue) == AppMode.hardware.rawValue
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         if let data = try? Data(contentsOf: stateURL), let saved = try? JSONDecoder().decode(VE22Device.self, from: data) {
             device = saved
@@ -231,7 +239,7 @@ final class Studio: ObservableObject {
     @Published var running = false
     @Published var checks = 0
     @Published var replies = 0
-    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.13.0"
+    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.14.0"
     let updateURL = "https://github.com/josephbrooks7/ve22-studio/releases/latest/download/manifest.json"
     @Published var updateStatus = "No release feed configured"
     private var connectionMonitor: AnyCancellable?
@@ -590,6 +598,7 @@ final class Studio: ObservableObject {
     /// Switches between the real pedal and the virtual one.
     func setAppMode(_ mode: AppMode) {
         guard mode != appMode else { return }
+        VE22Names.pedalNames = mode == .hardware
         appMode = mode
         UserDefaults.standard.set(mode.rawValue, forKey: "VE22AppMode")
         let wasRunning = audioRunning
@@ -1490,6 +1499,7 @@ struct ControlSurface: View {
                 Button("EFFECT + ECHO (MEMORY/MANUAL)") { m.press(.modeToggle) }
                 Button("ECHO ×2 (LOOP STOP)") { m.press(.footDoublePress(.echo)) }
             }
+            if m.useFootswitches || m.useExpression {
             HStack {
                 ForEach([1, 2], id: \.self) { n in
                     Button("CTL \(n)") { m.press(.ctlDown(n)); m.press(.ctlUp(n)) }
@@ -1498,6 +1508,7 @@ struct ControlSurface: View {
                 Slider(value: $expression, in: 0...100, step: 1).frame(width: 160)
                     .onChange(of: expression) { m.press(.expression(Int($0))) }
                 Text("\(Int(expression))").monospacedDigit()
+            }
             }
             Text(m.bridgeStatus).font(.caption).foregroundColor(.orange)
         }
@@ -1510,23 +1521,32 @@ struct BlockEditor: View {
     @ObservedObject var m: Studio
     let block: String
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(block).font(.title2.bold())
-            Text(scopeNote).foregroundColor(.secondary)
-            ForEach(m.device.visible(in: block)) { p in
-                ParameterRow(m: m, parameter: p)
-            }
-            if block == "ASSIGN" {
-                Text("An assignment acts only while its TYPE matches the block's current type.").font(.caption).foregroundColor(.secondary)
-            }
+    private var parameters: [VE22Parameter] {
+        m.device.visible(in: block).filter { p in
+            guard block == "CTL 1,2/EXP" else { return true }
+            if p.label.hasPrefix("EXP") { return m.useExpression }
+            return m.useFootswitches
         }
     }
 
-    private var scopeNote: String {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(note).font(.callout).foregroundColor(.secondary)
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(parameters) { p in
+                    ParameterRow(m: m, parameter: p)
+                    Divider()
+                }
+            }
+            .card()
+        }
+        .frame(maxWidth: 720, alignment: .leading)
+    }
+
+    private var note: String {
         let scopes = Set(VE22Catalog.parameters(in: block).map { $0.scope })
-        if scopes == [.system] { return "Global setting for the whole pedal • local model" }
-        return "Saved with memory \(m.device.current) when written • local model"
+        if scopes == [.system] { return "These settings apply to the whole pedal." }
+        return "These settings are part of \(m.device.buffer.name). Save the preset to keep them."
     }
 }
 
@@ -1535,33 +1555,13 @@ struct ParameterRow: View {
     let parameter: VE22Parameter
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            HStack {
-                Text(parameter.label).bold()
-                Spacer()
-                Text(m.device.text(parameter.id)).monospacedDigit()
-            }
-            control
-            HStack(spacing: 8) {
-                Text(scope)
-                Text(parameter.source)
-                if parameter.unverifiedSteps { Text("Steps not listed in the manuals").foregroundColor(.orange) }
-            }.font(.caption).foregroundColor(.secondary)
-            ForEach(m.measurements.filter { $0.parameter == parameter.id }) { measurement in
-                Text("Measured at \(measurement.setting): \(measurement.summary)").font(.caption).foregroundColor(.green)
-            }
+        HStack(spacing: 14) {
+            Text(VE22Names.label(parameter)).frame(width: 200, alignment: .leading)
+            control.frame(maxWidth: .infinity, alignment: .leading)
+            Text(VE22Names.display(m.device, parameter)).monospacedDigit().foregroundColor(.secondary)
+                .frame(width: 110, alignment: .trailing)
         }
-        .padding(.vertical, 4)
-    }
-
-    private var scope: String {
-        switch parameter.scope {
-        case .memory: return "Memory"
-        case .system: return "System"
-        case .preference:
-            let pref = VE22Catalog.preferenceId(for: parameter)
-            return m.device.choice(pref) == "SYSTEM" ? "System (PREF)" : "Memory (PREF)"
-        }
+        .padding(.vertical, 8)
     }
 
     private var value: Binding<Int> {
@@ -1572,22 +1572,25 @@ struct ParameterRow: View {
         let range = m.device.range(parameter.id)
         switch parameter.kind {
         case .choice(let choices):
-            Picker(parameter.label, selection: value) {
-                ForEach(choices.indices, id: \.self) { Text(choices[$0]).tag($0) }
-            }.labelsHidden().frame(maxWidth: 260, alignment: .leading)
+            if choices == VE22Catalog.offOn {
+                Toggle("", isOn: Binding(get: { value.wrappedValue == 1 }, set: { value.wrappedValue = $0 ? 1 : 0 }))
+                    .toggleStyle(.switch).labelsHidden()
+            } else {
+                Picker("", selection: value) {
+                    ForEach(choices.indices, id: \.self) { Text(VE22Names.value(choices[$0], block: parameter.block)).tag($0) }
+                }.labelsHidden().frame(maxWidth: 260, alignment: .leading)
+            }
         case .assignTarget(let n):
             let targets = m.device.assignTargets(n)
-            Picker(parameter.label, selection: value) {
-                ForEach(targets.indices, id: \.self) { Text(VE22Catalog.byId[targets[$0]]?.label ?? targets[$0]).tag($0) }
+            Picker("", selection: value) {
+                ForEach(targets.indices, id: \.self) { i in
+                    Text(VE22Catalog.byId[targets[i]].map { VE22Names.label($0) } ?? targets[i]).tag(i)
+                }
             }.labelsHidden().frame(maxWidth: 260, alignment: .leading)
         default:
-            if range.upperBound - range.lowerBound <= 24 {
-                Stepper(m.device.text(parameter.id), value: value, in: range)
-            } else {
-                Slider(value: Binding(get: { Double(value.wrappedValue) }, set: { value.wrappedValue = Int($0.rounded()) }),
-                       in: Double(range.lowerBound)...Double(range.upperBound), step: 1)
-                    .accessibilityLabel(parameter.label)
-            }
+            Slider(value: Binding(get: { Double(value.wrappedValue) }, set: { value.wrappedValue = Int($0.rounded()) }),
+                   in: Double(range.lowerBound)...Double(max(range.upperBound, range.lowerBound + 1)), step: 1)
+                .accessibilityLabel(VE22Names.label(parameter))
         }
     }
 }
@@ -1737,6 +1740,8 @@ struct AudioView: View {
     @State private var kind = VE22Measurement.Kind.reference
     @State private var parameter = ""
     @State private var setting = ""
+    @State private var showSetup = false
+    @State private var showMeasure = false
     private let meters = Timer.publish(every: 0.1, on: .main, in: .common).autoconnect()
 
     private var inputs: [AudioDevice] { m.audioDevices.filter { $0.inputChannels > 0 } }
@@ -1745,38 +1750,45 @@ struct AudioView: View {
     private var measurable: [VE22Parameter] { VE22Catalog.all.filter { $0.scope != .system || $0.block == "MIC" } }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("Audio").font(.title2.bold())
-            Text("Play your Mac's mic or another audio interface through the VE-22 over USB, and hear the result on any Mac output. The same connection measures filters, delay and reverb.")
-                .foregroundColor(.secondary)
-            GroupBox("Set up the VE-22") {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("MENU → USB: MODE = VENDOR, INPUT = 100, OUTPUT = 100, MIX IN = 0, LPBCK SW = OFF.")
-                    Text("Turn MIC SENS down if no mic is plugged in, so the XLR input stays quiet.")
-                    Text("Use headphones when the source is the Mac's built-in mic, to avoid feedback.")
-                }.frame(maxWidth: .infinity, alignment: .leading)
+        VStack(alignment: .leading, spacing: 16) {
+            Text(m.appMode == .software
+                 ? "Choose your mic and where to listen. The virtual VE-22 processes your voice on this Mac."
+                 : "Choose your mic and where to listen. Your voice goes through the VE-22 over USB and comes back to this Mac.")
+                .font(.callout).foregroundColor(.secondary)
+            routing.card()
+            if m.appMode == .hardware {
+                DisclosureGroup(isExpanded: $showSetup) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("On the pedal: MENU → USB → MODE VENDOR, INPUT 100, OUTPUT 100, MIX IN 0, LOOPBACK OFF.")
+                        Text("Turn the pedal's MIC SENS down if no mic is plugged in.")
+                        Text("Use headphones with the Mac's built-in mic, to avoid feedback.")
+                    }.font(.caption).frame(maxWidth: .infinity, alignment: .leading).padding(.top, 4)
+                } label: { Text("Pedal setup").font(.callout.bold()) }
+                DisclosureGroup(isExpanded: $showMeasure) {
+                    VStack(alignment: .leading, spacing: 14) {
+                        measurement
+                        results
+                    }.padding(.top, 6)
+                } label: { Text("Measure the pedal").font(.callout.bold()) }
             }
-            routing
-            Divider()
-            measurement
-            Divider()
-            results
         }
+        .frame(maxWidth: 820, alignment: .leading)
         .onAppear { m.refreshDevices() }
         .onReceive(meters) { _ in m.updateLevels() }
     }
 
     private var routing: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Monitor").font(.headline)
+            Text("Listen").font(.headline)
             HStack {
-                Picker("Input", selection: $m.sourceUID) {
+                Picker("Mic", selection: $m.sourceUID) {
                     ForEach(inputs) { Text($0.name).tag($0.uid) }
                 }.frame(width: 340)
                 Picker("Channel", selection: $m.sourceChannel) {
                     ForEach(0..<max(1, m.audioDevice(m.sourceUID)?.inputChannels ?? 1), id: \.self) { Text("\($0 + 1)").tag($0) }
                 }.frame(width: 140)
             }
+            if m.audioMode == .pedal {
             HStack {
                 Picker("VE-22", selection: $m.pedalUID) {
                     Text("Not found").tag("")
@@ -1786,6 +1798,7 @@ struct AudioView: View {
                     ForEach(0..<max(1, (m.pedalDevice?.inputChannels ?? 2) / 2), id: \.self) { Text("\($0 * 2 + 1)–\($0 * 2 + 2)").tag($0) }
                 }.frame(width: 140)
             }
+            }
             HStack {
                 Picker("Listen on", selection: $m.monitorUID) {
                     ForEach(outputs) { Text($0.name).tag($0.uid) }
@@ -1794,23 +1807,21 @@ struct AudioView: View {
                     ForEach(0..<max(1, (m.audioDevice(m.monitorUID)?.outputChannels ?? 2) / 2), id: \.self) { Text("\($0 * 2 + 1)–\($0 * 2 + 2)").tag($0) }
                 }.frame(width: 140)
             }
-            Picker("Sound", selection: $m.audioMode) {
+            Picker("Through", selection: $m.audioMode) {
                 ForEach(AudioMode.allCases.filter { m.appMode == .hardware ? $0 != .virtual : $0 != .pedal }, id: \.self) { Text($0.rawValue).tag($0) }
             }
             .pickerStyle(.segmented)
             .disabled(m.audioRunning)
-            if m.audioMode == .virtual {
-                Text("The app runs the VE-22's effects itself. Presets, editor pages and the pedal's footswitches change the sound live. The models are built from the VE-22's documented parameters, so they sound close to the pedal but not identical.").font(.caption).foregroundColor(.secondary)
-            }
+
             HStack {
                 if m.audioRunning {
                     Button("Stop") { m.stopAudio() }
                 } else {
                     Button("Start") { m.startAudio() }.disabled(m.measuring)
                 }
-                Button("Refresh devices") { m.refreshDevices() }.disabled(m.audioRunning)
+                Button("Refresh") { m.refreshDevices() }.disabled(m.audioRunning)
             }
-            meter("Input", m.sourceLevel)
+            meter("Mic", m.sourceLevel)
             if m.audioMode == .pedal { meter("From VE-22", m.returnLevel) }
             Text(m.audioStatus).font(.caption).foregroundColor(.secondary)
         }

@@ -669,5 +669,25 @@ let chainData = try! JSONEncoder().encode(VE22ChainFile(name: "Test", items: [ch
 let chainBack = try! JSONDecoder().decode(VE22ChainFile.self, from: chainData)
 expect(chainBack.items == [chainItem] && chainBack.name == "Test", "chain files round-trip")
 
+
+// MARK: Friendly names
+
+VE22Names.pedalNames = false
+expect(VE22Names.value("PTC CRCT", block: "EFFECT") == "Pitch Correct", "effect type names")
+expect(VE22Names.value("DL+HALL", block: "ECHO") == "Delay + Hall", "echo type names")
+expect(VE22Names.value("↓4", block: "HARMONY") == "4th below", "harmony type names")
+expect(VE22Names.label(VE22Catalog.byId["EFFECT/C:E.LEVEL"]!) == "Effect level", "chorus effect level: \(VE22Names.label(VE22Catalog.byId["EFFECT/C:E.LEVEL"]!))")
+expect(VE22Names.label(VE22Catalog.byId["ECHO/DLY FDBK"]!) == "Delay feedback", "delay feedback: \(VE22Names.label(VE22Catalog.byId["ECHO/DLY FDBK"]!))")
+expect(VE22Names.label(VE22Catalog.byId["HARMONY/↑3 LEVEL"]!) == "3rd above level", "harmony voice level: \(VE22Names.label(VE22Catalog.byId["HARMONY/↑3 LEVEL"]!))")
+expect(VE22Names.label(VE22Catalog.byId["DYNAMICS/NS"]!) == "Noise gate", "noise gate")
+for p in VE22Catalog.all {
+    let name = VE22Names.label(p)
+    expect(!name.isEmpty && !name.contains(":"), "friendly label for \(p.id): \(name)")
+}
+VE22Names.pedalNames = true
+expect(VE22Names.value("PTC CRCT", block: "EFFECT") == "PTC CRCT", "pedal names in hardware mode")
+expect(VE22Names.label(VE22Catalog.byId["EFFECT/C:E.LEVEL"]!) == "C:E.LEVEL", "pedal labels in hardware mode")
+VE22Names.pedalNames = false
+
 print("\(checks - failures)/\(checks) checks passed")
 exit(failures == 0 ? 0 : 1)

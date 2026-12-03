@@ -291,8 +291,8 @@ struct BlockTile: View {
                 Spacer()
                 Circle().fill(on ? Color.green : Color.secondary.opacity(0.4)).frame(width: 12, height: 12)
             }
-            Text(block.capitalized).font(.headline)
-            Text(m.device.choice("\(block)/TYPE")).font(.system(size: 22, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.6)
+            Text(VE22Names.blocks[block] ?? block).font(.headline)
+            Text(VE22Names.type(m.device, block)).font(.system(size: 22, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.6)
             HStack {
                 Button(on ? "Turn off" : "Turn on") { m.setParameter("\(block)/SW", on ? 0 : 1) }
                 Spacer()
@@ -328,11 +328,11 @@ struct QuickControls: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(block.capitalized).font(.title3.bold())
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 78), spacing: 6)], spacing: 6) {
+            Text(VE22Names.blocks[block] ?? block).font(.title3.bold())
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 104), spacing: 6)], spacing: 6) {
                 ForEach(types.indices, id: \.self) { i in
                     Button(action: { m.setParameter("\(block)/TYPE", i) }) {
-                        Text(types[i]).font(.caption.bold()).lineLimit(1).frame(maxWidth: .infinity).padding(.vertical, 6)
+                        Text(VE22Names.value(types[i], block: block)).font(.caption.bold()).lineLimit(1).minimumScaleFactor(0.7).frame(maxWidth: .infinity).padding(.vertical, 6)
                             .background(RoundedRectangle(cornerRadius: 8).fill(m.device.value("\(block)/TYPE") == i ? Theme.accent : Color.secondary.opacity(0.15)))
                             .foregroundColor(m.device.value("\(block)/TYPE") == i ? .white : .primary)
                     }.buttonStyle(.plain)
@@ -341,13 +341,13 @@ struct QuickControls: View {
             if block == "HARMONY" { keyPicker }
             ForEach(sliders) { p in
                 VStack(alignment: .leading, spacing: 2) {
-                    HStack { Text(p.label).font(.caption.bold()); Spacer(); Text(m.device.text(p.id)).font(.caption).monospacedDigit() }
+                    HStack { Text(VE22Names.label(p)).font(.caption.bold()); Spacer(); Text(VE22Names.display(m.device, p)).font(.caption).monospacedDigit() }
                     let r = m.device.range(p.id)
                     Slider(value: Binding(get: { Double(m.device.value(p.id)) }, set: { m.setParameter(p.id, Int($0.rounded())) }),
                            in: Double(r.lowerBound)...Double(max(r.upperBound, r.lowerBound + 1)))
                 }
             }
-            Button("All \(block.capitalized) settings…") { m.page = block }.buttonStyle(.link)
+            Button("More \((VE22Names.blocks[block] ?? block).lowercased()) settings…") { m.page = block }.buttonStyle(.link)
         }
         .padding(16)
     }
