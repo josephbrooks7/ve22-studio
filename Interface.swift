@@ -31,10 +31,14 @@ enum Navigation {
         NavItem(page: "Play", title: "Play", icon: "play.circle.fill"),
         NavItem(page: "Presets", title: "Presets", icon: "square.stack.3d.up.fill"),
         NavItem(page: "Chain", title: "Vocal chain", icon: "square.stack.3d.forward.dottedline"),
-        NavItem(page: "Audio", title: "Audio", icon: "waveform")
+        NavItem(page: "Audio", title: "Audio", icon: "waveform"),
+        NavItem(page: "Settings", title: "Settings", icon: "gearshape.fill")
     ]
 
-    /// Detailed settings, tucked under Advanced.
+    /// Every page inside Settings.
+    static var settingsPages: Set<String> { Set(sections.flatMap { $0.items.map { $0.page } }) }
+
+    /// Detailed pedal settings, shown inside Settings.
     static let sections: [NavSection] = [
         NavSection(title: "Sound", items: [
             NavItem(page: "HARMONY", title: "Harmony", icon: "person.3"),
@@ -109,6 +113,14 @@ struct Dashboard: View {
     }
 
     @ViewBuilder private var content: some View {
+        if Navigation.settingsPages.contains(m.page) {
+            SettingsView(m: m)
+        } else {
+            mainContent
+        }
+    }
+
+    @ViewBuilder private var mainContent: some View {
         switch m.page {
         case "Play": PlayView(m: m)
         case "Pedal":
@@ -133,7 +145,6 @@ struct Dashboard: View {
 
 struct Sidebar: View {
     @ObservedObject var m: Studio
-    @State private var advanced = false
 
     var body: some View {
         ScrollView {
@@ -147,41 +158,29 @@ struct Sidebar: View {
                 VStack(alignment: .leading, spacing: 4) {
                     ForEach(Navigation.primary, id: \.self) { item in row(item, large: true) }
                 }
-                DisclosureGroup(isExpanded: $advanced) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        ForEach(Navigation.sections, id: \.title) { section in
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(section.title.uppercased()).font(.caption2.bold()).foregroundColor(.secondary).padding(.horizontal, 10)
-                                ForEach(section.items.filter { m.appMode == .hardware || !Navigation.hardwareOnly.contains($0.page) }, id: \.self) { item in
-                                    row(item, large: false)
-                                }
-                            }
-                        }
-                    }.padding(.top, 6)
-                } label: {
-                    Text("Advanced").font(.callout.bold()).foregroundColor(.secondary)
-                }
-                .padding(.horizontal, 10)
                 Spacer(minLength: 0)
                 Text("Version \(m.installedVersion)").font(.caption2).foregroundColor(.secondary).padding(.horizontal, 10)
             }
             .padding(.vertical, 16).padding(.horizontal, 6)
         }
         .background(Color(nsColor: .windowBackgroundColor).opacity(0.6))
-        .onAppear { advanced = !Navigation.primary.contains { $0.page == m.page } }
+    }
+
+    private func selected(_ item: NavItem) -> Bool {
+        item.page == m.page || (item.page == "Settings" && Navigation.settingsPages.contains(m.page))
     }
 
     private func row(_ item: NavItem, large: Bool) -> some View {
-        Button(action: { m.page = item.page }) {
+        Button(action: { m.page = item.page == "Settings" ? m.lastSettingsPage : item.page }) {
             HStack(spacing: 10) {
                 Image(systemName: item.icon).font(large ? .title3 : .body).frame(width: 24)
-                    .foregroundColor(m.page == item.page ? .white : (large ? Theme.accent : .secondary))
+                    .foregroundColor(selected(item) ? .white : (large ? Theme.accent : .secondary))
                 Text(item.title).font(large ? .headline : .callout)
                 Spacer()
             }
             .padding(.vertical, large ? 9 : 5).padding(.horizontal, 10)
-            .background(RoundedRectangle(cornerRadius: 10).fill(m.page == item.page ? Theme.accent : Color.clear))
-            .foregroundColor(m.page == item.page ? .white : .primary)
+            .background(RoundedRectangle(cornerRadius: 10).fill(selected(item) ? Theme.accent : Color.clear))
+            .foregroundColor(selected(item) ? .white : .primary)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -193,6 +192,10 @@ struct Header: View {
 
     var body: some View {
         HStack(spacing: 14) {
+            if Navigation.settingsPages.contains(m.page) {
+                Text("Settings").font(.title2.bold()).foregroundColor(.secondary)
+                Image(systemName: "chevron.right").foregroundColor(.secondary)
+            }
             Text(Navigation.title(of: m.page)).font(.title2.bold())
             Spacer()
             Picker("Mode", selection: Binding(get: { m.appMode }, set: { m.setAppMode($0) })) {
@@ -694,5 +697,60 @@ struct ChainSlotRow: View {
         }
         .padding(8)
         .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.3)))
+    }
+}
+
+// MARK: - Settings
+
+/// Every detailed pedal setting, in one place.
+struct SettingsView: View {
+    @ObservedObject var m: Studio
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 20) {
+            list.frame(width: 230)
+            VStack(alignment: .leading, spacing: 16) {
+                detail
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .onAppear { m.lastSettingsPage = m.page }
+        .onChange(of: m.page) { page in if Navigation.settingsPages.contains(page) { m.lastSettingsPage = page } }
+    }
+
+    private var list: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            ForEach(Navigation.sections, id: \.title) { section in
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(section.title.uppercased()).font(.caption2.bold()).foregroundColor(.secondary).padding(.horizontal, 8)
+                    ForEach(section.items.filter { m.appMode == .hardware || !Navigation.hardwareOnly.contains($0.page) }, id: \.self) { item in
+                        Button(action: { m.page = item.page }) {
+                            HStack(spacing: 8) {
+                                Image(systemName: item.icon).frame(width: 20)
+                                Text(item.title)
+                                Spacer()
+                                Image(systemName: "chevron.right").font(.caption2).foregroundColor(.secondary)
+                            }
+                            .padding(.vertical, 6).padding(.horizontal, 8)
+                            .background(RoundedRectangle(cornerRadius: 8).fill(m.page == item.page ? Theme.accent.opacity(0.18) : Color.clear))
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+        .card()
+    }
+
+    @ViewBuilder private var detail: some View {
+        switch m.page {
+        case "Pedal":
+            RenderedPedal(m: m).frame(maxWidth: 820)
+            ControlSurface(m: m)
+        case "Learn Device": LearnView(m: m)
+        case "Updates": UpdatesView(m: m)
+        default: BlockEditor(m: m, block: m.page)
+        }
     }
 }

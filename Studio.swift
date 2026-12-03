@@ -11,6 +11,8 @@ final class Studio: ObservableObject {
     @Published var status = "Disconnected"
     @Published var log: [String] = []
     @Published var page = "Play"
+    /// The Settings page shown last, so Settings reopens where you left it.
+    @Published var lastSettingsPage = "HARMONY"
 
     // MARK: Device model
 
