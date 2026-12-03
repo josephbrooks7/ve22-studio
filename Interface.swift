@@ -535,104 +535,349 @@ struct ChainView: View {
     @ObservedObject var m: Studio
     @State private var query = ""
     @State private var format = "All"
+    @State private var vendor = "All"
+    @State private var selected: Set<String> = []
+    @State private var anchor: String?
+    @State private var showManager = false
+
+    private var vendors: [String] { Array(Set(m.usablePlugins.map { $0.vendor.isEmpty ? "Unknown" : $0.vendor })).sorted { $0.lowercased() < $1.lowercased() } }
 
     private var visible: [VE22Plugin] {
-        m.plugins.filter { p in
+        m.usablePlugins.filter { p in
             (format == "All" || p.format.rawValue == format) &&
+            (vendor == "All" || (p.vendor.isEmpty ? "Unknown" : p.vendor) == vendor) &&
             (query.isEmpty || [p.name, p.vendor, p.category].contains { $0.localizedCaseInsensitiveContains(query) })
         }
     }
 
     var body: some View {
-        HStack(alignment: .top, spacing: 18) {
-            library.frame(width: 360)
-            chainList
+        VStack(alignment: .leading, spacing: 22) {
+            rack
+            library
         }
-        .onAppear { if m.plugins.isEmpty { m.scanPlugins() } }
+        .onAppear {
+            m.fixLayout()
+            if m.plugins.isEmpty { m.scanPlugins() }
+        }
+        .sheet(isPresented: $showManager) { PluginManager(m: m, isPresented: $showManager) }
     }
 
-    private var library: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("Installed plug-ins").font(.headline)
-                Spacer()
-                Button(action: { m.scanPlugins() }) { Label(m.scanning ? "Scanning…" : "Scan", systemImage: "arrow.clockwise") }
-                    .disabled(m.scanning)
-            }
-            TextField("Search name, maker or type", text: $query)
-            Picker("Format", selection: $format) {
-                ForEach(["All", "AU", "VST3"], id: \.self) { Text($0).tag($0) }
-            }.pickerStyle(.segmented).labelsHidden()
-            Text("\(visible.count) shown. Scans /Library/Audio/Plug-Ins (Components and VST3) and the same folders in your user Library, plus AUv3 plug-ins from apps.")
-                .font(.caption2).foregroundColor(.secondary)
-            LazyVStack(alignment: .leading, spacing: 4) {
-                ForEach(visible) { plugin in
-                    PluginRow(m: m, plugin: plugin)
-                }
-            }
-        }
-    }
+    // MARK: Rack
 
-    private var chainList: some View {
-        VStack(alignment: .leading, spacing: 10) {
+    private var rack: some View {
+        VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("Your chain").font(.headline)
+                Text("Vocal chain").font(.title2.bold())
                 Spacer()
                 Button(action: { m.loadChainFile() }) { Label("Open…", systemImage: "folder") }
                 Button(action: { m.saveChainFile() }) { Label("Save…", systemImage: "square.and.arrow.down") }
             }
-            stage("Input", "mic", m.audioRunning ? m.audioStatus : "Start audio on the Audio page to hear the chain")
-            ForEach(m.chain.filter { $0.position == .before }) { ChainSlotRow(m: m, item: $0) }
-            stage(m.audioMode == .pedal ? "VE-22 pedal" : (m.audioMode == .virtual ? "Virtual VE-22" : "VE-22 (off in Direct mode)"),
-                  "slider.horizontal.3", "\(m.device.current) \(m.device.buffer.name)")
-            ForEach(m.chain.filter { $0.position == .after }) { ChainSlotRow(m: m, item: $0) }
-            stage("Output", "headphones", "")
+            ScrollView(.horizontal, showsIndicators: true) {
+                HStack(spacing: 10) {
+                    endPill("Input", "mic.fill")
+                    arrow
+                    ForEach(Array(m.chainLayout.enumerated()), id: \.offset) { index, cell in
+                        RackCell(m: m, index: index, cell: cell)
+                        arrow
+                    }
+                    addSlotButton
+                    arrow
+                    endPill("Output", "headphones")
+                }
+                .padding(.vertical, 10).padding(.horizontal, 4)
+            }
+            Text("Drag plug-ins from your library into a slot. Drag a slot to move it. The VE-22 tile can move too: plug-ins to its left run before the pedal, to its right after it.")
+                .font(.caption).foregroundColor(.secondary)
             if !m.chainStatus.isEmpty { Text(m.chainStatus).font(.caption).foregroundColor(.secondary) }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .card()
     }
 
-    private func stage(_ title: String, _ icon: String, _ detail: String) -> some View {
-        HStack {
-            Image(systemName: icon).frame(width: 20)
-            Text(title).bold()
-            Text(detail).font(.caption).foregroundColor(.secondary).lineLimit(1)
-            Spacer()
+    private var arrow: some View {
+        Image(systemName: "chevron.right").font(.caption.bold()).foregroundColor(.secondary)
+    }
+
+    private func endPill(_ title: String, _ icon: String) -> some View {
+        VStack(spacing: 6) {
+            Image(systemName: icon).font(.title3)
+            Text(title).font(.caption.bold())
         }
-        .padding(8)
-        .background(Color.accentColor.opacity(0.12))
-        .cornerRadius(8)
+        .foregroundColor(.secondary)
+        .frame(width: 64, height: 128)
+    }
+
+    private var addSlotButton: some View {
+        Button(action: { m.addSlot() }) {
+            Image(systemName: "plus").font(.system(size: 14, weight: .bold)).foregroundColor(.white)
+                .frame(width: 32, height: 32)
+                .background(Circle().fill(Color.black.opacity(0.85)))
+        }
+        .buttonStyle(.plain)
+        .help("Add another plug-in slot")
+        .onDrop(of: [UTType.plainText], isTargeted: nil) { RackDrop.handle($0, m: m, at: m.chainLayout.count) }
+    }
+
+    // MARK: Library
+
+    private var library: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                Text("Plug-in library").font(.title3.bold())
+                Text("\(m.usablePlugins.count)").font(.caption).foregroundColor(.secondary)
+                Spacer()
+                if !selected.isEmpty {
+                    Button("Add \(selected.count) to chain") { m.addPlugins(ordered(selected)); selected = [] }
+                }
+                Button(action: { m.scanPlugins() }) { Label(m.scanning ? "Scanning…" : "Scan", systemImage: "arrow.clockwise") }
+                    .disabled(m.scanning)
+                Button("Plug-In Manager…") { showManager = true }
+            }
+            HStack(alignment: .top, spacing: 12) {
+                vendorList.frame(width: 190)
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        TextField("Search plug-ins", text: $query).textFieldStyle(.roundedBorder)
+                        Picker("Format", selection: $format) {
+                            ForEach(["All", "AU", "VST3"], id: \.self) { Text($0).tag($0) }
+                        }
+                        .pickerStyle(.segmented).labelsHidden().frame(width: 180)
+                    }
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 240), spacing: 6)], spacing: 6) {
+                        ForEach(visible) { p in row(p) }
+                    }
+                    Text("Double-click to add. ⌘-click or ⇧-click to pick several, then drag them into the chain together.")
+                        .font(.caption2).foregroundColor(.secondary)
+                }
+            }
+        }
+        .card()
+    }
+
+    private var vendorList: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            vendorRow("All", title: "Show All", icon: "tray.full")
+            Text("Manufacturer").font(.caption.bold()).foregroundColor(.secondary).padding(.top, 8).padding(.leading, 6)
+            ForEach(vendors, id: \.self) { v in vendorRow(v, title: v, icon: "list.bullet") }
+        }
+    }
+
+    private func vendorRow(_ v: String, title: String, icon: String) -> some View {
+        Button(action: { vendor = v }) {
+            HStack(spacing: 6) {
+                Image(systemName: icon).frame(width: 16)
+                Text(title).lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            .padding(.vertical, 4).padding(.horizontal, 6)
+            .background(RoundedRectangle(cornerRadius: 6).fill(vendor == v ? Color.accentColor : Color.clear))
+            .foregroundColor(vendor == v ? .white : .primary)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func row(_ p: VE22Plugin) -> some View {
+        let on = selected.contains(p.id)
+        return HStack(spacing: 8) {
+            Text(p.format.rawValue).font(.caption2.bold()).padding(.horizontal, 4).padding(.vertical, 1)
+                .background(p.format == .au ? Color.blue.opacity(0.25) : Color.purple.opacity(0.25)).cornerRadius(3)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(p.name).lineLimit(1)
+                Text([p.vendor, p.category].filter { !$0.isEmpty }.joined(separator: " • ")).font(.caption2).foregroundColor(on ? .white.opacity(0.8) : .secondary).lineLimit(1)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(7)
+        .background(RoundedRectangle(cornerRadius: 8).fill(on ? Color.accentColor : Color.secondary.opacity(0.08)))
+        .foregroundColor(on ? .white : .primary)
+        .contentShape(Rectangle())
+        .onTapGesture(count: 2) { m.addPlugins([p.id]) }
+        .onTapGesture { click(p) }
+        .onDrag {
+            let ids = selected.contains(p.id) ? ordered(selected) : [p.id]
+            return NSItemProvider(object: ("plugins:" + ids.joined(separator: "\n")) as NSString)
+        }
+    }
+
+    private func ordered(_ ids: Set<String>) -> [String] { visible.map { $0.id }.filter { ids.contains($0) } }
+
+    private func click(_ p: VE22Plugin) {
+        let flags = NSEvent.modifierFlags
+        if flags.contains(.command) {
+            if selected.contains(p.id) { selected.remove(p.id) } else { selected.insert(p.id) }
+            anchor = p.id
+        } else if flags.contains(.shift), let a = anchor, let i = visible.firstIndex(where: { $0.id == a }),
+                  let j = visible.firstIndex(where: { $0.id == p.id }) {
+            selected = Set(visible[min(i, j)...max(i, j)].map { $0.id })
+        } else {
+            selected = selected == [p.id] ? [] : [p.id]
+            anchor = p.id
+        }
     }
 }
 
-struct PluginRow: View {
-    @ObservedObject var m: Studio
-    let plugin: VE22Plugin
-
-    var body: some View {
-        HStack(alignment: .top) {
-            Text(plugin.format.rawValue).font(.caption2.bold()).padding(.horizontal, 4).padding(.vertical, 1)
-                .background(plugin.format == .au ? Color.blue.opacity(0.2) : Color.purple.opacity(0.2)).cornerRadius(3)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(plugin.name).lineLimit(1)
-                Text([plugin.vendor, plugin.category, plugin.version].filter { !$0.isEmpty }.joined(separator: " • "))
-                    .font(.caption2).foregroundColor(.secondary).lineLimit(1)
-            }
-            Spacer()
-            if plugin.hostable {
-                Menu("Add") {
-                    Button("Before the VE-22") { m.addToChain(plugin, .before) }
-                    Button("After the VE-22") { m.addToChain(plugin, .after) }
+/// Drops onto a rack slot: plug-ins from the library, or another slot being moved.
+enum RackDrop {
+    static func handle(_ providers: [NSItemProvider], m: Studio, at index: Int) -> Bool {
+        guard let provider = providers.first else { return false }
+        _ = provider.loadObject(ofClass: NSString.self) { object, _ in
+            guard let text = object as? String else { return }
+            DispatchQueue.main.async {
+                if text.hasPrefix("cell:"), let from = Int(text.dropFirst(5)) {
+                    m.moveCell(from: from, to: index)
+                } else if text.hasPrefix("plugins:") {
+                    m.dropPlugins(text.dropFirst(8).components(separatedBy: "\n"), at: index)
                 }
-                .frame(width: 70)
-            } else {
-                Text("Hosting soon").font(.caption2).foregroundColor(.secondary)
-                    .help("VST3 plug-ins are found and listed. Running them in the chain comes in the next update; use the AU version of the same plug-in for now.")
             }
         }
-        .padding(6)
-        .background(Color.secondary.opacity(0.06))
-        .cornerRadius(6)
+        return true
+    }
+}
+
+/// One rounded-square slot in the chain rack.
+struct RackCell: View {
+    @ObservedObject var m: Studio
+    let index: Int
+    let cell: String
+    @State private var targeted = false
+
+    private var item: VE22ChainItem? { m.chain.first { $0.id.uuidString == cell } }
+
+    var body: some View {
+        content
+            .frame(width: 128, height: 128)
+            .overlay(RoundedRectangle(cornerRadius: 22).stroke(Theme.glow, lineWidth: targeted ? 3 : 0))
+            .onDrop(of: [UTType.plainText], isTargeted: $targeted) { RackDrop.handle($0, m: m, at: index) }
+    }
+
+    @ViewBuilder private var content: some View {
+        if cell == Studio.pedalCell {
+            pedal.onDrag { NSItemProvider(object: "cell:\(index)" as NSString) }
+        } else if let item = item {
+            plugin(item).onDrag { NSItemProvider(object: "cell:\(index)" as NSString) }
+        } else {
+            empty
+        }
+    }
+
+    private var empty: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 22).fill(Color.secondary.opacity(0.06))
+            RoundedRectangle(cornerRadius: 22).stroke(Color.secondary.opacity(0.4), style: StrokeStyle(lineWidth: 2, dash: [7, 5]))
+            VStack(spacing: 6) {
+                Image(systemName: "plus").font(.title2)
+                Text("Drop a plug-in").font(.caption)
+            }
+            .foregroundColor(.secondary)
+        }
+        .contextMenu { Button("Remove slot") { m.removeSlot(index) } }
+    }
+
+    private var pedal: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 22).fill(LinearGradient(colors: [Theme.accent, Theme.accent.opacity(0.7)], startPoint: .top, endPoint: .bottom))
+            VStack(spacing: 4) {
+                Text("VE-22").font(.system(size: 24, weight: .black)).italic()
+                Text(m.audioMode == .pedal ? "Pedal" : (m.audioMode == .virtual ? "Virtual" : "Off (dry)")).font(.caption.bold())
+                Text(m.device.buffer.name).font(.caption2).lineLimit(1).opacity(0.85)
+            }
+            .foregroundColor(.white)
+            .padding(8)
+        }
+        .help("The VE-22. Drag it to choose which plug-ins run before and after it.")
+    }
+
+    private func plugin(_ item: VE22ChainItem) -> some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 22).fill(LinearGradient(colors: [Color(white: 0.24), Color(white: 0.12)], startPoint: .top, endPoint: .bottom))
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text(item.plugin.format.rawValue).font(.system(size: 9, weight: .heavy)).foregroundColor(.white.opacity(0.6))
+                    Spacer()
+                    Button(action: { m.setBypass(item.id, !item.bypassed) }) {
+                        Image(systemName: "power").font(.caption.bold()).foregroundColor(item.bypassed ? .gray : Theme.glow)
+                    }
+                    .buttonStyle(.plain).help(item.bypassed ? "Turn on" : "Bypass")
+                }
+                Spacer(minLength: 0)
+                Text(item.plugin.name).font(.system(size: 13, weight: .bold)).foregroundColor(.white).lineLimit(2)
+                Text(item.plugin.hostable ? item.plugin.vendor : "Listed only for now").font(.caption2).foregroundColor(.white.opacity(0.6)).lineLimit(1)
+                HStack {
+                    Button("Edit") { m.openPlugin(item.id) }.buttonStyle(.plain).font(.caption.bold()).foregroundColor(Theme.glow)
+                    Spacer()
+                    Button(action: { m.clearCell(index) }) { Image(systemName: "xmark").font(.caption.bold()).foregroundColor(.white.opacity(0.7)) }
+                        .buttonStyle(.plain).help("Remove from the chain")
+                }
+            }
+            .padding(12)
+            .opacity(item.bypassed ? 0.5 : 1)
+        }
+    }
+}
+
+/// Every scanned plug-in in one table, like a DAW's plug-in manager. Switch one
+/// off to hide it from the library.
+struct PluginManager: View {
+    @ObservedObject var m: Studio
+    @Binding var isPresented: Bool
+    @State private var query = ""
+    @State private var vendor = "All"
+
+    private var rows: [VE22Plugin] {
+        m.plugins.filter { p in
+            (vendor == "All" || (p.vendor.isEmpty ? "Unknown" : p.vendor) == vendor) &&
+            (query.isEmpty || [p.name, p.vendor, p.category].contains { $0.localizedCaseInsensitiveContains(query) })
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Button(action: { m.scanPlugins() }) { Label(m.scanning ? "Scanning…" : "Rescan", systemImage: "arrow.clockwise") }.disabled(m.scanning)
+                Button("Use all") { for p in m.plugins { m.setPluginUse(p.id, true) } }
+                Spacer()
+                TextField("Search plug-ins", text: $query).textFieldStyle(.roundedBorder).frame(width: 260)
+            }
+            .padding(12)
+            HStack(spacing: 0) {
+                List {
+                    vendorButton("All", "Show All")
+                    Section(header: Text("Manufacturer")) {
+                        ForEach(Array(Set(m.plugins.map { $0.vendor.isEmpty ? "Unknown" : $0.vendor })).sorted(), id: \.self) { v in vendorButton(v, v) }
+                    }
+                }
+                .frame(width: 210)
+                table
+            }
+            HStack {
+                Text("\(m.plugins.count) plug-ins • \(m.usablePlugins.count) in use").font(.caption).foregroundColor(.secondary)
+                Spacer()
+                Button("Done") { isPresented = false }.keyboardShortcut(.defaultAction)
+            }
+            .padding(12)
+        }
+        .frame(width: 980, height: 620)
+    }
+
+    private func vendorButton(_ v: String, _ title: String) -> some View {
+        Button(action: { vendor = v }) {
+            Text(title).foregroundColor(vendor == v ? .accentColor : .primary).frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var table: some View {
+        Table(rows) {
+            TableColumn("Name", value: \.name)
+            TableColumn("Type", value: \.category)
+            TableColumn("Manufacturer", value: \.vendor)
+            TableColumn("Version", value: \.version)
+            TableColumn("Format") { p in Text(p.format.rawValue) }
+            TableColumn("Compatibility") { p in Text(p.hostable ? "Runs in chain" : "Listed (hosting later)").foregroundColor(p.hostable ? .primary : .secondary) }
+            TableColumn("Use") { p in
+                Toggle("", isOn: Binding(get: { !m.pluginsOff.contains(p.id) }, set: { m.setPluginUse(p.id, $0) })).labelsHidden()
+            }
+        }
     }
 }
 

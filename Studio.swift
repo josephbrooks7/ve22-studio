@@ -286,7 +286,7 @@ final class Studio: ObservableObject {
     @Published var running = false
     @Published var checks = 0
     @Published var replies = 0
-    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.17.0"
+    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.18.0"
     let updateURL = "https://github.com/josephbrooks7/ve22-studio/releases/latest/download/manifest.json"
     @Published var updateStatus = "No release feed configured"
     private var connectionMonitor: AnyCancellable?
@@ -711,7 +711,121 @@ final class Studio: ObservableObject {
 
     // MARK: Plug-ins and vocal chain
 
-    @Published var plugins: [VE22Plugin] = []
+    @Published var plugins: [VE22Plugin] = {
+        let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Documents/VE22 Studio/plugins.json")
+        return (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode([VE22Plugin].self, from: $0) } ?? []
+    }()
+    /// Plug-ins switched off in the Plug-In Manager.
+    @Published var pluginsOff: Set<String> = Set(UserDefaults.standard.stringArray(forKey: "VE22PluginsOff") ?? [])
+    /// The chain rack: a plug-in's chain id, "" for an empty slot, or the VE-22 itself.
+    @Published var chainLayout: [String] = UserDefaults.standard.stringArray(forKey: "VE22ChainLayout") ?? []
+    static let pedalCell = "VE22"
+
+    /// Plug-ins switched on in the Plug-In Manager, for the library.
+    var usablePlugins: [VE22Plugin] { plugins.filter { !pluginsOff.contains($0.id) } }
+
+    func setPluginUse(_ id: String, _ use: Bool) {
+        if use { pluginsOff.remove(id) } else { pluginsOff.insert(id) }
+        UserDefaults.standard.set(Array(pluginsOff), forKey: "VE22PluginsOff")
+    }
+
+    /// Makes the rack match the chain: every plug-in once, the VE-22 once, at least three plug-in slots.
+    func fixLayout() {
+        let ids = Set(chain.map { $0.id.uuidString })
+        var seen = Set<String>()
+        var cells = chainLayout.filter { c in
+            guard c.isEmpty || c == Self.pedalCell || ids.contains(c) else { return false }
+            return c.isEmpty || seen.insert(c).inserted
+        }
+        if !cells.contains(Self.pedalCell) {
+            let before = Set(chain.filter { $0.position == .before }.map { $0.id.uuidString })
+            let last = cells.lastIndex { before.contains($0) }
+            cells.insert(Self.pedalCell, at: (last ?? -1) + 1)
+        }
+        for item in chain where !cells.contains(item.id.uuidString) {
+            if item.position == .before { cells.insert(item.id.uuidString, at: cells.firstIndex(of: Self.pedalCell) ?? 0) }
+            else { cells.append(item.id.uuidString) }
+        }
+        while cells.filter({ $0 != Self.pedalCell }).count < 3 {
+            cells.insert("", at: cells.firstIndex(of: Self.pedalCell) ?? cells.count)
+        }
+        if cells != chainLayout {
+            chainLayout = cells
+            UserDefaults.standard.set(cells, forKey: "VE22ChainLayout")
+        }
+    }
+
+    /// Rebuilds the chain from the rack: plug-ins left of the VE-22 run before it.
+    func applyLayout(_ cells: [String]) {
+        let pedal = cells.firstIndex(of: Self.pedalCell) ?? cells.count
+        var items: [VE22ChainItem] = []
+        for (i, c) in cells.enumerated() {
+            guard var item = chain.first(where: { $0.id.uuidString == c }) else { continue }
+            item.position = i < pedal ? .before : .after
+            items.append(item)
+        }
+        chainLayout = cells
+        UserDefaults.standard.set(cells, forKey: "VE22ChainLayout")
+        let changed = items != chain
+        chain = items
+        if changed { chainChanged() } else { persistChain() }
+    }
+
+    /// Puts plug-ins into the rack at a slot: an empty slot is filled, otherwise they go in front of it.
+    func dropPlugins(_ ids: [String], at index: Int) {
+        let found = ids.compactMap { id in plugins.first { $0.id == id } }
+        guard !found.isEmpty else { return }
+        var cells = chainLayout
+        var i = min(max(0, index), cells.count)
+        for plugin in found {
+            let item = VE22ChainItem(plugin: plugin, position: .before)
+            chain.append(item)
+            if i < cells.count && cells[i].isEmpty { cells[i] = item.id.uuidString } else { cells.insert(item.id.uuidString, at: i) }
+            i += 1
+        }
+        applyLayout(cells)
+        chainStatus = found.count == 1 ? "Added \(found[0].name)." : "Added \(found.count) plug-ins."
+    }
+
+    /// Adds plug-ins in the first empty slots.
+    func addPlugins(_ ids: [String]) {
+        fixLayout()
+        let cells = chainLayout
+        let pedal = cells.firstIndex(of: Self.pedalCell) ?? cells.count
+        let first = cells.indices.first { cells[$0].isEmpty && $0 < pedal } ?? cells.indices.first { cells[$0].isEmpty }
+        dropPlugins(ids, at: first ?? cells.count)
+    }
+
+    /// Drags a slot: onto an empty slot it swaps, onto a plug-in it moves there.
+    func moveCell(from: Int, to: Int) {
+        var cells = chainLayout
+        guard cells.indices.contains(from), from != to else { return }
+        if cells.indices.contains(to) && cells[to].isEmpty {
+            cells.swapAt(from, to)
+        } else {
+            let c = cells.remove(at: from)
+            cells.insert(c, at: min(to, cells.count))
+        }
+        applyLayout(cells)
+    }
+
+    func clearCell(_ index: Int) {
+        var cells = chainLayout
+        guard cells.indices.contains(index) else { return }
+        if let id = UUID(uuidString: cells[index]) { PluginWindows.open[id]?.close(); PluginWindows.open[id] = nil }
+        cells[index] = ""
+        applyLayout(cells)
+    }
+
+    func addSlot() { applyLayout(chainLayout + [""]) }
+
+    func removeSlot(_ index: Int) {
+        guard chainLayout.indices.contains(index), chainLayout[index].isEmpty,
+              chainLayout.filter({ $0 != Self.pedalCell }).count > 1 else { return }
+        var cells = chainLayout
+        cells.remove(at: index)
+        applyLayout(cells)
+    }
     @Published var scanning = false
     @Published var chain: [VE22ChainItem] = {
         let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Documents/VE22 Studio/chain.json")
@@ -728,10 +842,12 @@ final class Studio: ObservableObject {
         DispatchQueue.global(qos: .userInitiated).async {
             let found = AUScanner.scan() + VST3Scanner.scan()
             DispatchQueue.main.async {
-                self.plugins = found
+                let added = found.filter { p in !self.plugins.contains { $0.id == p.id } }.count
+                self.plugins = found.sorted { ($0.vendor.lowercased(), $0.name.lowercased()) < ($1.vendor.lowercased(), $1.name.lowercased()) }
                 self.scanning = false
+                try? JSONEncoder().encode(self.plugins).write(to: self.folder.appendingPathComponent("plugins.json"), options: .atomic)
                 let au = found.filter { $0.format == .au }.count
-                self.chainStatus = "Found \(au) Audio Unit and \(found.count - au) VST3 plug-in(s)."
+                self.chainStatus = "Library: \(au) Audio Unit and \(found.count - au) VST3 plug-ins" + (added > 0 ? " (\(added) new)." : ".")
             }
         }
     }
@@ -809,6 +925,8 @@ final class Studio: ObservableObject {
               let data = try? Data(contentsOf: url), let file = try? JSONDecoder().decode(VE22ChainFile.self, from: data) else { return }
         PluginWindows.closeAll()
         chain = file.items
+        chainLayout = []
+        fixLayout()
         chainStatus = "Loaded \(file.name)."
         chainChanged()
     }
