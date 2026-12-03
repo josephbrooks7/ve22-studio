@@ -10,7 +10,7 @@ final class Studio: ObservableObject {
     static let shared = Studio()
     @Published var status = "Disconnected"
     @Published var log: [String] = []
-    @Published var page = "Presets"
+    @Published var page = "Play"
 
     // MARK: Device model
 
@@ -229,7 +229,7 @@ final class Studio: ObservableObject {
     @Published var running = false
     @Published var checks = 0
     @Published var replies = 0
-    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.12.0"
+    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.13.0"
     let updateURL = "https://github.com/josephbrooks7/ve22-studio/releases/latest/download/manifest.json"
     @Published var updateStatus = "No release feed configured"
     private var connectionMonitor: AnyCancellable?
@@ -1300,11 +1300,18 @@ struct Pedal: View {
 struct KnobHotspot: View {
     @ObservedObject var m: Studio
     let knob: VE22Knob
+    var outlined = true
     @State private var steps = 0
+
+    init(m: Studio, knob: VE22Knob, outlined: Bool = true) {
+        self.m = m
+        self.knob = knob
+        self.outlined = outlined
+    }
 
     var body: some View {
         Circle().fill(Color.white.opacity(0.001))
-            .overlay(Circle().strokeBorder(Color.cyan.opacity(0.35), lineWidth: 2))
+            .overlay(Circle().strokeBorder(Color.cyan.opacity(outlined ? 0.35 : 0), lineWidth: 2))
             .contentShape(Circle())
             .onTapGesture(count: 2) { m.press(.doublePush(knob)) }
             .onTapGesture { m.press(.push(knob)) }
@@ -1324,12 +1331,19 @@ struct KnobHotspot: View {
 /// Reports how long the control was held when it is released.
 struct PressHotspot: View {
     let help: String
+    var outlined = true
     let released: (Double) -> Void
     @State private var downAt: Date?
 
+    init(help: String, outlined: Bool = true, released: @escaping (Double) -> Void) {
+        self.help = help
+        self.outlined = outlined
+        self.released = released
+    }
+
     var body: some View {
         Circle().fill(Color.white.opacity(0.001))
-            .overlay(Circle().strokeBorder(Color.cyan.opacity(0.35), lineWidth: 2))
+            .overlay(Circle().strokeBorder(Color.cyan.opacity(outlined ? 0.35 : 0), lineWidth: 2))
             .contentShape(Circle())
             .gesture(DragGesture(minimumDistance: 0)
                 .onChanged { _ in if downAt == nil { downAt = Date() } }
@@ -1346,6 +1360,12 @@ struct FootswitchHotspot: View {
     let footswitch: VE22Footswitch
     let lit: Bool
     @State private var downAt: Date?
+
+    init(m: Studio, footswitch: VE22Footswitch, lit: Bool) {
+        self.m = m
+        self.footswitch = footswitch
+        self.lit = lit
+    }
 
     var body: some View {
         Circle().strokeBorder(lit ? Color.cyan : Color.clear, lineWidth: 5)

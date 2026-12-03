@@ -26,14 +26,17 @@ struct NavSection {
 }
 
 enum Navigation {
+    /// The main places, always visible.
+    static let primary: [NavItem] = [
+        NavItem(page: "Play", title: "Play", icon: "play.circle.fill"),
+        NavItem(page: "Presets", title: "Presets", icon: "square.stack.3d.up.fill"),
+        NavItem(page: "Chain", title: "Vocal chain", icon: "square.stack.3d.forward.dottedline"),
+        NavItem(page: "Audio", title: "Audio", icon: "waveform")
+    ]
+
+    /// Detailed settings, tucked under Advanced.
     static let sections: [NavSection] = [
-        NavSection(title: "Perform", items: [
-            NavItem(page: "Pedal", title: "Pedal", icon: "slider.horizontal.3"),
-            NavItem(page: "Presets", title: "Presets", icon: "square.stack.3d.up"),
-            NavItem(page: "Audio", title: "Audio", icon: "waveform"),
-            NavItem(page: "Chain", title: "Vocal chain", icon: "square.stack.3d.forward.dottedline")
-        ]),
-        NavSection(title: "Edit sound", items: [
+        NavSection(title: "Sound", items: [
             NavItem(page: "HARMONY", title: "Harmony", icon: "person.3"),
             NavItem(page: "EFFECT", title: "Effect", icon: "wand.and.stars"),
             NavItem(page: "ECHO", title: "Echo", icon: "dot.radiowaves.right"),
@@ -42,6 +45,7 @@ enum Navigation {
             NavItem(page: "MIC", title: "Mic input", icon: "mic")
         ]),
         NavSection(title: "Pedals & controls", items: [
+            NavItem(page: "Pedal", title: "Pedal controls", icon: "slider.horizontal.3"),
             NavItem(page: "MEMORY PEDAL", title: "Memory mode pedal", icon: "switch.2"),
             NavItem(page: "MANUAL PEDAL", title: "Manual mode pedals", icon: "switch.2"),
             NavItem(page: "CTL 1,2/EXP", title: "CTL 1, 2 & EXP", icon: "gamecontroller"),
@@ -65,7 +69,7 @@ enum Navigation {
     static let hardwareOnly: Set<String> = ["Learn Device", "USB"]
 
     static func title(of page: String) -> String {
-        sections.flatMap { $0.items }.first { $0.page == page }?.title ?? page
+        (primary + sections.flatMap { $0.items }).first { $0.page == page }?.title ?? page
     }
 }
 
@@ -92,7 +96,7 @@ struct Dashboard: View {
         }
         .frame(minWidth: 1040, minHeight: 720)
         .onAppear {
-            if m.page == "Memories" { m.page = "Presets" }
+            if m.page == "Memories" { m.page = "Play" }
             m.startConnectionMonitor()
             m.checkUpdate()
             m.shareOnLaunch()
@@ -106,6 +110,7 @@ struct Dashboard: View {
 
     @ViewBuilder private var content: some View {
         switch m.page {
+        case "Play": PlayView(m: m)
         case "Pedal":
             if m.appMode == .software {
                 HStack {
@@ -114,7 +119,7 @@ struct Dashboard: View {
                         .font(.callout)
                 }
             }
-            Pedal(m: m).frame(maxWidth: 820)
+            RenderedPedal(m: m).frame(maxWidth: 900)
             ControlSurface(m: m)
         case "Presets", "Memories": PresetsView(m: m)
         case "Audio": AudioView(m: m)
@@ -128,40 +133,58 @@ struct Dashboard: View {
 
 struct Sidebar: View {
     @ObservedObject var m: Studio
+    @State private var advanced = false
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("VE-22 Studio").font(.title3.bold())
-                    Text("Version \(m.installedVersion)").font(.caption).foregroundColor(.secondary)
-                    Text(m.appMode == .hardware ? "Hardware mode • VE-22 pedal" : "Software mode • Virtual VE-22")
-                        .font(.caption2.bold()).foregroundColor(m.appMode == .hardware ? .orange : .accentColor)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("VE-22 Studio").font(.title2.bold())
+                    Text(m.appMode == .hardware ? "Hardware • VE-22 pedal" : "Software • Virtual VE-22")
+                        .font(.caption.bold()).foregroundColor(m.appMode == .hardware ? .orange : Theme.accent)
                 }
                 .padding(.horizontal, 10)
-                ForEach(Navigation.sections, id: \.title) { section in
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(section.title.uppercased()).font(.caption2.bold()).foregroundColor(.secondary).padding(.horizontal, 10)
-                        ForEach(section.items.filter { m.appMode == .hardware || !Navigation.hardwareOnly.contains($0.page) }, id: \.self) { item in
-                            Button(action: { m.page = item.page }) {
-                                HStack(spacing: 8) {
-                                    Image(systemName: item.icon).frame(width: 18)
-                                    Text(item.title)
-                                    Spacer()
-                                }
-                                .padding(.vertical, 6).padding(.horizontal, 10)
-                                .background(m.page == item.page ? Color.accentColor.opacity(0.22) : Color.clear)
-                                .cornerRadius(6)
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(Navigation.primary, id: \.self) { item in row(item, large: true) }
                 }
+                DisclosureGroup(isExpanded: $advanced) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        ForEach(Navigation.sections, id: \.title) { section in
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(section.title.uppercased()).font(.caption2.bold()).foregroundColor(.secondary).padding(.horizontal, 10)
+                                ForEach(section.items.filter { m.appMode == .hardware || !Navigation.hardwareOnly.contains($0.page) }, id: \.self) { item in
+                                    row(item, large: false)
+                                }
+                            }
+                        }
+                    }.padding(.top, 6)
+                } label: {
+                    Text("Advanced").font(.callout.bold()).foregroundColor(.secondary)
+                }
+                .padding(.horizontal, 10)
+                Spacer(minLength: 0)
+                Text("Version \(m.installedVersion)").font(.caption2).foregroundColor(.secondary).padding(.horizontal, 10)
             }
-            .padding(.vertical, 14).padding(.horizontal, 6)
+            .padding(.vertical, 16).padding(.horizontal, 6)
         }
-        .background(Color.secondary.opacity(0.06))
+        .background(Color(nsColor: .windowBackgroundColor).opacity(0.6))
+        .onAppear { advanced = !Navigation.primary.contains { $0.page == m.page } }
+    }
+
+    private func row(_ item: NavItem, large: Bool) -> some View {
+        Button(action: { m.page = item.page }) {
+            HStack(spacing: 10) {
+                Image(systemName: item.icon).font(large ? .title3 : .body).frame(width: 24)
+                    .foregroundColor(m.page == item.page ? .white : (large ? Theme.accent : .secondary))
+                Text(item.title).font(large ? .headline : .callout)
+                Spacer()
+            }
+            .padding(.vertical, large ? 9 : 5).padding(.horizontal, 10)
+            .background(RoundedRectangle(cornerRadius: 10).fill(m.page == item.page ? Theme.accent : Color.clear))
+            .foregroundColor(m.page == item.page ? .white : .primary)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 }
 
@@ -169,38 +192,20 @@ struct Header: View {
     @ObservedObject var m: Studio
 
     var body: some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(Navigation.title(of: m.page)).font(.title2.bold())
-                HStack(spacing: 6) {
-                    Text(m.device.current).font(.system(.caption, design: .monospaced)).padding(.horizontal, 5).padding(.vertical, 1)
-                        .background(Color.accentColor.opacity(0.2)).cornerRadius(4)
-                    Text(m.device.buffer.name).font(.caption)
-                    if m.device.edited { Text("Edited").font(.caption2.bold()).foregroundColor(.orange) }
-                }
-            }
+        HStack(spacing: 14) {
+            Text(Navigation.title(of: m.page)).font(.title2.bold())
             Spacer()
             Picker("Mode", selection: Binding(get: { m.appMode }, set: { m.setAppMode($0) })) {
                 ForEach(AppMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
             }
-            .pickerStyle(.segmented).labelsHidden().frame(width: 190)
+            .pickerStyle(.segmented).labelsHidden().frame(width: 200)
             .help("Hardware: use your VE-22. Software: the virtual VE-22 runs on this Mac, no pedal needed.")
-            Button(action: { m.toggleAudio() }) {
-                Label(m.audioRunning ? "Audio on" : "Audio off", systemImage: m.audioRunning ? "speaker.wave.2.fill" : "speaker.slash")
-            }
-            .foregroundColor(m.audioRunning ? .green : .primary)
-            .help(m.audioRunning ? m.audioStatus : "Start audio with the devices chosen on the Audio page")
-            Button(action: { m.importPanel() }) { Label("Import", systemImage: "square.and.arrow.down") }
-            Button(action: { m.exportPreset() }) { Label("Export", systemImage: "square.and.arrow.up") }
-            Button(action: { m.page = "Presets"; m.presetAction = .save }) { Label("Save", systemImage: "tray.and.arrow.down") }
             if m.appMode == .hardware {
-                HStack(spacing: 5) {
-                    Circle().fill(m.status.contains("verified") || m.status.contains("connected") ? Color.green : Color.secondary).frame(width: 8, height: 8)
-                    Text(m.status).font(.caption).lineLimit(1).frame(maxWidth: 170, alignment: .leading)
-                }
+                Circle().fill(m.status.contains("verified") || m.status.contains("connected") ? Color.green : Color.secondary)
+                    .frame(width: 9, height: 9).help(m.status)
             }
         }
-        .padding(.horizontal, 20).padding(.vertical, 12)
+        .padding(.horizontal, 22).padding(.vertical, 12)
     }
 }
 
