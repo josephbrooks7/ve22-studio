@@ -45,6 +45,7 @@ jobs:
         # Preview builds of claude/* branches. Marked pre-release and not
         # latest, so the in-app updater ignores them.
         if: startsWith(github.ref, 'refs/heads/claude/')
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
