@@ -40,3 +40,23 @@ The Harmony, Effect, Echo, Dynamics, Memory Setting and System editors use docum
 The public BOSS manuals describe the controls and USB audio setup, but do not provide the MIDI message or address for reading active memory. Learn Device can capture incoming USB MIDI passively while the operator changes the memory on the pedal. Record the visible slot transitions in both directions. The resulting packets are observations, and only a repeatable message that maps to the visible slots can establish an active-memory read. A silent capture does not establish that active memory is unreadable.
 
 Official Parameter Guide: https://static.roland.com/assets/media/pdf/VE-22_parameter_eng01_W.pdf
+
+## v0.6 automatic learning (read-only)
+
+With the owner's approval, the "no speculative probes" rule above is relaxed for **read requests only**. **Learn automatically** on the Learn Device page:
+
+1. **Finds the Model ID.** It sends Roland Data Requests (RQ1, command 11h) for 1 byte, using Model ID candidates derived from the identity reply's family code (08 05). It tries the reported device ID, 10h, 00h and 7Fh, at addresses 00/10/20/60 00 00 00. It stops at the first valid Data Set (DT1) reply, with Roland checksum and Model ID verified. Requests that went unanswered, plus any `TX F0 41 …` request in `discovery-history.txt`, are kept in `probe-ledger.json` and never sent again.
+2. **Finds the regions.** It requests 128 bytes at each `tt 00 00 00` from 00 to 7E.
+3. **Reads the regions.** It reads each answering region in 16,384-byte blocks (`tt ss 00 00`) and stops a region after 16 empty blocks.
+4. **Works out the layout.** It finds the factory memory names (sound list U01–U50) in the data, then takes the distance between memories and the U and P bank addresses from where those names appear. The ↑ and ↓ character codes come from factory names that contain them. Comparing factory memories whose type is known gives the byte offsets of HARMONY, EFFECT and ECHO TYPE.
+
+Safety: only RQ1 is ever sent. `VE22SysEx.isReadRequest` checks every message in Swift, and `ve_send_read` in MIDI.c rejects anything that isn't a well-formed RQ1 with a valid checksum. There are no writes, no editor-mode commands, and no resets.
+
+Results go to `~/Documents/VE22 Studio/`:
+- `pedal-map.json`: the Model ID, regions, layout, names and mapped settings.
+- `pedal-dump.json`: every byte read, by address.
+- `probe-ledger.json`: every request tried.
+
+"Apply names and settings to Memories" copies the names and mapped settings into the app.
+
+The learner is tested in CI against a simulated pedal with a hidden Model ID and memory layout.

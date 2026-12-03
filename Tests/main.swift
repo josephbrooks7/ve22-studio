@@ -273,5 +273,127 @@ expect(measured.summary.contains("Delay 350"), "measurement summary: \(measured.
 let silent = VE22Measurement.analyze(.reference, recording: [Float](repeating: 0, count: 1000), sampleRate: rate, reference: nil, parameter: nil, setting: "")
 expect(silent.failed, "silence is reported as no signal")
 
+
+// MARK: Automatic learning (simulated pedal)
+
+struct SimulatedPedal {
+    let device: UInt8 = 0x10
+    let model: [UInt8] = [0, 0, 0, 0x08]
+    var memory: [Int: UInt8] = [:]
+    var keys: [Int] = []
+    var requests = 0
+
+    init() {
+        var mem: [Int: UInt8] = [:]
+        var seed: UInt32 = 99
+        func random(_ n: Int) -> UInt8 { seed = seed &* 1103515245 &+ 12345; return UInt8(Int(seed >> 16) % n) }
+        func put(_ top: UInt8, _ slot: Int, _ name: String, harmony: Int?, effect: Int?, echo: Int?) {
+            let base = VE22SysEx.linear([top, UInt8(slot - 1), 0, 0])
+            var bytes: [UInt8] = []
+            for c in name { bytes.append(c == "↓" ? 0x01 : c == "↑" ? 0x02 : UInt8(c.asciiValue ?? 0x3F)) }
+            bytes += [UInt8](repeating: 0x20, count: 16 - bytes.count)
+            for _ in 16..<64 { bytes.append(random(128)) }
+            bytes[20] = UInt8(harmony ?? Int(random(10)))
+            bytes[21] = UInt8(effect ?? Int(random(14)))
+            bytes[22] = UInt8(echo ?? Int(random(9)))
+            for (i, b) in bytes.enumerated() { mem[base + i] = b }
+        }
+        for k in 1...99 {
+            let slot = String(format: "U%02d", k)
+            if k == 60 {
+                put(0x10, k, "MY ↑3 SONG", harmony: 7, effect: 11, echo: 4)
+            } else {
+                let patch = VE22Factory.patch(for: slot)
+                let known = VE22Factory.sound(for: slot)
+                let hinted = { (id: String) -> Int? in (known?.fromName[id] != nil || known?.photo[id] != nil) ? patch.values[id] : nil }
+                put(0x10, k, patch.name, harmony: hinted("HARMONY/TYPE"), effect: hinted("EFFECT/TYPE"), echo: hinted("ECHO/TYPE"))
+            }
+        }
+        for k in 1...50 {
+            let slot = String(format: "P%02d", k)
+            let patch = VE22Factory.patch(for: slot)
+            put(0x11, k, patch.name, harmony: nil, effect: nil, echo: nil)
+        }
+        for i in 0..<32 { mem[i] = random(128) }
+        memory = mem
+        keys = mem.keys.sorted()
+    }
+
+    mutating func respond(_ m: [UInt8]) -> [[UInt8]] {
+        requests += 1
+        guard VE22SysEx.isReadRequest(m) else { return [] }
+        let n = m.count - 14
+        guard m[2] == device || m[2] == 0x7F, Array(m[3..<(3 + n)]) == model else { return [] }
+        let start = VE22SysEx.linear(Array(m[(4 + n)..<(8 + n)]))
+        let size = VE22SysEx.linear(Array(m[(8 + n)..<(12 + n)]))
+        let dev = device, mdl = model
+        var frames: [[UInt8]] = []
+        var run: [UInt8] = []
+        var runStart = 0
+        func flush() {
+            guard !run.isEmpty else { return }
+            let body = VE22SysEx.address(runStart) + run
+            frames.append([0xF0, 0x41, dev] + mdl + [0x12] + body + [VE22SysEx.checksum(body), 0xF7])
+            run = []
+        }
+        for key in keys where key >= start && key < start + size {
+            if run.isEmpty || runStart + run.count != key || run.count == 128 { flush(); runStart = key }
+            run.append(memory[key]!)
+        }
+        flush()
+        return frames
+    }
+}
+
+let identityReply: [UInt8] = [0xF0, 0x7E, 0x10, 0x06, 0x02, 0x41, 0x08, 0x05, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0xF7]
+expect(VE22SysEx.isReadRequest(VE22SysEx.request(device: 0x10, model: [0, 0, 0, 8], address: [0, 0, 0, 0], size: [0, 0, 0, 1])), "RQ1 is a read request")
+expect(!VE22SysEx.isReadRequest([0xF0, 0x41, 0x10, 0, 0, 0, 8, 0x12, 0, 0, 0, 0, 0, 0x7F, 0xF7]), "DT1 is not a read request")
+expect(!VE22SysEx.isReadRequest([0xF0, 0x7E, 0x7F, 0x06, 0x01, 0xF7]), "identity request is not an RQ1")
+var badChecksum = VE22SysEx.request(device: 0x10, model: [0, 0, 0, 8], address: [0, 0, 0, 0], size: [0, 0, 0, 1])
+badChecksum[badChecksum.count - 2] ^= 1
+expect(!VE22SysEx.isReadRequest(badChecksum), "bad checksum is refused")
+expect(VE22SysEx.linear([0x10, 0x01, 0x00, 0x05]) == (0x10 << 21) + (1 << 14) + 5, "7-bit addresses")
+expect(VE22SysEx.address(VE22SysEx.linear([0x12, 0x34, 0x56, 0x78 & 0x7F])) == [0x12, 0x34, 0x56, 0x78], "address round trip")
+
+var pedalSim = SimulatedPedal()
+var learner = VE22Learner(identity: identityReply, ledger: VE22ProbeLedger())
+var clock = 0.0
+var onlyReads = true
+var steps = 0
+while learner.running && steps < 5000 {
+    steps += 1
+    if let request = learner.next(now: clock) {
+        onlyReads = onlyReads && VE22SysEx.isReadRequest(request)
+        for frame in pedalSim.respond(request) { learner.receive(frame, now: clock) }
+    }
+    clock += 5
+    learner.tick(now: clock)
+}
+expect(onlyReads, "the learner sends only read requests")
+expect(learner.phase == .done, "learning finishes: \(learner.status)")
+if let map = learner.map {
+    expect(map.model == [0, 0, 0, 8] && map.device == 0x10, "Model ID found")
+    expect(map.regions == [0x00, 0x10, 0x11], "regions found: \(map.regions)")
+    expect(map.stride == 1 << 14, "memory stride: \(String(describing: map.stride))")
+    expect(map.names.count == 149, "all 149 names read: \(map.names.count)")
+    expect(map.names["U04"] == "CATHEDRAL" && map.names["P04"] == "CATHEDRAL", "factory names")
+    expect(map.names["U01"] == "↓4 HARMONY", "arrow characters learned: \(map.names["U01"] ?? "")")
+    expect(map.names["U60"] == "MY ↑3 SONG", "user name with an arrow: \(map.names["U60"] ?? "")")
+    expect(map.offsets["HARMONY/TYPE"] == 20 && map.offsets["EFFECT/TYPE"] == 21 && map.offsets["ECHO/TYPE"] == 22, "type bytes found: \(map.offsets)")
+    expect(map.values["U60"]?["EFFECT/TYPE"] == 11 && map.values["U60"]?["HARMONY/TYPE"] == 7, "user memory settings read")
+}
+expect(pedalSim.requests < 400, "bounded number of requests: \(pedalSim.requests)")
+
+var ledger = learner.ledger
+expect(ledger.answered.count == 1, "the answering request is recorded")
+var history = VE22ProbeLedger()
+history.importHistory("2026-01-01T00:00:00Z  TX F0 41 10 00 00 00 08 11 00 00 00 00 00 00 00 01 7F F7\nother line")
+expect(history.previous.count == 1, "earlier requests imported from history")
+let retry = VE22Learner(identity: identityReply, ledger: history)
+var retryCopy = retry
+let firstRetry = retryCopy.next(now: 0)
+expect(firstRetry.map { VE22SysEx.hex($0) } != "F0 41 10 00 00 00 08 11 00 00 00 00 00 00 00 01 7F F7", "requests tried before are skipped")
+ledger.unanswered = []
+
 print("\(checks - failures)/\(checks) checks passed")
 exit(failures == 0 ? 0 : 1)

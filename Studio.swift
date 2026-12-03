@@ -249,7 +249,7 @@ final class Studio: ObservableObject {
     @Published var running = false
     @Published var checks = 0
     @Published var replies = 0
-    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.5.0"
+    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.6.0"
     let updateURL = "https://github.com/josephbrooks7/ve22-studio/releases/latest/download/manifest.json"
     @Published var updateStatus = "No release feed configured"
     private var connectionMonitor: AnyCancellable?
@@ -293,6 +293,7 @@ final class Studio: ObservableObject {
             identityRequest = nil
             identityFrame.removeAll()
             if running { finishLearning("VE-22 disconnected.") }
+            if autoLearning { learner?.stop("The VE-22 was disconnected.") }
             observationStart = nil
             samplePackets.removeAll()
             status = "Waiting for VE-22 USB MIDI"
@@ -533,6 +534,10 @@ final class Studio: ObservableObject {
 
     private func receiveIdentityPacket(_ packet: String) {
         let bytes = packet.split(separator: " ").dropFirst().compactMap { UInt8($0, radix: 16) }
+        if autoLearning {
+            feedLearner(bytes)
+            return
+        }
         guard bytes.contains(where: { $0 < 0xF8 }) else { return }
         if identityRequest == nil {
             packetsReceived += 1
@@ -579,6 +584,10 @@ final class Studio: ObservableObject {
         status = outcome
         record(outcome)
         if running { finishLearning(outcome) } else { persistKnowledge() }
+        if learnAfterIdentity {
+            learnAfterIdentity = false
+            if identityBytes.isEmpty { learnStatus = outcome } else { DispatchQueue.main.async { self.startAutoLearn() } }
+        }
     }
 
     // MARK: Audio
@@ -732,6 +741,142 @@ final class Studio: ObservableObject {
     private func persistMeasurements() {
         do { try JSONEncoder().encode(measurements).write(to: measurementsURL, options: .atomic) }
         catch { record("Measurement save failed: \(error.localizedDescription)") }
+    }
+
+    // MARK: Automatic learning (read-only)
+
+    @Published var autoLearning = false
+    @Published var learnStatus = ""
+    @Published var learnProgress = 0.0
+    @Published var pedalMap: VE22PedalMap? = {
+        let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Documents/VE22 Studio/pedal-map.json")
+        return (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode(VE22PedalMap.self, from: $0) }
+    }()
+    private var learner: VE22Learner?
+    private var learnTimer: Timer?
+    private var learnAfterIdentity = false
+    private var sysexFrame: [UInt8] = []
+    private var ledgerURL: URL { folder.appendingPathComponent("probe-ledger.json") }
+    private var mapURL: URL { folder.appendingPathComponent("pedal-map.json") }
+    private var dumpURL: URL { folder.appendingPathComponent("pedal-dump.json") }
+
+    var identityBytes: [UInt8] {
+        (knowledge.identity ?? "").split(separator: " ").dropFirst().compactMap { UInt8($0, radix: 16) }
+    }
+
+    /// Reads the pedal on its own: Model ID, memory regions, names and the
+    /// settings it can identify. Sends only read requests.
+    func startAutoLearn() {
+        guard !autoLearning, !running, identityRequest == nil, observationStart == nil else { return }
+        guard midiConnected else {
+            learnStatus = "Connect the VE-22 by USB with USB MODE = VENDOR, then try again."
+            return
+        }
+        guard !identityBytes.isEmpty else {
+            learnAfterIdentity = true
+            learnStatus = "Checking the pedal's identity…"
+            identify()
+            return
+        }
+        var ledger = (try? Data(contentsOf: ledgerURL)).flatMap { try? JSONDecoder().decode(VE22ProbeLedger.self, from: $0) } ?? VE22ProbeLedger()
+        if let history = try? String(contentsOf: folder.appendingPathComponent("discovery-history.txt"), encoding: .utf8) {
+            ledger.importHistory(history)
+        }
+        learner = VE22Learner(identity: identityBytes, ledger: ledger)
+        sysexFrame = []
+        autoLearning = true
+        learnProgress = 0
+        record("Automatic learning started. Read requests only.")
+        learnTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in self?.learnStep() }
+    }
+
+    func stopAutoLearn() {
+        learner?.stop("Stopped.")
+    }
+
+    private func feedLearner(_ bytes: [UInt8]) {
+        let now = Date().timeIntervalSinceReferenceDate
+        for byte in bytes {
+            if byte == 0xF0 {
+                sysexFrame = [byte]
+            } else if byte >= 0xF8 {
+                continue
+            } else if !sysexFrame.isEmpty {
+                sysexFrame.append(byte)
+                if byte == 0xF7 {
+                    learner?.receive(sysexFrame, now: now)
+                    sysexFrame = []
+                } else if sysexFrame.count > 70_000 {
+                    sysexFrame = []
+                }
+            }
+        }
+    }
+
+    private func learnStep() {
+        guard var l = learner else { return }
+        let now = Date().timeIntervalSinceReferenceDate
+        l.tick(now: now)
+        if let request = l.next(now: now) {
+            let result = request.withUnsafeBufferPointer { ve_send_read($0.baseAddress, Int32($0.count)) }
+            if result != 0 { l.stop("Sending a read request failed (error \(result)).") }
+        }
+        learner = l
+        learnStatus = l.status
+        learnProgress = l.progress
+        if !l.running { finishAutoLearn(l) }
+    }
+
+    private func finishAutoLearn(_ l: VE22Learner) {
+        learnTimer?.invalidate()
+        learnTimer = nil
+        autoLearning = false
+        learner = nil
+        for line in l.log { record("Learn: \(line)") }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try? encoder.encode(l.ledger).write(to: ledgerURL, options: .atomic)
+        if !l.dump.isEmpty {
+            var runs: [[String: String]] = []
+            var start = -1, bytes: [UInt8] = []
+            for key in l.dump.keys.sorted() {
+                if start >= 0 && start + bytes.count == key { bytes.append(l.dump[key]!); continue }
+                if start >= 0 { runs.append(["address": VE22SysEx.hex(VE22SysEx.address(start)), "data": VE22SysEx.hex(bytes)]) }
+                start = key
+                bytes = [l.dump[key]!]
+            }
+            if start >= 0 { runs.append(["address": VE22SysEx.hex(VE22SysEx.address(start)), "data": VE22SysEx.hex(bytes)]) }
+            try? encoder.encode(runs).write(to: dumpURL, options: .atomic)
+        }
+        if let map = l.map {
+            pedalMap = map
+            try? encoder.encode(map).write(to: mapURL, options: .atomic)
+            learnStatus = "Finished. \(map.summary)"
+        } else {
+            learnStatus = l.failure ?? "Stopped."
+        }
+        learnProgress = 1
+    }
+
+    /// Copies the names and settings read from the pedal into the app's memories.
+    func applyPedalMap() {
+        guard let map = pedalMap else { return }
+        for (slot, name) in map.names {
+            device.memories[slot]?.name = name
+            device.memories[slot]?.origin = .pedal
+        }
+        for (slot, values) in map.values {
+            for (id, value) in values { device.memories[slot]?.values[id] = value }
+        }
+        device.select(device.current)
+        scheduleSave()
+        record("Applied \(map.names.count) names and \(map.offsets.count) mapped settings read from the pedal.")
+        learnStatus = "Applied to Memories."
+    }
+
+    func revealLearnFiles() {
+        let files = [mapURL, dumpURL, ledgerURL].filter { FileManager.default.fileExists(atPath: $0.path) }
+        NSWorkspace.shared.activateFileViewerSelecting(files.isEmpty ? [folder] : files)
     }
 
     func export(){let url=folder.appendingPathComponent("diagnostic-\(Int(Date().timeIntervalSince1970)).txt");do{try log.joined(separator:"\n").write(to:url,atomically:true,encoding:.utf8);NSWorkspace.shared.activateFileViewerSelecting([url])}catch{record(error.localizedDescription)}}
@@ -1221,6 +1366,7 @@ struct MemoryRow: View {
                         Text(category).font(.caption).foregroundColor(.secondary)
                     }
                     if patch?.origin == .user { Text("Written").font(.caption).foregroundColor(.green) }
+                    if patch?.origin == .pedal { Text("Read from pedal").font(.caption).foregroundColor(.green) }
                     if slot.hasPrefix("P") { Text("Protected").font(.caption).foregroundColor(.secondary) }
                 }
                 Text(patch.map(summary) ?? "")
@@ -1246,6 +1392,26 @@ struct LearnView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
+          GroupBox("Learn automatically") {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Reads the pedal over USB MIDI: its Model ID, memory regions, every memory name, and the settings it can identify. It only sends read requests, so nothing on the pedal changes. It takes a few minutes.")
+                    .font(.caption)
+                HStack {
+                    Button(m.autoLearning ? "Learning…" : "Learn automatically") { m.startAutoLearn() }
+                        .disabled(m.autoLearning || m.running || m.observationStart != nil)
+                    if m.autoLearning { Button("Stop") { m.stopAutoLearn() } }
+                }
+                if m.autoLearning { ProgressView(value: m.learnProgress) }
+                if !m.learnStatus.isEmpty { Text(m.learnStatus).font(.caption) }
+                if let map = m.pedalMap {
+                    Text("Last result: \(map.summary)").font(.caption).foregroundColor(.secondary)
+                    HStack {
+                        Button("Apply names and settings to Memories") { m.applyPedalMap() }.disabled(map.names.isEmpty || m.autoLearning)
+                        Button("Show files") { m.revealLearnFiles() }
+                    }
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading)
+          }
           Group {
             Text("Hardware discovery").font(.title2.bold())
             Text(m.stage)
@@ -1266,7 +1432,7 @@ struct LearnView: View {
             Text("To label an example, start a sample, change one memory on the pedal, and enter the transition it shows. Repeat the same transition to check for a matching message.")
             TextField("Observed transition, e.g. U01 → U02", text: $m.observationLabel)
             if m.observationStart == nil {
-                Button("Start labeled sample") { m.startMemoryObservation() }.disabled(m.checkingIdentity || !m.midiConnected)
+                Button("Start labeled sample") { m.startMemoryObservation() }.disabled(m.checkingIdentity || !m.midiConnected || m.autoLearning)
             } else {
                 Button("Finish labeled sample") { m.finishMemoryObservation() }
             }

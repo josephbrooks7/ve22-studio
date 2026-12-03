@@ -7,7 +7,7 @@ import Foundation
 // through VE22Device.handle(_:now:). See docs/DEVICE-MODEL.md.
 
 struct VE22Patch: Codable, Equatable {
-    enum Origin: String, Codable { case factory, user, initialized, imported }
+    enum Origin: String, Codable { case factory, user, initialized, imported, pedal }
     var name: String
     var values: [String: Int]
     var origin: Origin
