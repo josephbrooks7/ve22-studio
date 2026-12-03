@@ -1,0 +1,28 @@
+{
+  "background" : [
+
+  ],
+  "controls" : {
+
+  },
+  "date" : 817953804.27288496,
+  "silent" : [
+    "knob.harmony",
+    "knob.effect",
+    "knob.echo",
+    "knob.memory",
+    "push.harmony",
+    "push.effect",
+    "push.echo",
+    "button.menu",
+    "foot.harmony",
+    "foot.down",
+    "foot.up",
+    "foot.bypass",
+    "foot.mode",
+    "knob.phones",
+    "ctl.1",
+    "ctl.2",
+    "exp"
+  ]
+}

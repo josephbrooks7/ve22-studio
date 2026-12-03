@@ -233,3 +233,20 @@ struct VE22ControlLearner {
         }
     }
 }
+
+/// What has been confirmed on a real VE-22, with the date and the evidence.
+enum VE22Findings {
+    static let items: [(date: String, finding: String)] = [
+        ("2026-12-02", "USB MIDI answers the universal identity request (Roland, family 08 05)."),
+        ("2026-12-02", "No answer to Roland data requests (RQ1) for the Model ID guesses at the usual addresses."),
+        ("2026-12-02", "Learn controls: none of 17 controls sent any USB MIDI message, and nothing arrived at rest. The pedal doesn't report knob, button, footswitch, CTL or EXP use over USB."),
+        ("2026-12-02", "Official macOS driver: USB 0582:0301, generic Roland USB MIDI/audio transport, no SysEx or parameter map.")
+    ]
+
+    static let conclusion = "Over USB the VE-22 identifies itself and carries audio, but sends no control messages and hasn't answered any data request. To learn presets, use the Audio page. To operate the pedal from the app, use its CTL 1,2 jack (see docs/CTL-BRIDGE.md when available)."
+}
+
+extension VE22ControlMap {
+    /// True when nothing the pedal did produced a message.
+    var allSilent: Bool { controls.isEmpty && background.isEmpty }
+}

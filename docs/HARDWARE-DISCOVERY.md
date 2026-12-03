@@ -73,3 +73,16 @@ The learner is tested in CI against a simulated pedal with a hidden Model ID and
 **Learn controls** works like mapping a game controller. The app asks for one control at a time and records what the VE-22 sends, for 8 seconds per control: the HARMONY, EFFECT, ECHO, MEMORY and PHONES knobs, knob pushes, MENU/EXIT, each footswitch, bypass, memory/manual mode, CTL 1/2 and EXP. A short rest period first records background messages. A message counts as learned for a control only if that control alone sent it. Memory up and down may share a Program Change. Results go to `control-map.json`. **Live from the pedal** names each incoming message by the control learned for it. Nothing is sent to the pedal.
 
 **Learn automatically** now goes further when the quick candidates get no answer. For each Model ID guess, on the reported device ID and 7Fh, it tries every top-level address `tt 00 00 00` (00–7E): about 2,000 read requests at 0.25 s each. Requests from earlier runs are skipped, so a second run continues where the first stopped. When every request has been tried, it reports that the pedal doesn't answer data requests rather than retrying.
+
+## Findings on the owner's VE-22 (2026-12-02)
+
+| Test | Result |
+|---|---|
+| Universal identity request | Answered: Roland, family 08 05 |
+| Learn automatically (quick candidates, read-only RQ1) | No answer to any Model ID / device / address combination tried |
+| Learn controls (v0.7) | All 17 controls silent and no background messages. Evidence: [`evidence/control-map-2026-12-02.json`](evidence/control-map-2026-12-02.json) |
+| Official macOS driver | USB 0582:0301, generic transport, no SysEx |
+
+**Conclusion:** the VE-22's USB MIDI port identifies the pedal but carries no control or parameter traffic in either direction. Learning presets from the pedal therefore relies on USB audio measurement. Operating the pedal from software needs a switch-closure device on the CTL 1,2 jack (TRS: tip = CTL 1, ring = CTL 2), which the pedal reads like a BOSS FS-6/FS-7 footswitch. Writing presets over USB isn't available, so the app gives step-by-step instructions for entering a preset on the pedal instead.
+
+The wider read-only search (v0.7) hasn't been run on the pedal yet. If it gets an answer, this conclusion changes.

@@ -1511,6 +1511,10 @@ struct LearnView: View {
                 }
                 if let map = m.controlMap, m.controlLearner == nil {
                     Text(map.summary).font(.caption.bold())
+                    if map.allSilent {
+                        Text("Your VE-22 sent no messages for any control, so it can't be learned by listening. Use the Audio page to learn presets by their sound.")
+                            .font(.caption).foregroundColor(.orange)
+                    }
                     ForEach(map.controls.keys.sorted(), id: \.self) { id in
                         Text("\(VE22ControlLearner.name(of: id)): \(map.controls[id]?.first?.example ?? "") (\(map.controls[id]?.first?.count ?? 0)×)")
                             .font(.caption)
@@ -1530,6 +1534,14 @@ struct LearnView: View {
                 ForEach(Array(m.liveMessages.reversed().enumerated()), id: \.offset) { _, line in
                     Text(line).font(.system(size: 11, design: .monospaced))
                 }
+            }.frame(maxWidth: .infinity, alignment: .leading)
+          }
+          GroupBox("Confirmed on your VE-22") {
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(Array(VE22Findings.items.enumerated()), id: \.offset) { _, item in
+                    Text("\(item.date)  \(item.finding)").font(.caption)
+                }
+                Text(VE22Findings.conclusion).font(.caption.bold())
             }.frame(maxWidth: .infinity, alignment: .leading)
           }
           Group {
