@@ -666,6 +666,12 @@ struct ValueKnob: View {
 struct LevelMeter: View {
     let level: Float
     let label: String
+    /// Width of the lit bar and of the whole meter; `barHeight` nil = as tall as it's given.
+    var barWidth: CGFloat = 12
+    var width: CGFloat = 36
+    var barHeight: CGFloat? = nil
+    /// Larger label and peak text, readable from a few feet away (the Output panel).
+    var big = false
     @State private var peak: Float = 0
 
     private static let segments = 24
@@ -680,7 +686,8 @@ struct LevelMeter: View {
 
     var body: some View {
         VStack(spacing: 6) {
-            Text(label).font(.caption2.bold()).foregroundColor(.secondary)
+            Text(label).font(big ? .system(size: 12, weight: .heavy) : .caption2.bold()).foregroundColor(.secondary)
+                .frame(height: big ? 20 : nil)
             GeometryReader { g in
                 VStack(spacing: 2) {
                     ForEach(0..<Self.segments, id: \.self) { i in
@@ -690,14 +697,16 @@ struct LevelMeter: View {
                     }
                 }
             }
-            .frame(width: 12)
+            .frame(width: barWidth, height: barHeight)
             Button(action: { peak = 0 }) {
-                Text(peak > 0.00001 ? String(format: "%.0f", 20 * log10(peak)) : "–∞").font(.caption2.monospacedDigit())
+                Text(peak > 0.00001 ? String(format: "%.0f", 20 * log10(peak)) : "–∞")
+                    .font(big ? .system(size: 12, weight: .bold).monospacedDigit() : .caption2.monospacedDigit())
                     .foregroundColor(peak >= 1 ? .red : .secondary)
+                    .frame(height: big ? 16 : nil)
             }
             .buttonStyle(.plain).help("Peak level in dB. Click to reset. Aim for the green zone.")
         }
-        .frame(width: 36)
+        .frame(width: width)
         .onChange(of: level) { value in if value > peak { peak = value } }
     }
 }
@@ -1026,6 +1035,38 @@ struct FaceChoice: View {
     }
 }
 
+/// Dynamics & EQ, Harmony, Effect and Echo settings in one section, to the left of the pedal.
+struct SettingsSection: View {
+    @ObservedObject var m: Studio
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 10) {
+                FaceBlock(m: m, block: "DYNAMICS", side: true)
+                FaceBlock(m: m, block: "HARMONY", side: true)
+                FaceBlock(m: m, block: "EFFECT", side: true)
+                FaceBlock(m: m, block: "ECHO", side: true)
+            }
+            .padding(10)
+        }
+        .background(RoundedRectangle(cornerRadius: 14).fill(Face.plate))
+    }
+}
+
+/// The output — meters, master fader, trim, mute, bypass, mic gain and phones — to the right of the pedal.
+struct OutputSection: View {
+    @ObservedObject var m: Studio
+
+    var body: some View {
+        VStack(spacing: 0) {
+            FaceOutput(m: m).frame(height: 330)
+                .padding(10)
+                .background(RoundedRectangle(cornerRadius: 14).fill(Face.plate))
+            Spacer(minLength: 0)
+        }
+    }
+}
+
 /// One effect block as a panel section.
 struct FaceBlock: View {
     @ObservedObject var m: Studio
@@ -1333,70 +1374,111 @@ struct FaceGainKnob: View {
 struct FaceOutput: View {
     @ObservedObject var m: Studio
 
+    /// Height of the lit part of the meters and of the fader's travel (twice the old meters).
+    static let barHeight: CGFloat = 200
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 10) {
             FaceHeader(title: "Output")
             HStack(alignment: .top, spacing: 10) {
-                LevelMeter(level: m.sourceLevel, label: "IN").frame(height: 140)
-                OutPairMeter(m: m)
-                Spacer(minLength: 0)
                 VStack(spacing: 10) {
                     FaceGainKnob(m: m)
-                    VStack(spacing: 2) {
-                        ZStack {
-                            FaceKnobCap(value: Double(m.device.phones) / 100)
-                            KnobHotspot(m: m, knob: .phones, outlined: false)
-                        }
-                        .frame(width: 46, height: 46)
-                        Text("phones").font(.system(size: 11, weight: .semibold)).foregroundColor(Face.ink)
-                        Text("\(m.device.phones)").font(.system(size: 10, weight: .bold).monospacedDigit()).foregroundColor(Face.dim)
-                    }
+                    phones
+                    LiveSafetyStrip(m: m)
                 }
+                .frame(width: 66)
+                Spacer(minLength: 0)
+                LevelMeter(level: m.sourceLevel, label: "IN", barWidth: 22, width: 40, barHeight: Self.barHeight, big: true)
+                OutPairMeter(m: m, barHeight: Self.barHeight)
+                MasterStrip(m: m, barHeight: Self.barHeight)
             }
-            LiveSafetyStrip(m: m)
             Spacer(minLength: 0)
         }
         .padding(12)
         .background(RoundedRectangle(cornerRadius: 10).fill(Face.section))
     }
+
+    private var phones: some View {
+        VStack(spacing: 2) {
+            ZStack {
+                FaceKnobCap(value: Double(m.device.phones) / 100)
+                KnobHotspot(m: m, knob: .phones, outlined: false)
+            }
+            .frame(width: 46, height: 46)
+            Text("phones").font(.system(size: 11, weight: .semibold)).foregroundColor(Face.ink)
+            Text("\(m.device.phones)").font(.system(size: 10, weight: .bold).monospacedDigit()).foregroundColor(Face.dim)
+        }
+    }
 }
 
-/// The pedal's own controls: MEMORY, EXIT, MENU and the three footswitches.
-struct FacePedalStrip: View {
+/// The pedal's MEMORY knob and EXIT / MENU buttons, beside the screen.
+struct FacePedalButtons: View {
+    @ObservedObject var m: Studio
+
+    var body: some View {
+        VStack(spacing: 16) {
+            VStack(spacing: 5) {
+                ZStack {
+                    GlowKnob(lit: false, value: Double(VE22Catalog.slots.firstIndex(of: m.device.current) ?? 0) / Double(max(1, VE22Catalog.slots.count - 1)), ring: false)
+                    KnobHotspot(m: m, knob: .memory, outlined: false)
+                }
+                .frame(width: 62, height: 62)
+                Text("MEMORY").font(.system(size: 11, weight: .heavy)).foregroundColor(.white)
+            }
+            HStack(spacing: 14) {
+                pedalButton("EXIT", .exit, "EXIT • hold to lock")
+                pedalButton("MENU", .menu, "MENU • press twice for DYNAMICS")
+            }
+        }
+    }
+
+    private func pedalButton(_ title: String, _ button: VE22Button, _ help: String) -> some View {
+        VStack(spacing: 4) {
+            ZStack {
+                Circle().fill(RadialGradient(colors: [Color(white: 0.35), Color(white: 0.06)], center: .topLeading, startRadius: 1, endRadius: 26))
+                    .shadow(color: .black.opacity(0.6), radius: 3, y: 2)
+                PressHotspot(help: help, outlined: false) { m.button(button, released: $0) }
+            }
+            .frame(width: 32, height: 32)
+            Text(title).font(.system(size: 10, weight: .heavy)).foregroundColor(.white)
+        }
+    }
+}
+
+/// The pedal's lower deck: HARMONY, EFFECT and ECHO, each knob above its footswitch. As on the pedal,
+/// the footswitches are the largest controls (about 1.5× a knob with its light ring).
+struct FacePedalDeck: View {
     @ObservedObject var m: Studio
 
     static let red = LinearGradient(colors: [Color(red: 0.86, green: 0.1, blue: 0.1), Color(red: 0.62, green: 0.05, blue: 0.06)],
                                     startPoint: .top, endPoint: .bottom)
 
     var body: some View {
-        HStack(spacing: 18) {
-            VStack(spacing: 4) {
-                ZStack {
-                    GlowKnob(lit: false, value: Double(VE22Catalog.slots.firstIndex(of: m.device.current) ?? 0) / Double(max(1, VE22Catalog.slots.count - 1)), ring: false)
-                    KnobHotspot(m: m, knob: .memory, outlined: false)
-                }
-                .frame(width: 54, height: 54)
-                Text("MEMORY").font(.system(size: 10, weight: .heavy)).foregroundColor(.white)
-            }
-            pedalButton("EXIT", .exit, "EXIT • hold to lock")
-            pedalButton("MENU", .menu, "MENU • press twice for DYNAMICS")
-            HStack(spacing: 14) {
-                mainKnob(.harmony, "HARMONY")
-                mainKnob(.effect, "EFFECT")
-                mainKnob(.echo, "ECHO")
-            }
-            // The black band that joins the three knob sockets on the pedal.
-            .background(Capsule().fill(Color(white: 0.06)).frame(height: 26).offset(y: -12))
-            Spacer(minLength: 6)
-            HStack(spacing: 18) {
-                footswitch(.harmony, "HARMONY", "BYPASS")
-                footswitch(.effect, "▼ EFFECT", "LOOP: HOLD")
-                footswitch(.echo, "▲ ECHO", "MEMORY / MANUAL")
-            }
+        HStack(alignment: .top, spacing: 0) {
+            column(.harmony, "HARMONY", .harmony, "HARMONY", "BYPASS")
+            Spacer(minLength: 20)
+            column(.effect, "EFFECT", .effect, "▼ EFFECT", "LOOP: HOLD")
+            Spacer(minLength: 20)
+            column(.echo, "ECHO", .echo, "▲ ECHO", "MEMORY / MANUAL")
         }
-        .padding(.horizontal, 18).padding(.vertical, 8)
+        .padding(.horizontal, 56).padding(.vertical, 14)
         .background(RoundedRectangle(cornerRadius: 12).fill(Self.red))
         .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.black.opacity(0.4), lineWidth: 2))
+    }
+
+    private func column(_ knob: VE22Knob, _ block: String, _ f: VE22Footswitch, _ title: String, _ hint: String) -> some View {
+        VStack(spacing: 6) {
+            mainKnob(knob, block)
+            Spacer(minLength: 10)
+            ZStack {
+                FootswitchVisual(lit: m.device.footswitchLit(f))
+                FootswitchHotspot(m: m, footswitch: f, lit: false)
+            }
+            .frame(width: 112, height: 112)
+            Text(title).font(.system(size: 12, weight: .heavy)).foregroundColor(.white)
+            Text(hint).font(.system(size: 9, weight: .semibold)).foregroundColor(.white.opacity(0.75))
+        }
+        .frame(width: 140)
     }
 
     /// HARMONY, EFFECT and ECHO with the pedal's light rings.
@@ -1409,61 +1491,31 @@ struct FacePedalStrip: View {
                 GlowKnob(lit: m.device.value("\(block)/SW") == 1 && !m.device.bypass, value: f)
                 KnobHotspot(m: m, knob: knob, outlined: false)
             }
-            .frame(width: 78, height: 78)
+            .frame(width: 74, height: 74)
             Text(block).font(.system(size: 10, weight: .heavy)).foregroundColor(.white)
                 .padding(.horizontal, 12).padding(.vertical, 2)
                 .background(Capsule().fill(Color.black.opacity(0.85)))
         }
     }
-
-    private func pedalButton(_ title: String, _ button: VE22Button, _ help: String) -> some View {
-        VStack(spacing: 4) {
-            ZStack {
-                Circle().fill(RadialGradient(colors: [Color(white: 0.35), Color(white: 0.06)], center: .topLeading, startRadius: 1, endRadius: 26))
-                    .shadow(color: .black.opacity(0.6), radius: 3, y: 2)
-                PressHotspot(help: help, outlined: false) { m.button(button, released: $0) }
-            }
-            .frame(width: 34, height: 34)
-            Text(title).font(.system(size: 10, weight: .heavy)).foregroundColor(.white)
-        }
-    }
-
-    private func footswitch(_ f: VE22Footswitch, _ title: String, _ hint: String) -> some View {
-        VStack(spacing: 4) {
-            ZStack {
-                FootswitchVisual(lit: m.device.footswitchLit(f))
-                FootswitchHotspot(m: m, footswitch: f, lit: false)
-            }
-            .frame(width: 70, height: 70)
-            Text(title).font(.system(size: 11, weight: .heavy)).foregroundColor(.white)
-            Text(hint).font(.system(size: 9, weight: .semibold)).foregroundColor(.white.opacity(0.75))
-        }
-    }
 }
 
-/// The whole instrument panel, drawn at a fixed size and scaled to fit.
+/// The pedal: its screen, MEMORY / EXIT / MENU, and the knobs over the footswitches, drawn at a fixed
+/// size and scaled to fit. Block settings are in `SettingsSection` (left), the output in `OutputSection` (right).
 struct Faceplate: View {
     @ObservedObject var m: Studio
-    static let width: CGFloat = 1180
-    static let height: CGFloat = 860
+    static let width: CGFloat = 860
+    static let height: CGFloat = 660
 
     var body: some View {
-        VStack(spacing: 10) {
-            HStack(alignment: .top, spacing: 10) {
-                FaceBlock(m: m, block: "DYNAMICS", side: true).frame(width: 290)
-                FaceScreen(m: m)
-                FaceBlock(m: m, block: "HARMONY", side: true).frame(width: 290)
+        VStack(spacing: 14) {
+            HStack(alignment: .center, spacing: 18) {
+                FacePedalButtons(m: m).frame(width: 142)
+                FaceScreen(m: m).frame(width: 640, height: 330)
             }
-            .frame(height: 440)
-            HStack(alignment: .top, spacing: 10) {
-                FaceBlock(m: m, block: "EFFECT", side: false)
-                FaceBlock(m: m, block: "ECHO", side: false)
-                FaceOutput(m: m).frame(width: 210)
-            }
-            .frame(height: 220)
-            FacePedalStrip(m: m).frame(height: 140)
+            FacePedalDeck(m: m).frame(height: 256)
         }
-        .padding(.horizontal, 34).padding(.vertical, 18)
+        .padding(.horizontal, 30).padding(.vertical, 20)
+        .frame(width: Self.width, height: Self.height)
         .background(plate)
     }
 
@@ -1500,12 +1552,17 @@ struct PluginWindow: View {
     var body: some View {
         VStack(spacing: 0) {
             PluginTopBar(m: m)
-            GeometryReader { g in
-                let s = min(g.size.width / Faceplate.width, g.size.height / Faceplate.height)
-                Faceplate(m: m)
-                    .frame(width: Faceplate.width, height: Faceplate.height)
-                    .scaleEffect(s)
-                    .frame(width: g.size.width, height: g.size.height)
+            HStack(alignment: .top, spacing: 12) {
+                SettingsSection(m: m).frame(width: 300)
+                GeometryReader { g in
+                    let s = min(g.size.width / Faceplate.width, g.size.height / Faceplate.height)
+                    Faceplate(m: m)
+                        .frame(width: Faceplate.width, height: Faceplate.height)
+                        .scaleEffect(s, anchor: .topLeading)
+                        .frame(width: Faceplate.width * s, height: Faceplate.height * s, alignment: .topLeading)
+                        .frame(width: g.size.width, height: g.size.height, alignment: .top)
+                }
+                OutputSection(m: m).frame(width: 330)
             }
             .padding(14)
             ProtectionBanner(m: m).padding(.horizontal, 14)
@@ -1736,14 +1793,15 @@ struct InputMonitorButton: View {
 /// The output as a linked stereo pair (L and R move together, one bracket), with the mono-sum check.
 struct OutPairMeter: View {
     @ObservedObject var m: Studio
+    var barHeight: CGFloat? = nil
 
     var body: some View {
         VStack(spacing: 4) {
             HStack(spacing: 3) {
-                LevelMeter(level: m.outLeftLevel, label: "L").frame(height: 140)
-                LevelMeter(level: m.outRightLevel, label: "R").frame(height: 140)
+                LevelMeter(level: m.outLeftLevel, label: "L", barWidth: 22, width: 40, barHeight: barHeight, big: true)
+                LevelMeter(level: m.outRightLevel, label: "R", barWidth: 22, width: 40, barHeight: barHeight, big: true)
             }
-            Rectangle().fill(Color.secondary.opacity(0.5)).frame(width: 34, height: 1)
+            Rectangle().fill(Color.secondary.opacity(0.5)).frame(width: 70, height: 1)
             Button(action: { m.setMonoCheck(!m.monoCheck) }) {
                 Text(m.monoCheck ? "OUT · L+R" : "OUT").font(.caption2.bold())
                     .foregroundColor(m.monoCheck ? .orange : .secondary)
@@ -1763,7 +1821,6 @@ struct LiveSafetyStrip: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
                 Button(action: { m.setMasterMuted(!m.masterMuted) }) {
                     Text(m.masterMuted ? "MUTED" : "MUTE").font(.system(size: 10, weight: .heavy))
                         .foregroundColor(m.masterMuted ? .white : Face.ink)
@@ -1782,15 +1839,258 @@ struct LiveSafetyStrip: View {
                 .buttonStyle(.plain)
                 .keyboardShortcut("b", modifiers: [.command, .shift])
                 .help("Emergency bypass (⌘⇧B): your mic goes around every plug-in with a 20 ms crossfade, and the audio keeps running.")
-                Text(m.masterDB <= -60 ? "−∞" : String(format: "%+.0f dB", m.masterDB))
-                    .font(.system(size: 10, weight: .bold).monospacedDigit()).foregroundColor(Face.dim)
-            }
-            Slider(value: Binding(get: { m.masterDB }, set: { m.setMasterDB(($0 * 2).rounded() / 2) }), in: -60...12)
-                .controlSize(.mini)
-                .help("Master output level, after every effect (the limiter comes after it).")
             Text(m.audioRunning && m.outputStats.reductionDB > 0.1 ? String(format: "Limiter −%.1f dB", m.outputStats.reductionDB)
                  : (m.limiterOn ? String(format: "Limiter %.1f dBFS", m.limiterCeilingDB) : "Limiter off"))
                 .font(.system(size: 9, weight: .semibold)).foregroundColor(m.outputStats.reductionDB > 3 ? .orange : Face.dim)
+                .fixedSize(horizontal: false, vertical: true)
         }
+    }
+}
+
+/// The channel strip next to the L/R meters: output trim on top, the master fader, its value and M (mute).
+struct MasterStrip: View {
+    @ObservedObject var m: Studio
+    let barHeight: CGFloat
+
+    var body: some View {
+        VStack(spacing: 6) {
+            OutputTrim(m: m).frame(height: 20)
+            MasterFader(m: m).frame(width: 64, height: barHeight)
+            HStack(spacing: 4) {
+                Text(FaderLaw.label(m.masterDB))
+                    .font(.system(size: 11, weight: .bold).monospacedDigit()).foregroundColor(Face.ink)
+                    .lineLimit(1).fixedSize()
+                Button(action: { m.setMasterMuted(!m.masterMuted) }) {
+                    Text("M").font(.system(size: 11, weight: .black))
+                        .foregroundColor(m.masterMuted ? .white : Face.ink)
+                        .frame(width: 20, height: 18)
+                        .background(RoundedRectangle(cornerRadius: 4).fill(m.masterMuted ? Color.red : Color.white.opacity(0.12)))
+                }
+                .buttonStyle(.plain)
+                .help(m.masterMuted ? "Muted. Click to unmute (⌘⇧M)." : "Mute the output (⌘⇧M): fades out in 10 ms.")
+            }
+            .frame(height: 18)
+        }
+        .frame(width: 64)
+    }
+}
+
+/// The master output level as a console fader: more travel around 0 dB than at the bottom (`FaderLaw`).
+/// Drag the cap, Option-drag for fine moves, double-click for 0 dB, scroll for 0.5 dB steps.
+struct MasterFader: View {
+    @ObservedObject var m: Studio
+    @State private var dragPos: Double?
+    @State private var lastY: CGFloat = 0
+    private static let capW: CGFloat = 30, capH: CGFloat = 18
+
+    var body: some View {
+        GeometryReader { g in
+            let usable = max(1, g.size.height - Self.capH)
+            let slotX = g.size.width - Self.capW / 2 - 1
+            ZStack(alignment: .topLeading) {
+                RoundedRectangle(cornerRadius: 2.5).fill(Color.black.opacity(0.75))
+                    .frame(width: 5, height: usable).position(x: slotX, y: g.size.height / 2)
+                ForEach(FaderLaw.marks, id: \.self) { db in mark(db, y: y(db, usable)) }
+                cap.position(x: slotX, y: y(m.masterDB, usable))
+            }
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 1)
+                .onChanged { v in drag(v.translation.height, usable) }
+                .onEnded { _ in dragPos = nil })
+            .onTapGesture(count: 2) { m.setMasterDB(0) }
+            .background(ScrollSteps(name: "fader", frame: g.frame(in: .global)) { steps in
+                m.setMasterDB(FaderLaw.snap(m.masterDB + 0.5 * Double(steps)))
+            })
+        }
+        .help("Master output level, after every effect (the limiter comes after it). Double-click for 0 dB, Option-drag for fine moves, scroll for 0.5 dB steps.")
+        .accessibilityElement()
+        .accessibilityLabel("Master level")
+        .accessibilityValue(FaderLaw.label(m.masterDB))
+        .accessibilityAdjustableAction { direction in
+            m.setMasterDB(FaderLaw.snap(m.masterDB + (direction == .increment ? 0.5 : -0.5)))
+        }
+    }
+
+    private func y(_ db: Double, _ usable: CGFloat) -> CGFloat { Self.capH / 2 + CGFloat(1 - FaderLaw.position(db)) * usable }
+
+    private func drag(_ translation: CGFloat, _ usable: CGFloat) {
+        if dragPos == nil { dragPos = FaderLaw.position(m.masterDB); lastY = 0 }
+        let fine = NSEvent.modifierFlags.contains(.option) ? 0.1 : 1
+        let pos = min(1, max(0, (dragPos ?? 0) - Double((translation - lastY) / usable) * fine))
+        lastY = translation
+        dragPos = pos
+        m.setMasterDB(FaderLaw.snap(FaderLaw.db(pos)))
+    }
+
+    private func mark(_ db: Double, y: CGFloat) -> some View {
+        let zero = db == 0
+        return ZStack {
+            Text(FaderLaw.markLabel(db)).font(.system(size: zero ? 10 : 9, weight: zero ? .heavy : .semibold).monospacedDigit())
+                .foregroundColor(zero ? Face.ink : Face.dim)
+                .frame(width: 24, alignment: .trailing).position(x: 12, y: y)
+            Rectangle().fill(zero ? Face.ink : Face.dim).frame(width: zero ? 8 : 5, height: zero ? 2 : 1).position(x: 30, y: y)
+        }
+    }
+
+    private var cap: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 3)
+                .fill(LinearGradient(colors: [Color(white: 0.78), Color(white: 0.42), Color(white: 0.62)], startPoint: .top, endPoint: .bottom))
+            Rectangle().fill(Color.white).frame(width: Self.capW - 8, height: 2)
+        }
+        .frame(width: Self.capW, height: Self.capH)
+        .shadow(color: .black.opacity(0.6), radius: 2, y: 1.5)
+    }
+}
+
+/// Output trim above the fader: the value in a dark box and a small knob with a blue arc. Drag either
+/// (Option-drag: 0.1 dB), scroll for 0.5 dB, double-click for 0, click the value to type one.
+struct OutputTrim: View {
+    @ObservedObject var m: Studio
+    @State private var editing = false
+    @State private var text = ""
+    @State private var dragDB: Double?
+    @State private var lastY: CGFloat = 0
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        HStack(spacing: 4) {
+            valueBox
+            TrimKnob(value: (m.outputTrimDB + 20) / 40)
+                .frame(width: 17, height: 17)
+                .contentShape(Circle())
+                .gesture(dragGesture)
+                .onTapGesture(count: 2) { m.setOutputTrimDB(0) }
+        }
+        .background(GeometryReader { g in
+            ScrollSteps(name: "trim", frame: g.frame(in: .global)) { steps in
+                m.setOutputTrimDB(((m.outputTrimDB + 0.5 * Double(steps)) * 2).rounded() / 2)
+            }
+        })
+        .help("Output trim: sets the level going into the fader, so 0 dB on the fader stays your normal level.")
+    }
+
+    @ViewBuilder private var valueBox: some View {
+        if editing {
+            TextField("", text: $text)
+                .textFieldStyle(.plain)
+                .font(.system(size: 11, weight: .bold).monospacedDigit()).foregroundColor(.white)
+                .multilineTextAlignment(.center)
+                .frame(width: 40, height: 18)
+                .background(RoundedRectangle(cornerRadius: 4).fill(Color.black.opacity(0.85)))
+                .focused($focused)
+                .onSubmit {
+                    if let v = FaderLaw.parseTrim(text) { m.setOutputTrimDB(v) }
+                    editing = false
+                }
+                .onExitCommand { editing = false }
+                .onChange(of: focused) { f in if !f { editing = false } }
+        } else {
+            Text(FaderLaw.trimLabel(m.outputTrimDB))
+                .font(.system(size: 11, weight: .bold).monospacedDigit()).foregroundColor(.white)
+                .frame(width: 40, height: 18)
+                .background(RoundedRectangle(cornerRadius: 4).fill(Color.black.opacity(0.75)))
+                .contentShape(Rectangle())
+                .gesture(dragGesture)
+                .onTapGesture(count: 2) { m.setOutputTrimDB(0) }
+                .onTapGesture {
+                    text = FaderLaw.trimLabel(m.outputTrimDB)
+                    editing = true
+                    DispatchQueue.main.async { focused = true }
+                }
+        }
+    }
+
+    /// 100 points of travel cover 25 dB; Option-drag moves a tenth as fast in 0.1 dB steps.
+    private var dragGesture: some Gesture {
+        DragGesture(minimumDistance: 1)
+            .onChanged { v in
+                if dragDB == nil { dragDB = m.outputTrimDB; lastY = 0 }
+                let fine = NSEvent.modifierFlags.contains(.option)
+                let db = max(-20, min(20, (dragDB ?? 0) - Double(v.translation.height - lastY) * 0.25 * (fine ? 0.1 : 1)))
+                lastY = v.translation.height
+                dragDB = db
+                m.setOutputTrimDB(fine ? (db * 10).rounded() / 10 : (db * 2).rounded() / 2)
+            }
+            .onEnded { _ in dragDB = nil }
+    }
+}
+
+/// The trim's knob: dark, with a blue arc from 0 dB (top) to the setting and a white pointer.
+struct TrimKnob: View {
+    /// 0 = −20 dB, 0.5 = 0 dB, 1 = +20 dB.
+    let value: Double
+
+    var body: some View {
+        GeometryReader { g in
+            let r = min(g.size.width, g.size.height) / 2
+            let c = CGPoint(x: g.size.width / 2, y: g.size.height / 2)
+            ZStack {
+                Circle().fill(Color(white: 0.16)).overlay(Circle().stroke(Color.black.opacity(0.7), lineWidth: 1))
+                arc(c, r - 1.5, from: 0, to: 1).stroke(Color.white.opacity(0.12), lineWidth: 2)
+                arc(c, r - 1.5, from: 0.5, to: value).stroke(Color(red: 0.25, green: 0.6, blue: 1), style: StrokeStyle(lineWidth: 2.2, lineCap: .round))
+                Path { p in p.move(to: c); p.addLine(to: point(c, r - 3.5, value)) }.stroke(Color.white, lineWidth: 1.5)
+            }
+        }
+    }
+
+    /// 0 at the lower left, 0.5 at the top, 1 at the lower right (270° of travel).
+    private func angle(_ f: Double) -> Double { (-225 + 270 * max(0, min(1, f))) * .pi / 180 }
+    private func point(_ c: CGPoint, _ r: CGFloat, _ f: Double) -> CGPoint {
+        CGPoint(x: c.x + r * CGFloat(cos(angle(f))), y: c.y + r * CGFloat(sin(angle(f))))
+    }
+    private func arc(_ c: CGPoint, _ r: CGFloat, from a: Double, to b: Double) -> Path {
+        Path { p in
+            let steps = max(2, Int(abs(b - a) * 60))
+            for i in 0...steps {
+                let pt = point(c, r, a + (b - a) * Double(i) / Double(steps))
+                if i == 0 { p.move(to: pt) } else { p.addLine(to: pt) }
+            }
+        }
+    }
+}
+
+/// Scroll wheel and trackpad on a SwiftUI control (macOS 12 SwiftUI has no scroll gesture). A local event
+/// monitor takes the scroll events whose pointer is inside `frame` — the control's frame in window
+/// coordinates, which includes the faceplate's scale — in this view's own window, and turns them into
+/// 0.5 dB steps (`FaderLaw.scrollSteps`). The view itself lets every click through.
+struct ScrollSteps: NSViewRepresentable {
+    let name: String
+    let frame: CGRect
+    let onStep: (Int) -> Void
+
+    /// Last frame per control, for `--facetest`.
+    static var frames: [String: CGRect] = [:]
+
+    func makeNSView(context: Context) -> Catcher { let v = Catcher(); update(v); return v }
+    func updateNSView(_ v: Catcher, context: Context) { update(v) }
+    private func update(_ v: Catcher) { v.target = frame; v.onStep = onStep; Self.frames[name] = frame }
+
+    final class Catcher: NSView {
+        var target: CGRect = .zero
+        var onStep: ((Int) -> Void)?
+        private var monitor: Any?
+        private var carry = 0.0
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let m = monitor { NSEvent.removeMonitor(m); monitor = nil }
+            guard window != nil else { return }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] e in
+                guard let self = self, let w = self.window, e.window === w, let content = w.contentView else { return e }
+                let p = content.convert(e.locationInWindow, from: nil)
+                let point = content.isFlipped ? p : CGPoint(x: p.x, y: content.bounds.height - p.y)
+                guard self.target.contains(point) else { return e }
+                // Up (pushing the wheel away, or two fingers up) raises the level, whatever the scroll setting.
+                let up = Double(e.scrollingDeltaY) * (e.isDirectionInvertedFromDevice ? -1 : 1)
+                let steps = FaderLaw.scrollSteps(up, precise: e.hasPreciseScrollingDeltas, carry: &self.carry)
+                if steps != 0 { self.onStep?(steps) }
+                return nil
+            }
+        }
+
+        deinit { if let m = monitor { NSEvent.removeMonitor(m) } }
     }
 }

@@ -85,18 +85,28 @@ import UniformTypeIdentifiers
                     try? rep.representation(using: .png, properties: [:])?.write(to: url)
                     print("{\"plugin\": \"\(p.name)\", \"card\": \"\(url.path)\"}")
                 }
-                // The Play page's output panel (meters, mic gain and phones knobs).
-                let face = NSHostingView(rootView: FaceOutput(m: m).frame(width: 210, height: 230).background(Face.section))
-                face.frame = CGRect(x: 0, y: 0, width: 210, height: 230)
-                let w = NSWindow(contentRect: face.frame, styleMask: .borderless, backing: .buffered, defer: false)
-                w.contentView = face
-                face.layoutSubtreeIfNeeded()
-                if let rep = face.bitmapImageRepForCachingDisplay(in: face.bounds) {
-                    face.cacheDisplay(in: face.bounds, to: rep)
-                    let url = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("ve22-face-output.png")
+                // The Play page's output section, and the whole Play page at the window's minimum size and at
+                // 1440×900, with example meter levels so the meters show.
+                m.sourceLevel = 0.2; m.outLeftLevel = 0.35; m.outRightLevel = 0.33
+                func draw<V: View>(_ v: V, _ size: CGSize, _ name: String) {
+                    let host = NSHostingView(rootView: v.frame(width: size.width, height: size.height).background(Color(white: 0.06)))
+                    host.frame = CGRect(origin: .zero, size: size)
+                    let w = NSWindow(contentRect: host.frame, styleMask: .borderless, backing: .buffered, defer: false)
+                    w.contentView = host
+                    host.layoutSubtreeIfNeeded()
+                    RunLoop.current.run(until: Date().addingTimeInterval(0.3))
+                    host.layoutSubtreeIfNeeded()
+                    guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return }
+                    host.cacheDisplay(in: host.bounds, to: rep)
+                    let url = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("ve22-\(name).png")
                     try? rep.representation(using: .png, properties: [:])?.write(to: url)
-                    print("{\"face\": \"\(url.path)\"}")
+                    let frames = ScrollSteps.frames.map { "\"\($0.key)\": \"\(Int($0.value.minX)),\(Int($0.value.minY)) \(Int($0.value.width))x\(Int($0.value.height))\"" }.sorted().joined(separator: ", ")
+                    print("{\"\(name)\": \"\(url.path)\"" + (frames.isEmpty ? "" : ", " + frames) + "}")
+                    ScrollSteps.frames = [:]
                 }
+                draw(OutputSection(m: m), CGSize(width: 330, height: 360), "output")
+                draw(PluginWindow(m: m), CGSize(width: 1040, height: 720), "play-1040x720")
+                draw(PluginWindow(m: m), CGSize(width: 1440, height: 900), "play-1440x900")
                 fflush(stdout)
                 _exit(0)
             }

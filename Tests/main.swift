@@ -693,6 +693,7 @@ VE22Names.pedalNames = false
 
 OutputStage.selfTest { ok, message in expect(ok, message) }
 DryBypass.selfTest { ok, message in expect(ok, message) }
+FaderLaw.selfTest { ok, message in expect(ok, message) }
 
 print("\(checks - failures)/\(checks) checks passed")
 exit(failures == 0 ? 0 : 1)

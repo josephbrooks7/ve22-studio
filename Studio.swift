@@ -318,7 +318,7 @@ final class Studio: ObservableObject {
     @Published var running = false
     @Published var checks = 0
     @Published var replies = 0
-    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.27"
+    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.28"
     let updateURL = "https://github.com/josephbrooks7/ve22-studio/releases/latest/download/manifest.json"
     @Published var updateStatus = "No release feed configured"
     private var connectionMonitor: AnyCancellable?
@@ -2326,6 +2326,8 @@ final class Studio: ObservableObject {
     /// session always starts unmuted and processed), and the safety limiter (saved).
     @Published var masterDB = UserDefaults.standard.object(forKey: "VE22MasterDB") as? Double ?? 0
     @Published var masterMuted = false
+    /// Output trim (−20…+20 dB), before the master fader: the level is trim + fader.
+    @Published var outputTrimDB = UserDefaults.standard.object(forKey: "VE22OutputTrimDB") as? Double ?? 0
     @Published var emergencyBypass = false
     @Published var limiterOn = UserDefaults.standard.object(forKey: "VE22Limiter") as? Bool ?? true
     @Published var limiterCeilingDB = UserDefaults.standard.object(forKey: "VE22LimiterCeiling") as? Double ?? -1
@@ -5505,7 +5507,8 @@ struct LowDelayToggle: View {
 extension Studio {
     /// Puts the saved master level and limiter settings into the output stage.
     func applyOutputSettings() {
-        router.output.gainDB = masterDB
+        router.output.gainDB = masterDB <= -60 ? -80 : masterDB
+        router.output.trimDB = outputTrimDB
         router.output.muted = masterMuted
         router.output.limiterOn = limiterOn
         router.output.ceilingDB = limiterCeilingDB
@@ -5516,6 +5519,12 @@ extension Studio {
         masterDB = max(-60, min(12, db))
         UserDefaults.standard.set(masterDB, forKey: "VE22MasterDB")
         router.output.gainDB = masterDB <= -60 ? -80 : masterDB
+    }
+
+    func setOutputTrimDB(_ db: Double) {
+        outputTrimDB = (max(-20, min(20, db)) * 10).rounded() / 10
+        UserDefaults.standard.set(outputTrimDB, forKey: "VE22OutputTrimDB")
+        router.output.trimDB = outputTrimDB
     }
 
     func setMasterMuted(_ on: Bool) {
@@ -5647,8 +5656,8 @@ extension Studio {
                                 h.measured.map { String(format: ", measured %.1f ms", $0 * 1000) } ?? ""))
             lines.append(String(format: "Buffer %ld frames at %.0f Hz%@; dropouts %ld; CPU %.0f%% (peak %.0f%%)", h.bufferFrames, h.sampleRate, h.converting ? " (converting between devices)" : "", h.underruns, h.dspLoad * 100, h.dspPeak * 100))
         }
-        lines.append(String(format: "Output: master %+.1f dB%@, limiter %@ at %.1f dBFS, overs this run %ld, invalid samples %ld, emergency bypass %@",
-                            masterDB, masterMuted ? " (MUTED)" : "", limiterOn ? "on" : "off", limiterCeilingDB, outputOversTotal, outputBrokenTotal, emergencyBypass ? "ON" : "off"))
+        lines.append(String(format: "Output: trim %+.1f dB, master %+.1f dB%@, limiter %@ at %.1f dBFS, overs this run %ld, invalid samples %ld, emergency bypass %@",
+                            outputTrimDB, masterDB, masterMuted ? " (MUTED)" : "", limiterOn ? "on" : "off", limiterCeilingDB, outputOversTotal, outputBrokenTotal, emergencyBypass ? "ON" : "off"))
         let controls = hardwareControls.map { c -> String in
             if let on = c.isOn { return "\(c.label): \(on ? "on" : "off")\(c.settable ? "" : " (read-only)")" }
             if let db = c.dB { return String(format: "%@: %.1f dB", c.label, db) }
@@ -5688,6 +5697,12 @@ struct OutputSafetyCard: View {
                 .help("Routes your mic around every plug-in\(m.appMode == .software ? " and the virtual VE-22" : "") with a 20 ms crossfade and stops calling them, while the audio keeps running. Use it if a plug-in misbehaves on stage. It can't help if the Mac itself stops — keep a hardware backup path (a mic splitter or a direct line to the desk) for shows.")
                 Spacer()
             }
+            HStack {
+                Text("Trim").frame(width: 60, alignment: .leading)
+                Slider(value: Binding(get: { m.outputTrimDB }, set: { m.setOutputTrimDB(($0 * 2).rounded() / 2) }), in: -20...20).frame(width: 260)
+                Text(FaderLaw.trimLabel(m.outputTrimDB) + " dB").monospacedDigit().frame(width: 70)
+            }
+            .help("Output trim: sets the level going into the fader, so 0 dB on the fader stays your normal level.")
             HStack {
                 Text("Master").frame(width: 60, alignment: .leading)
                 Slider(value: Binding(get: { m.masterDB }, set: { m.setMasterDB(($0 * 2).rounded() / 2) }), in: -60...12).frame(width: 260)

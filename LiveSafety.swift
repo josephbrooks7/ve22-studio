@@ -10,8 +10,8 @@ import Foundation
 /// either. Settings live in a small block of memory the window writes and the
 /// audio thread reads (like the router's input gain), and survive audio restarts.
 final class OutputStage {
-    /// 0 master gain (linear), 1 mute (0/1), 2 ceiling (linear), 3 limiter on (0/1).
-    private let settings = UnsafeMutablePointer<Float>.allocate(capacity: 4)
+    /// 0 master gain (linear), 1 mute (0/1), 2 ceiling (linear), 3 limiter on (0/1), 4 output trim (linear).
+    private let settings = UnsafeMutablePointer<Float>.allocate(capacity: 5)
 
     /// Master level, linear (1 = 0 dB, at most +12 dB).
     var gain: Float {
@@ -21,6 +21,11 @@ final class OutputStage {
     var gainDB: Double {
         get { gain <= 0.0001 ? -80 : 20 * log10(Double(gain)) }
         set { gain = newValue <= -80 ? 0 : Float(pow(10, newValue / 20)) }
+    }
+    /// Output trim, before the master fader (−20…+20 dB), smoothed on its own: the level is trim + fader.
+    var trimDB: Double {
+        get { 20 * log10(Double(max(settings[4], 0.0001))) }
+        set { settings[4] = Float(pow(10, max(-20, min(20, newValue)) / 20)) }
     }
     /// Master mute: fades out over about 10 ms instead of clicking.
     var muted: Bool {
@@ -39,6 +44,7 @@ final class OutputStage {
 
     // Audio-thread state.
     private var current: Float = 1
+    private var currentTrim: Float = 1
     private var reduction: Float = 1
     private var started = false
 
@@ -49,7 +55,7 @@ final class OutputStage {
     private var broken = 0
 
     init() {
-        settings[0] = 1; settings[1] = 0; settings[2] = Float(pow(10, -1.0 / 20)); settings[3] = 1
+        settings[0] = 1; settings[1] = 0; settings[2] = Float(pow(10, -1.0 / 20)); settings[3] = 1; settings[4] = 1
     }
 
     /// Forget the smoothing state so the next start begins at the set level, not from silence.
@@ -75,19 +81,21 @@ final class OutputStage {
     func process(_ l: UnsafeMutablePointer<Float>, _ r: UnsafeMutablePointer<Float>, _ n: Int, sampleRate: Double) {
         let rate = Float(max(8000, sampleRate))
         let target = settings[1] > 0.5 ? 0 : settings[0]
-        if !started { current = target; started = true }
+        let trimTarget = settings[4]
+        if !started { current = target; currentTrim = trimTarget; started = true }
         // 10 ms level smoothing; 120 ms limiter release; instant attack, so no look-ahead delay.
         let smooth = expf(-1 / (0.010 * rate))
         let release = expf(-1 / (0.120 * rate))
         let ceiling = settings[2]
         let limit = settings[3] > 0.5
-        var g = current, red = reduction, top = peak, low = deepest, over = overs, bad = broken
+        var g = current, t = currentTrim, red = reduction, top = peak, low = deepest, over = overs, bad = broken
         for i in 0..<n {
             g = target + (g - target) * smooth
+            t = trimTarget + (t - trimTarget) * smooth
             var a = l[i], b = r[i]
             if !a.isFinite { a = 0; bad += 1 }
             if !b.isFinite { b = 0; bad += 1 }
-            a *= g; b *= g
+            a *= g * t; b *= g * t
             let x = max(abs(a), abs(b))
             if x > 1 { over += 1 }
             if limit {
@@ -100,7 +108,7 @@ final class OutputStage {
             let y = max(abs(a), abs(b))
             if y > top { top = y }
         }
-        current = g; reduction = red; peak = top; deepest = low; overs = over; broken = bad
+        current = g; currentTrim = t; reduction = red; peak = top; deepest = low; overs = over; broken = bad
     }
 }
 
@@ -199,6 +207,25 @@ extension OutputStage {
         fill(0.5); c.process(l, r, n, sampleRate: rate)
         s = c.take()
         expect(abs(s.peak - 0.25) < 0.01, "master −6 dB halves the level (peak \(s.peak))")
+
+        // Output trim +6 dB before a fader at −6 dB: unity.
+        let d = OutputStage(); d.trimDB = 6; d.gainDB = -6
+        fill(0.5); d.process(l, r, n, sampleRate: rate)
+        s = d.take()
+        expect(abs(s.peak - 0.5) < 0.005, "trim +6 dB with the fader at −6 dB gives unity (peak \(s.peak), input 0.5)")
+
+        // A trim change fades over ~10 ms: no jump between samples, and it arrives.
+        let e = OutputStage()
+        for i in 0..<n { l[i] = 0.25; r[i] = 0.25 }
+        e.process(l, r, n, sampleRate: rate)
+        let before = l[n - 1]
+        e.trimDB = 6
+        for i in 0..<n { l[i] = 0.25; r[i] = 0.25 }
+        e.process(l, r, n, sampleRate: rate)
+        var jump: Float = abs(l[0] - before)
+        for i in 1..<n { jump = max(jump, abs(l[i] - l[i - 1])) }
+        expect(jump < 0.01, "a trim change fades without a jump (largest step \(jump) on a 0.25 level)")
+        expect(abs(l[n - 1] - 0.5) < 0.005, "the trim reaches +6 dB within the block (\(l[n - 1]))")
     }
 }
 
@@ -228,5 +255,100 @@ extension DryBypass {
         flag.pointee = 0
         block(); block()
         expect(l[n - 1] == 0 && calls == before + 2, "un-bypassing fades back to the processed sound")
+    }
+}
+
+/// The master fader's travel, like a console fader: not linear in dB. The region around 0 dB gets the most
+/// travel (0 to −6 dB takes 14 % of the fader), the bottom the least (−40 dB to −∞ takes 15 %).
+/// Position 0 is the bottom (−∞, stored as −60 dB), 1 the top (+12 dB).
+enum FaderLaw {
+    static let bottomDB = -60.0, topDB = 12.0
+    /// (dB, position) points, joined by straight lines.
+    static let points: [(db: Double, pos: Double)] = [(-60, 0), (-40, 0.15), (-24, 0.32), (-12, 0.50), (-6, 0.64), (0, 0.78), (6, 0.90), (12, 1)]
+    /// Marks printed next to the fader.
+    static let marks: [Double] = [12, 6, 0, -6, -12, -24, -40, -60]
+
+    static func position(_ db: Double) -> Double {
+        let d = max(bottomDB, min(topDB, db))
+        for (a, b) in zip(points, points.dropFirst()) where d <= b.db {
+            return a.pos + (b.pos - a.pos) * (d - a.db) / (b.db - a.db)
+        }
+        return 1
+    }
+
+    static func db(_ position: Double) -> Double {
+        let p = max(0, min(1, position))
+        for (a, b) in zip(points, points.dropFirst()) where p <= b.pos {
+            return a.db + (b.db - a.db) * (p - a.pos) / (b.pos - a.pos)
+        }
+        return topDB
+    }
+
+    /// Rounded to the fader's 0.5 dB steps, kept in range.
+    static func snap(_ db: Double) -> Double { max(bottomDB, min(topDB, (db * 2).rounded() / 2)) }
+
+    /// "+0 dB", "−6.5 dB", "−∞" (at the bottom).
+    static func label(_ db: Double) -> String {
+        if db <= bottomDB { return "−∞" }
+        let s = db == db.rounded() ? String(format: "%+.0f dB", db) : String(format: "%+.1f dB", db)
+        return s.replacingOccurrences(of: "-", with: "−")
+    }
+
+    /// Scale mark text: "+12", "0", "−6", "−∞".
+    static func markLabel(_ db: Double) -> String {
+        db <= bottomDB ? "−∞" : db == 0 ? "0" : String(format: "%+.0f", db).replacingOccurrences(of: "-", with: "−")
+    }
+
+    /// The trim's value text: "0", "+2.5", "−3".
+    static func trimLabel(_ db: Double) -> String {
+        if abs(db) < 0.05 { return "0" }
+        let s = abs(db - db.rounded()) < 0.05 ? String(format: "%+.0f", db) : String(format: "%+.1f", db)
+        return s.replacingOccurrences(of: "-", with: "−")
+    }
+
+    /// A typed trim value ("+2.5", "−3 dB", "4") → dB in −20…+20 at 0.1 dB, or nil.
+    static func parseTrim(_ text: String) -> Double? {
+        let t = text.replacingOccurrences(of: "−", with: "-").replacingOccurrences(of: "dB", with: "", options: .caseInsensitive)
+            .replacingOccurrences(of: "+", with: "").replacingOccurrences(of: ",", with: ".").trimmingCharacters(in: .whitespaces)
+        guard let v = Double(t), v.isFinite else { return nil }
+        return (max(-20, min(20, v)) * 10).rounded() / 10
+    }
+
+    /// Scroll wheel / trackpad → whole 0.5 dB steps. `carry` keeps a trackpad's small movements between
+    /// events (one step per 8 points); a mouse wheel's click is always one step. `up` is the physical direction.
+    static func scrollSteps(_ delta: Double, precise: Bool, carry: inout Double) -> Int {
+        guard precise else { return delta > 0 ? 1 : delta < 0 ? -1 : 0 }
+        carry += delta
+        let steps = Int(carry / 8)
+        carry -= Double(steps) * 8
+        return steps
+    }
+
+    static func selfTest(_ report: (Bool, String) -> Void) {
+        for p in points {
+            report(abs(position(p.db) - p.pos) < 1e-9 && abs(db(p.pos) - p.db) < 1e-9, "fader law passes through \(p.db) dB at \(p.pos)")
+        }
+        var monotonic = true, roundTrip = true
+        var last = -1.0
+        for i in 0...720 {
+            let d = bottomDB + Double(i) * 0.1
+            let p = position(d)
+            if p <= last { monotonic = false }
+            last = p
+            if abs(db(p) - d) > 1e-6 { roundTrip = false }
+        }
+        report(monotonic, "fader position rises with the level all the way up")
+        report(roundTrip, "fader position → dB → position round trip")
+        let nearZero = position(0) - position(-6), bottom = position(-40) - position(-46)
+        report(nearZero > 2 * bottom, String(format: "fader: 6 dB around 0 take %.0f%% of the travel, 6 dB near the bottom %.0f%%", nearZero * 100, bottom * 100))
+        report(position(-100) == 0 && position(40) == 1 && db(-1) == bottomDB && db(2) == topDB, "fader clamps at −∞ and +12 dB")
+        report(snap(-6.26) == -6.5 && snap(-6.24) == -6 && snap(99) == 12 && snap(-99) == -60, "fader snaps to 0.5 dB steps in range")
+        report(label(0) == "+0 dB" && label(-60) == "−∞" && label(-6.5) == "−6.5 dB" && label(12) == "+12 dB", "fader value text: \(label(0)), \(label(-6.5)), \(label(-60))")
+        report(marks.map(markLabel) == ["+12", "+6", "0", "−6", "−12", "−24", "−40", "−∞"], "fader marks: \(marks.map(markLabel).joined(separator: " "))")
+        report(trimLabel(0) == "0" && trimLabel(2.5) == "+2.5" && trimLabel(-3) == "−3" && trimLabel(20) == "+20", "trim text: \(trimLabel(-3)), \(trimLabel(0)), \(trimLabel(2.5))")
+        report(parseTrim("+2.5") == 2.5 && parseTrim("−3 dB") == -3 && parseTrim("45") == 20 && parseTrim("-0.04") == 0 && parseTrim("loud") == nil, "typed trim values are read and kept in −20…+20")
+        var carry = 0.0
+        let small = (0..<5).map { _ in scrollSteps(3, precise: true, carry: &carry) }.reduce(0, +)
+        report(small == 1 && scrollSteps(-1, precise: false, carry: &carry) == -1, "scrolling: 15 trackpad points = 1 step, a wheel click = 1 step")
     }
 }
