@@ -885,7 +885,7 @@ struct RackCell: View {
                 Text(item.plugin.name).font(.system(size: 13, weight: .bold)).foregroundColor(.white).lineLimit(2)
                 Text(item.plugin.hostable ? item.plugin.vendor : "Needs its AU version").font(.caption2).foregroundColor(.white.opacity(0.6)).lineLimit(1)
                 HStack {
-                    Button("Edit") { m.openPlugin(item.id) }.buttonStyle(.plain).font(.caption.bold()).foregroundColor(Theme.glow)
+                    Text("Open").font(.caption.bold()).foregroundColor(Theme.glow)
                     Spacer()
                     Button(action: { m.clearCell(index) }) { Image(systemName: "xmark").font(.caption.bold()).foregroundColor(.white.opacity(0.7)) }
                         .buttonStyle(.plain).help("Remove from the chain")
@@ -894,6 +894,9 @@ struct RackCell: View {
             .padding(12)
             .opacity(item.bypassed ? 0.5 : 1)
         }
+        .contentShape(RoundedRectangle(cornerRadius: 22))
+        .onTapGesture { m.openPlugin(item.id) }
+        .help("Click to open \(item.plugin.name)")
     }
 }
 
