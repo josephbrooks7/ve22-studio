@@ -873,6 +873,9 @@ final class Studio: ObservableObject {
         line += String(format: " | ringing check: out %.0f dB, level wobble %.0f%%, pitch wobble %.0f%%, notches %d%@",
                        20 * log10(max(fb.lastLevel, 1e-6)), fb.lastLevelSpread * 100, fb.lastPitchSpread * 100, fb.notchCount, fb.notchMode ? "" : " (mute mode)")
         if let t = totalDelayMs { line += String(format: " | mic to ears %.0f ms", t) }
+        let health = router.currentHealth()
+        line += " | dropouts \(health.underruns), skips \(health.drops), CPU \(Int((health.dspLoad * 100).rounded()))% (peak \(Int((health.dspPeak * 100).rounded()))%)"
+        if router.path == "voice" { line += ", voice engine restarted \(router.voiceRestarts)×" }
         print(line + " | " + (live.isEmpty ? "no plug-ins in the chain" : live))
         fflush(stdout)
     }

@@ -1317,10 +1317,32 @@ final class VoiceIO {
 
     func start() throws {
         do { try engine.start() } catch { throw AudioError("Voice mode couldn't start: \(error.localizedDescription)") }
+        // macOS reconfigures the devices for voice processing just after it starts (and when devices
+        // change); the engine then stops and gives silence — it stalled after ~800 blocks on Dec 4 and
+        // the app fell back to Performance. Start it again each time (at most 5 times in 10 s).
+        observer = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
+            guard let self = self, !self.stopped else { return }
+            let now = Date()
+            self.restarts = self.restarts.filter { now.timeIntervalSince($0) < 10 } + [now]
+            guard self.restarts.count <= 5 else { return }
+            self.engine.prepare()
+            try? self.engine.start()
+            self.configurationRestarts += 1
+        }
     }
-    func stop() { engine.stop() }
+    func stop() {
+        stopped = true
+        if let o = observer { NotificationCenter.default.removeObserver(o); observer = nil }
+        engine.stop()
+    }
+    private var observer: NSObjectProtocol?
+    private var stopped = false
+    private var restarts: [Date] = []
+    /// How often the engine was started again after macOS reconfigured it (for the live log).
+    private(set) var configurationRestarts = 0
 
     deinit {
+        if let o = observer { NotificationCenter.default.removeObserver(o) }
         engine.stop()
         left.deallocate()
         right.deallocate()
@@ -2042,6 +2064,9 @@ final class AudioRouter {
     private var retired: [PluginChain] = []
 
     /// The hand-off buffer's state, for tests: dropouts, skips, target size.
+    /// Voice mode: times its engine was started again after macOS reconfigured it.
+    var voiceRestarts: Int { units.compactMap { $0 as? VoiceIO }.first?.configurationRestarts ?? 0 }
+
     func ringStats() -> String {
         guard let r = sourceRing else { return "no ring" }
         let st = r.takeStats()
