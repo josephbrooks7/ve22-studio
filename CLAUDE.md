@@ -146,6 +146,11 @@ Results are also uploaded to Supabase project `ihtmurlzfwlwzxrmwtqt`, table
   faster plug-ins of the same kind you have (`fasterAlternatives`, from plugin-audio-tests.json); the status
   names the slowest plug-in. Chain test part 8: a 3-plug-in chain's delay is the sum, and bypassing any or
   all of them never moves the sound in time.
+- Live rack changes (add, remove, move, while monitoring) never restart the audio: `buildChains(live: true)`
+  reuses the running slots, loads only new plug-ins, and `AudioRouter.swapChains` puts the new chains in at
+  the next block (callbacks read them through `ChainBox`; old chains are kept 2 s, removed plug-ins stop
+  after 0.5 s). Chain test part 6 checks it (`router.starts` doesn't change). Restarting while a plug-in's
+  window was open garbled the output (L/R differing at +8 dB).
 - Test runs never save the rack (`persistChain`/`persistLayout` skip when `Studio.silentTests`): a measurement
   run emptied the user's chain.json while their app was open (Dec 4).
 - With the built-in mic as input (headphones leak into it too), the feedback guard always notches ringing

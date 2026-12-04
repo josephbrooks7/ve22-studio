@@ -1646,8 +1646,12 @@ final class AudioRouter {
         }
     }
 
+    /// How many times the audio was (re)started: a live chain change must not add to it.
+    private(set) var starts = 0
+
     func start(_ route: AudioRoute) throws {
         stop()
+        starts += 1
         var devices = [route.source, route.monitor]
         if route.mode == .pedal { devices.append(route.pedal) }
         for d in devices { AudioDevices.setBufferFrames(d.id, UInt32(route.bufferFrames)) }
@@ -1672,9 +1676,13 @@ final class AudioRouter {
         h.bluetooth = AudioDevices.isBluetooth(route.monitor.id) || AudioDevices.isBluetooth(route.source.id)
         h.heldByOtherApp = devices.contains { AudioDevices.isHeldByOtherApp($0.id) }
         let processor = route.mode == .virtual ? route.processor : nil
-        let before = route.before, after = route.after
-        self.before = before
-        self.after = after
+        // The callbacks read the chains through this box, so a plug-in added, removed or moved while the
+        // audio runs takes effect at the next block without stopping anything (swapChains).
+        let box = ChainBox()
+        box.before = route.before; box.after = route.after
+        chainBox = box
+        self.before = route.before
+        self.after = route.after
         path = route.mode == .pedal ? "pedal" : route.voice ? "voice" : route.source.id == route.monitor.id ? "duplex" : "ring"
         let left = UnsafeMutablePointer<Float>.allocate(capacity: maxFrames)
         let right = UnsafeMutablePointer<Float>.allocate(capacity: maxFrames)
@@ -1705,7 +1713,7 @@ final class AudioRouter {
                 AudioRouter.copy(p, gain.pointee, l, r, n)
                 loop.inject(l, r, n, host: host)
                 noise.process(l, r, n)
-                AudioRouter.run(l, r, mono, n, before: before, processor: processor, after: after)
+                AudioRouter.run(l, r, mono, n, before: box.before, processor: processor, after: box.after)
                 loop.recordProcessed(l, n)
             }
             let finish = self.finish
@@ -1755,7 +1763,7 @@ final class AudioRouter {
                 }
                 loop.inject(l, r, n, host: host)
                 noise.process(l, r, n)
-                AudioRouter.run(l, r, mono, n, before: before, processor: processor, after: after)
+                AudioRouter.run(l, r, mono, n, before: box.before, processor: processor, after: box.after)
                 loop.recordProcessed(l, n)
                 finish.process(l, r, n)
                 guardian.process(l, r, n, sampleRate: duplexRate)
@@ -1811,7 +1819,7 @@ final class AudioRouter {
                 }
                 loop.inject(left, right, n, host: host)
                 noise.process(left, right, n)
-                AudioRouter.run(left, right, mono, n, before: before, processor: processor, after: after)
+                AudioRouter.run(left, right, mono, n, before: box.before, processor: processor, after: box.after)
                 loop.recordProcessed(left, n)
                 ring.write(left: left, right: right, frames: n)
                 loadMeter.note(start: began, frames: n, sampleRate: captureRate)
@@ -1850,7 +1858,7 @@ final class AudioRouter {
                 meter.note(p, n)
                 AudioRouter.copy(p, gain.pointee, left, right, n)
                 noise.process(left, right, n)
-                AudioRouter.run(left, right, mono, n, before: before, processor: nil, after: nil)
+                AudioRouter.run(left, right, mono, n, before: box.before, processor: nil, after: nil)
                 sendRing.write(left: left, right: right, frames: n)
                 loadMeter.note(start: began, frames: n, sampleRate: captureRate)
             }
@@ -1864,7 +1872,7 @@ final class AudioRouter {
                 backLog.add(pl, frames: n, hostTime: host)
                 memcpy(backL, pl, n * 4)
                 memcpy(backR, pr, n * 4)
-                AudioRouter.run(backL, backR, mono, n, before: nil, processor: nil, after: after)
+                AudioRouter.run(backL, backR, mono, n, before: nil, processor: nil, after: box.after)
                 backRing.write(left: backL, right: backR, frames: n)
                 loadMeter.note(start: began, frames: n, sampleRate: backRate)
             }
@@ -1908,13 +1916,30 @@ final class AudioRouter {
         for p in scratch { p.deallocate() }
         scratch = []
         running = false
-        before = nil; after = nil; path = ""; noise = nil
+        before = nil; after = nil; path = ""; noise = nil; chainBox = nil
     }
 
     /// What the running audio uses: its path ("voice", "duplex", "ring", "pedal") and plug-in chains.
     private(set) var path = ""
     private(set) var before: PluginChain?
     private(set) var after: PluginChain?
+    private var chainBox: ChainBox?
+    /// Chains swapped out stay alive a moment, so a block that started with them finishes safely.
+    private var retired: [PluginChain] = []
+
+    /// Puts new chains into the running audio, at the next block. Returns false when no audio runs.
+    @discardableResult
+    func swapChains(before newBefore: PluginChain?, after newAfter: PluginChain?) -> Bool {
+        guard running, let box = chainBox else { return false }
+        retired += [before, after].compactMap { $0 }
+        box.before = newBefore; box.after = newAfter
+        before = newBefore; after = newAfter
+        let old = retired
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+            self?.retired.removeAll { r in old.contains { $0 === r } }
+        }
+        return true
+    }
 
     /// Peak levels since the last call: (source, pedal return).
     /// (mic as it arrives, sound going to your ears or into the pedal's return).
@@ -2093,4 +2118,11 @@ extension OutputFinish {
         f.process(l, r, n)
         line("out-of-phase sides cancel in mono (as on a mono PA)", l[0] == 0 && r[0] == 0, String(format: "L %.2f, R %.2f", l[0], r[0]))
     }
+}
+
+
+/// The plug-in chains the running audio uses; replaced while it runs (AudioRouter.swapChains).
+final class ChainBox {
+    var before: PluginChain?
+    var after: PluginChain?
 }

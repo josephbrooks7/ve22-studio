@@ -2676,12 +2676,23 @@ final class Studio: ObservableObject {
         persistChain()
     }
 
+    /// Sample rates the current chains were built for (live changes rebuild at the same rates).
+    private var chainRates: (Double, Double) = (0, 0)
+    private var chainSwapBusy = false, chainSwapAgain = false
+
     private func chainChanged() {
         persistChain()
-        if audioRunning {
-            captureChainStates()
-            stopAudio()
-            startAudio()
+        guard audioRunning else { return }
+        // While the audio runs, a change in the rack goes in live: nothing stops, the plug-ins already
+        // running keep running, and a new one joins at the next block once it has loaded.
+        guard router.running, chainRates.0 > 0 else { captureChainStates(); stopAudio(); startAudio(); return }
+        if chainSwapBusy { chainSwapAgain = true; return }
+        chainSwapBusy = true
+        chainStatus = ""
+        buildChains(sourceRate: chainRates.0, afterRate: chainRates.1, live: true) { [self] in
+            chainSwapBusy = false
+            record("Chain changed live: \(chain.map { $0.plugin.name }.joined(separator: " → "))")
+            if chainSwapAgain { chainSwapAgain = false; chainChanged() }
         }
     }
 
@@ -2720,12 +2731,36 @@ final class Studio: ObservableObject {
     }
 
     /// Loads the chain's plug-ins at the right sample rates, then calls back.
-    func buildChains(sourceRate: Double, afterRate: Double, monitoring: Bool = true, then: @escaping () -> Void) {
-        beforeChain?.shutdown(); afterChain?.shutdown()
-        beforeChain = nil; afterChain = nil
+    /// `live`: the audio is running — keep the plug-ins already in it (reused, never restarted), load only
+    /// new ones, then swap the new chains in at the next block; removed plug-ins stop afterwards.
+    func buildChains(sourceRate: Double, afterRate: Double, monitoring: Bool = true, live: Bool = false, then: @escaping () -> Void) {
+        chainRates = (sourceRate, afterRate)
+        let oldBefore = beforeChain, oldAfter = afterChain
+        var reuseBefore: [UUID: PluginChain.Slot] = [:], reuseAfter: [UUID: PluginChain.Slot] = [:]
+        if live {
+            // Same plug-in in the same place (and a matching sample rate): keep its running slot.
+            for s in oldBefore?.slots ?? [] where oldBefore?.sampleRate == sourceRate { reuseBefore[s.item.id] = s }
+            for s in oldAfter?.slots ?? [] where oldAfter?.sampleRate == afterRate { reuseAfter[s.item.id] = s }
+        } else {
+            oldBefore?.shutdown(); oldAfter?.shutdown()
+            beforeChain = nil; afterChain = nil
+        }
         let before = chain.filter { $0.position == .before }, after = chain.filter { $0.position == .after }
-        PluginChain.make(before, sampleRate: sourceRate) { first, problems1 in
-            PluginChain.make(after, sampleRate: afterRate) { second, problems2 in
+        // Reused slots follow the rack's bypass switches.
+        for item in chain { (reuseBefore[item.id] ?? reuseAfter[item.id])?.bypassed = item.bypassed }
+        reuseBefore = reuseBefore.filter { id, _ in before.contains { $0.id == id } }
+        reuseAfter = reuseAfter.filter { id, _ in after.contains { $0.id == id } }
+        PluginChain.make(before, sampleRate: sourceRate, reuse: reuseBefore) { first, problems1 in
+            PluginChain.make(after, sampleRate: afterRate, reuse: reuseAfter) { second, problems2 in
+                if live {
+                    let kept = Set(((first?.slots ?? []) + (second?.slots ?? [])).map { $0.item.id })
+                    if self.router.swapChains(before: first, after: second) {
+                        // Plug-ins taken out stop once the audio has moved past them.
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                            oldBefore?.shutdown(keeping: kept); oldAfter?.shutdown(keeping: kept)
+                        }
+                    }
+                }
                 self.beforeChain = first
                 self.afterChain = second
                 var problems = problems1 + problems2

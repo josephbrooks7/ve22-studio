@@ -332,7 +332,10 @@ final class PluginChain {
 
     /// Loads the plug-ins in order. Calls back on the main thread with the
     /// chain and a message for each plug-in that couldn't load.
-    static func make(_ items: [VE22ChainItem], sampleRate: Double, completion: @escaping (PluginChain?, [String]) -> Void) {
+    /// `reuse`: slots already running (by chain item) that are kept as they are, untouched — adding a
+    /// plug-in while monitoring loads only the new one; the others never stop or restart.
+    static func make(_ items: [VE22ChainItem], sampleRate: Double, reuse: [UUID: Slot] = [:],
+                     completion: @escaping (PluginChain?, [String]) -> Void) {
         let hostable = items.filter { AUScanner.description($0.plugin) != nil }
         guard !hostable.isEmpty else { completion(nil, []); return }
         guard let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 2) else { completion(nil, ["Unsupported sample rate"]); return }
@@ -340,6 +343,7 @@ final class PluginChain {
         var problems: [String] = []
         let group = DispatchGroup()
         for (index, item) in hostable.enumerated() {
+            if let kept = reuse[item.id] { loaded[index] = kept; continue }
             group.enter()
             PluginEditors.unit(for: item) { unit, error in
                 DispatchQueue.main.async {
@@ -490,8 +494,8 @@ final class PluginChain {
             .reduce(0) { $0 + Double($1.delayFrames(sampleRate: sampleRate)) / sampleRate }
     }
 
-    func shutdown() {
-        for slot in slots { slot.unit.deallocateRenderResources() }
+    func shutdown(keeping kept: Set<UUID> = []) {
+        for slot in slots where !kept.contains(slot.item.id) { slot.unit.deallocateRenderResources() }
     }
 }
 

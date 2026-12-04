@@ -871,10 +871,56 @@ extension Studio {
                         let dryLevel = ChainSignals.db(ChainSignals.peak(processed[dry..<min(processed.count, dry + burst)]))
                         chainCheck(6, group, "the echo comes out 250 ms later (OUT differs from IN)", echo != nil && abs(gap - 250) < 3 && echoLevel > dryLevel - 12,
                                    echo == nil ? "no echo after the click" : String(format: "echo %.1f ms after the click, %.1f dB vs the click's %.1f dB", gap, echoLevel, dryLevel))
-                        finish()
+                        chainCheck(6, group, "adding it didn't restart the audio", router.starts == startsAtBegin,
+                                   "audio started \(router.starts - startsAtBegin + 1) time(s)")
+                        addSecond(slot)
                     }
                 }
             }
+            // A second plug-in while AUDelay runs: AUDelay keeps the same running slot (never reloaded),
+            // keeps rendering through the change, and nothing restarts. Then AUDelay is taken out.
+            func addSecond(_ first: PluginChain.Slot) {
+                let limiter = Self.applePlugin("AUPeakLimiter", "lmtr")
+                if !plugins.contains(where: { $0.id == limiter.id }) { plugins.append(limiter) }
+                _ = router.finish.takeDiff()
+                let rendersBefore = first.renders
+                addPlugins([limiter.id])
+                guard let second = chain.first(where: { $0.plugin.id == limiter.id }) else {
+                    chainCheck(6, group, "a second plug-in goes in while the first runs", false, "the rack didn't add it"); finish(); return
+                }
+                let began = Date()
+                func wait() {
+                    if let s2 = router.before?.slot(for: second.id) {
+                        let same = router.before?.slot(for: item.id) === first
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [self] in
+                            chainCheck(6, group, "a second plug-in joins the running audio", s2.renders > 0,
+                                       String(format: "in %.1f s, %d render calls", Date().timeIntervalSince(began), s2.renders))
+                            chainCheck(6, group, "the first plug-in keeps running untouched", same && first.renders > rendersBefore,
+                                       "same slot: \(same), \(first.renders - rendersBefore) render calls meanwhile")
+                            let diff = router.finish.takeDiff()
+                            chainCheck(6, group, "left and right stay identical (mono mic)", diff < 1e-5,
+                                       diff < 1e-5 ? "L = R at the output" : String(format: "L/R differ %.0f dB", 20 * log10(diff)))
+                            removeFirst(first, s2)
+                        }
+                    } else if Date().timeIntervalSince(began) > 8 {
+                        chainCheck(6, group, "a second plug-in joins the running audio", false, "not in the audio after 8 s"); finish()
+                    } else { DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { wait() } }
+                }
+                wait()
+            }
+            func removeFirst(_ first: PluginChain.Slot, _ s2: PluginChain.Slot) {
+                let rendersBefore = s2.renders
+                removeFromChain(item.id)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [self] in
+                    let gone = router.before?.slot(for: item.id) == nil
+                    let kept = router.before?.slot(for: s2.item.id) === s2
+                    chainCheck(6, group, "taking a plug-in out works live", gone && kept && s2.renders > rendersBefore,
+                               "AUDelay \(gone ? "gone" : "still there"), limiter same slot \(kept), \(s2.renders - rendersBefore) render calls")
+                    chainCheck(6, group, "nothing restarted the audio", router.starts == startsAtBegin, "audio started \(router.starts - startsAtBegin + 1) time(s)")
+                    finish()
+                }
+            }
+            let startsAtBegin = router.starts
             waitForSlot()
         }
     }
