@@ -13,7 +13,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Check views build with Swift 5.7 (macOS 12 tools)
-        run: python3 scripts/check-viewbuilder.py Studio.swift Interface.swift PlayUI.swift Audio.swift DSP.swift PluginHost.swift Engine.swift AudioAnalysis.swift
+        run: python3 scripts/check-viewbuilder.py Studio.swift Interface.swift PlayUI.swift Audio.swift DSP.swift PluginHost.swift ChainTest.swift CrashWatch.swift Engine.swift AudioAnalysis.swift
       - name: Run engine tests
         run: |
           xcrun swiftc -O Catalog.swift Factory.swift Engine.swift AudioAnalysis.swift Probe.swift Controls.swift DSP.swift PluginScan.swift Names.swift Tests/main.swift -o "$RUNNER_TEMP/ve22-tests"
@@ -74,7 +74,7 @@ jobs:
           fi
           ARCHIVE="VE22-Studio-v${VERSION}.zip"
           chmod +x 'Build and Launch.command'
-          zip "$ARCHIVE" Catalog.swift Factory.swift Engine.swift AudioAnalysis.swift Audio.swift Probe.swift Controls.swift DSP.swift PluginScan.swift PluginHost.swift Names.swift Studio.swift Interface.swift PlayUI.swift MIDI.c MIDI.h Pedal.jpg 'Build and Launch.command'
+          zip "$ARCHIVE" Catalog.swift Factory.swift Engine.swift AudioAnalysis.swift Audio.swift Probe.swift Controls.swift DSP.swift PluginScan.swift PluginHost.swift ChainTest.swift CrashWatch.swift Names.swift Studio.swift Interface.swift PlayUI.swift MIDI.c MIDI.h Pedal.jpg 'Build and Launch.command'
           HASH=$(shasum -a 256 "$ARCHIVE" | cut -d ' ' -f 1)
           URL="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$ARCHIVE"
           APP_ARCHIVE="VE22-Studio-App-v${VERSION}.zip"

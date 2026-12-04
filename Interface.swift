@@ -9,17 +9,49 @@ import UniformTypeIdentifiers
 
 @main struct VE22App: App {
     init() {
+        // Crash and freeze reporting (CrashWatch.swift), before anything else can go wrong.
+        let headless = ["--plugintest-one", "--plugintest-chain", "--plugintest-list"].contains(where: CommandLine.arguments.contains)
+        CrashWatch.shared.start(version: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "", headless: headless)
+        if !headless && CommandLine.arguments.count > 1 {
+            for r in CrashWatch.shared.found { print("{\"previousProblem\": \"\(r.summary.replacingOccurrences(of: "\"", with: "'"))\"}") }
+        }
         // `VE22Studio --selftest [seconds]`: runs input monitoring, prints a JSON
         // report of the mic and audio path to the terminal, and quits.
         if let i = CommandLine.arguments.firstIndex(of: "--selftest") {
             let seconds = CommandLine.arguments.dropFirst(i + 1).first.flatMap(Double.init) ?? 6
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { Studio.shared.runSelfTest(seconds: seconds) }
         }
-        if let i = CommandLine.arguments.firstIndex(of: "--plugintest-all") {
+        // `VE22Studio --chaintest [--parts 1,2,4] [--plugins "Orion,L2"]`: the chain test (ChainTest.swift).
+        if CommandLine.arguments.contains("--chaintest") {
+            let args = CommandLine.arguments
+            func value(_ flag: String) -> String? { args.firstIndex(of: flag).flatMap { args.dropFirst($0 + 1).first } }
+            let parts = Set((value("--parts") ?? "1,2,3,4,5").split(separator: ",").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) })
+            let names = (value("--plugins") ?? "").split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { Studio.shared.runChainTest(parts: parts, names: names, quit: true) }
+        }
+        // One plug-in or chain per launch, with no window (scripts/plugin-sweep.py runs these).
+        if ["--plugintest-one", "--plugintest-chain", "--plugintest-list"].contains(where: CommandLine.arguments.contains) {
+            NSApplication.shared.setActivationPolicy(.prohibited)
+        }
+        if CommandLine.arguments.contains("--plugintest-list") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { Studio.shared.runPluginSweep(maxPlugins: nil, listOnly: true) }
+        } else if let i = CommandLine.arguments.firstIndex(of: "--plugintest-one"), let id = CommandLine.arguments.dropFirst(i + 1).first {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { Studio.shared.runPluginSweep(maxPlugins: nil, only: id) }
+        } else if let i = CommandLine.arguments.firstIndex(of: "--plugintest-chain"), let ids = CommandLine.arguments.dropFirst(i + 1).first {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { Studio.shared.runPluginSweep(maxPlugins: nil, chainIDs: ids.components(separatedBy: ",")) }
+        } else if let i = CommandLine.arguments.firstIndex(of: "--plugintest-all") {
             let limit = CommandLine.arguments.dropFirst(i + 1).first.flatMap(Int.init)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { Studio.shared.runPluginSweep(maxPlugins: limit) }
         } else if CommandLine.arguments.contains("--plugintest") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { Studio.shared.runPluginTestOnly() }
+        }
+        // `VE22Studio --freezetest`: blocks the window for 7 s, to check freeze reporting.
+        if CommandLine.arguments.contains("--freezetest") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                CrashWatch.shared.note("Freeze test (blocking the window for 7 s)")
+                Thread.sleep(forTimeInterval: 7)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 12) { exit(0) }
         }
         // `VE22Studio --checklist`: the testing checklist items that need no clicking.
         if CommandLine.arguments.contains("--checklist") {
@@ -159,11 +191,14 @@ struct Dashboard: View {
         }
         .frame(minWidth: 1040, minHeight: 720)
         .overlay(TalkNowOverlay(m: m))
+        .overlay(CrashBanner(m: m), alignment: .top)
         .onAppear {
+            m.reportCrashes()
             if m.page == "Memories" { m.page = "Play" }
             m.startConnectionMonitor()
             if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined { m.requestMicrophoneAccess() }
             m.resumeAfterMicRestart()
+            m.checkLicenses()
             m.checkUpdate()
             m.shareOnLaunch()
         }
@@ -688,6 +723,7 @@ struct ChainView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 22) {
             rack
+            ChainTestCard(m: m).card()
             library
         }
         .onAppear {
@@ -764,6 +800,8 @@ struct ChainView: View {
 
     private func row(_ p: VE22Plugin) -> some View {
         let on = selected.contains(p.id)
+        // Greyed with the reason when its license or hardware isn't on this Mac.
+        let reason = PluginLicenses.skipReason(p)
         return HStack(spacing: 8) {
             PluginIcon(plugin: p, size: 22)
             Text(p.format.rawValue).font(.caption2.bold()).padding(.horizontal, 4).padding(.vertical, 1)
@@ -773,7 +811,11 @@ struct ChainView: View {
                 Text([p.vendor, p.category].filter { !$0.isEmpty }.joined(separator: " • ")).font(.caption2).foregroundColor(on ? .white.opacity(0.8) : .secondary).lineLimit(1)
             }
             Spacer(minLength: 0)
+            if let reason = reason {
+                Text(reason).font(.caption2.bold()).foregroundColor(.orange).lineLimit(1)
+            }
         }
+        .opacity(reason == nil ? 1 : 0.45)
         .padding(7)
         .background(RoundedRectangle(cornerRadius: 8).fill(on ? Color.accentColor : Color.secondary.opacity(0.08)))
         .foregroundColor(on ? .white : .primary)
@@ -879,13 +921,13 @@ struct PluginPicker: View {
     @State private var query = ""
 
     private var rows: [VE22Plugin] {
-        m.usablePlugins.filter { p in query.isEmpty || [p.name, p.vendor, p.category].contains { $0.localizedCaseInsensitiveContains(query) } }
+        m.pickablePlugins.filter { p in query.isEmpty || [p.name, p.vendor, p.category].contains { $0.localizedCaseInsensitiveContains(query) } }
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             TextField("Search plug-ins", text: $query).textFieldStyle(.roundedBorder)
-            if m.usablePlugins.isEmpty {
+            if m.pickablePlugins.isEmpty {
                 Text(m.scanning ? "Scanning…" : "No plug-ins yet.").foregroundColor(.secondary)
                 Button("Scan for plug-ins") { m.scanPlugins() }.disabled(m.scanning)
             }
@@ -1228,6 +1270,47 @@ struct SettingsView: View {
         case "Learn Device": LearnView(m: m)
         case "Updates": UpdatesView(m: m)
         default: BlockEditor(m: m, block: m.page)
+        }
+    }
+}
+
+/// "Test chain": proves audio passes the chain correctly (Apple plug-ins with known
+/// results, then the plug-ins in your rack) and shows ✓ or ✗ for each check.
+struct ChainTestCard: View {
+    @ObservedObject var m: Studio
+    @State private var showAll = false
+
+    private var shown: [ChainCheck] {
+        let failed = m.chainTestChecks.filter { !$0.pass && !$0.skipped }
+        return showAll ? m.chainTestChecks : (failed.isEmpty ? Array(m.chainTestChecks.suffix(6)) : failed)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                Button(m.chainTesting ? "Testing…" : "Test chain") { m.runChainTest(parts: [1, 2], useChain: true) }
+                    .disabled(m.chainTesting)
+                Text(m.chainTestStatus.isEmpty ? "Checks that audio passes through the chain correctly: Apple plug-ins with known results, then the plug-ins in your rack." : m.chainTestStatus)
+                    .font(.caption).foregroundColor(.secondary)
+                Spacer()
+                if !m.chainTestChecks.isEmpty {
+                    Button(showAll ? "Show less" : "Show all \(m.chainTestChecks.count)") { showAll.toggle() }.buttonStyle(.link)
+                }
+            }
+            ForEach(shown) { c in ChainCheckRow(check: c) }
+        }
+    }
+}
+
+struct ChainCheckRow: View {
+    let check: ChainCheck
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(check.skipped ? "–" : check.pass ? "✓" : "✗").bold().foregroundColor(check.skipped ? .secondary : check.pass ? .green : .red)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("\(check.group): \(check.name)").font(.callout)
+                Text(check.detail).font(.caption2).foregroundColor(.secondary)
+            }
         }
     }
 }

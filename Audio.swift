@@ -1162,18 +1162,25 @@ final class LoopTest {
     private var recorded = 0
     private(set) var recordStart: UInt64 = 0
     private var armed = false
+    /// The same input after the plug-ins (chain test), recorded alongside the raw mic.
+    private var processed: UnsafeMutablePointer<Float>
+    private var processedCount = 0
+    /// Silences the monitored audio while recording, so it can't feed back (chain test).
+    var silenceOutput = false
     let sampleRate: Double
 
     init(sampleRate: Double) {
         self.sampleRate = sampleRate
         capacity = Int(sampleRate * 2)
         recording = .allocate(capacity: capacity)
+        processed = .allocate(capacity: capacity)
         lock = .allocate(capacity: 1)
         lock.initialize(to: os_unfair_lock())
     }
 
     deinit {
         recording.deallocate()
+        processed.deallocate()
         lock.deinitialize(count: 1); lock.deallocate()
     }
 
@@ -1184,6 +1191,7 @@ final class LoopTest {
         playIndex = 0
         playedAt = 0
         recorded = 0
+        processedCount = 0
         recordStart = 0
         armed = true
         os_unfair_lock_unlock(lock)
@@ -1193,6 +1201,7 @@ final class LoopTest {
     func play(_ l: UnsafeMutablePointer<Float>, _ r: UnsafeMutablePointer<Float>, _ n: Int, host: UInt64) {
         guard os_unfair_lock_trylock(lock) else { return }
         defer { os_unfair_lock_unlock(lock) }
+        if silenceOutput && armed { memset(l, 0, n * 4); memset(r, 0, n * 4) }
         guard playIndex >= 0 else { return }
         if playIndex == 0 { playedAt = host }
         var i = 0
@@ -1216,10 +1225,26 @@ final class LoopTest {
         if recorded >= capacity { armed = false }
     }
 
+    /// Audio thread, input side after the plug-ins: records what the chain made of the mic.
+    func recordProcessed(_ p: UnsafePointer<Float>, _ n: Int) {
+        guard os_unfair_lock_trylock(lock) else { return }
+        defer { os_unfair_lock_unlock(lock) }
+        guard armed else { return }
+        let count = min(n, capacity - processedCount)
+        if count > 0 { memcpy(processed + processedCount, p, count * 4); processedCount += count }
+    }
+
+    /// Main thread: the processed recording so far (call before `take`).
+    func takeProcessed() -> [Float] {
+        os_unfair_lock_lock(lock)
+        defer { os_unfair_lock_unlock(lock) }
+        return Array(UnsafeBufferPointer(start: processed, count: processedCount))
+    }
+
     /// Main thread: what was recorded so far.
     func take() -> [Float] {
         os_unfair_lock_lock(lock)
-        defer { armed = false; os_unfair_lock_unlock(lock) }
+        defer { armed = false; silenceOutput = false; os_unfair_lock_unlock(lock) }
         return Array(UnsafeBufferPointer(start: recording, count: recorded))
     }
 }
@@ -1303,7 +1328,7 @@ final class AudioRouter {
 
     /// Runs a block of audio through the plug-ins and the virtual pedal in
     /// pieces the plug-ins accept, so nothing is dropped at large buffers.
-    private static func run(_ left: UnsafeMutablePointer<Float>, _ right: UnsafeMutablePointer<Float>, _ mono: UnsafeMutablePointer<Float>,
+    static func run(_ left: UnsafeMutablePointer<Float>, _ right: UnsafeMutablePointer<Float>, _ mono: UnsafeMutablePointer<Float>,
                             _ n: Int, before: PluginChain?, processor: VE22Processor?, after: PluginChain?) {
         var done = 0
         while done < n {
@@ -1369,6 +1394,7 @@ final class AudioRouter {
                 loop.record(p, n, host: host)
                 AudioRouter.copy(p, gain.pointee, l, r, n)
                 AudioRouter.run(l, r, mono, n, before: before, processor: processor, after: after)
+                loop.recordProcessed(l, n)
             }
             io.output = { l, r, n, host in
                 guardian.process(l, r, n, sampleRate: rate)
@@ -1412,6 +1438,7 @@ final class AudioRouter {
                     AudioRouter.copy(p, gain.pointee, l, r, n)
                 }
                 AudioRouter.run(l, r, mono, n, before: before, processor: processor, after: after)
+                loop.recordProcessed(l, n)
                 guardian.process(l, r, n, sampleRate: duplexRate)
                 loop.play(l, r, n, host: host)
                 outMeter.note(l, n)
@@ -1462,6 +1489,7 @@ final class AudioRouter {
                     AudioRouter.copy(p, gain.pointee, left, right, n)
                 }
                 AudioRouter.run(left, right, mono, n, before: before, processor: processor, after: after)
+                loop.recordProcessed(left, n)
                 ring.write(left: left, right: right, frames: n)
                 loadMeter.note(start: began, frames: n, sampleRate: captureRate)
             }

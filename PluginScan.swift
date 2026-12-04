@@ -19,6 +19,8 @@ struct VE22Plugin: Codable, Hashable, Identifiable {
     var auManufacturer: UInt32?
     /// Whether this version of the app can run it in the chain.
     var hostable: Bool
+    /// Copy protection: "iLok", "eLicenser", "Steinberg Licensing", "" none; nil until checked (saved, checked once).
+    var protection: String? = nil
 
     var id: String {
         switch format {

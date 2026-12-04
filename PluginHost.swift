@@ -115,29 +115,74 @@ final class PluginChain {
         /// Result of the last render, and how many renders failed (audio passes through untouched then).
         var lastStatus: OSStatus = noErr
         var failedRenders = 0
+        /// How much of the plug-in's output is heard (0 bypassed … 1 on); it glides over
+        /// 10 ms when `bypassed` changes, so switching a plug-in off mid-note doesn't click.
+        var mix: Float = -1
+        /// Jumps straight to the current bypass setting (before a fresh render).
+        func snap() { mix = bypassed ? 0 : 1 }
 
-        init(item: VE22ChainItem, unit: AUAudioUnit, format: AVAudioFormat) {
+        init(item: VE22ChainItem, unit: AUAudioUnit, format: AVAudioFormat, outputFormat: AVAudioFormat? = nil) {
             self.item = item
             self.unit = unit
             render = unit.renderBlock
             input = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4096)!
-            output = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4096)!
+            output = AVAudioPCMBuffer(pcmFormat: outputFormat ?? format, frameCapacity: 4096)!
             bypassed = item.bypassed
             let source = input
-            pull = { _, _, frameCount, _, inputData in
+            pull = { [unowned self] _, _, frameCount, _, inputData in
                 let list = UnsafeMutableAudioBufferListPointer(inputData)
-                let n = Int(frameCount)
+                let n = min(Int(frameCount), 4096)
+                let missing = max(0, n - (queued - taken))
+                paddedFrames += missing
                 guard let channels = source.floatChannelData else { return noErr }
-                for i in 0..<min(list.count, 2) {
-                    if let data = list[i].mData {
-                        memcpy(data, channels[i], n * 4)
+                let mask = Slot.queueSize - 1
+                for c in 0..<min(list.count, 2) {
+                    if list[c].mData == nil { list[c].mData = UnsafeMutableRawPointer(channels[c]) }
+                    guard let out = list[c].mData?.assumingMemoryBound(to: Float.self) else { continue }
+                    for i in 0..<missing { out[i] = 0 }
+                    if list.count == 1 {
+                        // A mono-input plug-in (Waves "(m)", "(m->s)"): both channels, averaged.
+                        for i in 0..<(n - missing) { let k = (taken + i) & mask; out[missing + i] = 0.5 * (queueL[k] + queueR[k]) }
                     } else {
-                        list[i].mData = UnsafeMutableRawPointer(channels[i])
+                        let queue = c == 0 ? queueL : queueR
+                        for i in 0..<(n - missing) { out[missing + i] = queue[(taken + i) & mask] }
                     }
-                    list[i].mDataByteSize = UInt32(n * 4)
+                    list[c].mDataByteSize = UInt32(n * 4)
                 }
+                taken += n - missing
                 return noErr
             }
+        }
+
+        /// The audio waiting for the plug-in. Most plug-ins take exactly the block they render,
+        /// but some read ahead (Apple's time/pitch asks for 512 samples per 256-sample block):
+        /// they get silence at the start once, which then stays as delay (`paddedFrames`).
+        private static let queueSize = 16384
+        private let queueL = UnsafeMutablePointer<Float>.allocate(capacity: Slot.queueSize)
+        private let queueR = UnsafeMutablePointer<Float>.allocate(capacity: Slot.queueSize)
+        private var queued = 0, taken = 0
+        private(set) var paddedFrames = 0
+
+        deinit {
+            queueL.deallocate()
+            queueR.deallocate()
+        }
+
+        /// Audio thread: the next block of input, for the plug-in to take.
+        func enqueue(_ left: UnsafePointer<Float>, _ right: UnsafePointer<Float>, _ n: Int) {
+            let mask = Slot.queueSize - 1
+            for i in 0..<n {
+                queueL[(queued + i) & mask] = left[i]
+                queueR[(queued + i) & mask] = right[i]
+            }
+            queued += n
+            if queued - taken > Slot.queueSize { taken = queued - Slot.queueSize }
+        }
+
+        /// Forgets queued input (when the plug-in is skipped or reset).
+        func clearInput() {
+            taken = queued
+            paddedFrames = 0
         }
     }
 
@@ -175,15 +220,26 @@ final class PluginChain {
                     }
                     do {
                         if unit.renderResourcesAllocated { unit.deallocateRenderResources() }
-                        if unit.inputBusses.count > 0 { try unit.inputBusses[0].setFormat(format) }
-                        if unit.outputBusses.count > 0 { try unit.outputBusses[0].setFormat(format) }
+                        // Stereo in and out; else mono in, stereo out (Waves "(m->s)"); else mono (Waves "(m)").
+                        let mono = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1)!
+                        var outFormat = format, lastError: Error?
+                        for (i, o) in [(format, format), (mono, format), (mono, mono)] {
+                            do {
+                                if unit.inputBusses.count > 0 { try unit.inputBusses[0].setFormat(i) }
+                                if unit.outputBusses.count > 0 { try unit.outputBusses[0].setFormat(o) }
+                                outFormat = o
+                                lastError = nil
+                                break
+                            } catch { lastError = error }
+                        }
+                        if let e = lastError { throw e }
                         // Audio Units load with their input switched off: without this they never
                         // ask for the audio, every render fails, and the voice passes untouched.
                         if unit.inputBusses.count > 0 { unit.inputBusses[0].isEnabled = true }
                         if unit.outputBusses.count > 0 { unit.outputBusses[0].isEnabled = true }
                         unit.maximumFramesToRender = 4096
                         try unit.allocateRenderResources()
-                        loaded[index] = Slot(item: item, unit: unit, format: format)
+                        loaded[index] = Slot(item: item, unit: unit, format: format, outputFormat: outFormat)
                     } catch {
                         problems.append("\(item.plugin.name) needs a different audio format: \(error.localizedDescription)")
                     }
@@ -199,7 +255,10 @@ final class PluginChain {
     /// Runs every slot on stereo audio, in place. Audio thread.
     func process(left: UnsafeMutablePointer<Float>, right: UnsafeMutablePointer<Float>, frames: Int) {
         let n = min(frames, 4096)
-        for slot in slots where !slot.bypassed {
+        for slot in slots {
+            let target: Float = slot.bypassed ? 0 : 1
+            if slot.mix < 0 { slot.mix = target }
+            if slot.mix == 0 && target == 0 { slot.clearInput(); continue }
             let began = mach_absolute_time()
             defer {
                 let used = Double(mach_absolute_time() &- began) * PluginChain.nanosPerTick / 1e9
@@ -209,8 +268,8 @@ final class PluginChain {
             // The buffers must say how much audio they hold, or the render is refused.
             slot.input.frameLength = AVAudioFrameCount(n)
             slot.output.frameLength = AVAudioFrameCount(n)
-            memcpy(inChannels[0], left, n * 4)
-            memcpy(inChannels[1], right, n * 4)
+            _ = inChannels
+            slot.enqueue(left, right, n)
             let list = UnsafeMutableAudioBufferListPointer(slot.output.mutableAudioBufferList)
             for i in 0..<min(list.count, 2) {
                 list[i].mData = UnsafeMutableRawPointer(outChannels[i])
@@ -222,9 +281,25 @@ final class PluginChain {
             time.mFlags = .sampleTimeValid
             let status = slot.render(&flags, &time, AUAudioFrameCount(n), 0, slot.output.mutableAudioBufferList, slot.pull)
             slot.lastStatus = status
-            guard status == noErr else { slot.failedRenders += 1; continue }
-            if list.count > 0, let l = list[0].mData { memcpy(left, l, n * 4) }
-            if list.count > 1, let r = list[1].mData { memcpy(right, r, n * 4) } else if list.count > 0, let l = list[0].mData { memcpy(right, l, n * 4) }
+            guard status == noErr, list.count > 0, let lw = list[0].mData?.assumingMemoryBound(to: Float.self) else {
+                if status != noErr { slot.failedRenders += 1 }
+                continue
+            }
+            let rw = list.count > 1 ? (list[1].mData?.assumingMemoryBound(to: Float.self) ?? lw) : lw
+            if slot.mix == 1 && target == 1 {
+                memcpy(left, lw, n * 4)
+                memcpy(right, rw, n * 4)
+            } else {
+                // Crossfade between the dry input (still in left/right) and the plug-in.
+                let step = Float(1 / (0.01 * sampleRate))
+                var m = slot.mix
+                for i in 0..<n {
+                    m = target > m ? min(target, m + step) : max(target, m - step)
+                    left[i] += (lw[i] - left[i]) * m
+                    right[i] += (rw[i] - right[i]) * m
+                }
+                slot.mix = m
+            }
         }
         sampleTime += Double(n)
     }
@@ -244,7 +319,7 @@ final class PluginChain {
     func slot(for id: UUID) -> Slot? { slots.first { $0.item.id == id } }
 
     /// Delay the plug-ins add (look-ahead), in seconds, not counting bypassed ones.
-    var latency: Double { slots.filter { !$0.bypassed }.reduce(0) { $0 + max(0, $1.unit.latency) } }
+    var latency: Double { slots.filter { !$0.bypassed }.reduce(0) { $0 + max(0, $1.unit.latency) + Double($1.paddedFrames) / sampleRate } }
 
     func shutdown() {
         for slot in slots { slot.unit.deallocateRenderResources() }
@@ -288,7 +363,9 @@ enum PluginEditors {
             completion(nil, "this VST3 has no Audio Unit version installed, so it can't run yet")
             return
         }
+        CrashWatch.shared.note("Loading plug-in \(item.plugin.vendor) \(item.plugin.name)")
         AUAudioUnit.instantiate(with: description, options: []) { unit, error in
+            CrashWatch.shared.note("Loaded plug-in \(item.plugin.name)")
             DispatchQueue.main.async {
                 guard let unit = unit else { completion(nil, error?.localizedDescription ?? "couldn't load"); return }
                 if let state = item.state,
@@ -405,8 +482,7 @@ enum PluginInfo {
         return p.name.hasPrefix("UAD ") || p.name == "Console Recall" || vendor == "uaudio"
     }
 
-    /// Checked once per run: plugging in an Apollo means restarting the app anyway.
-    static let uadHardwareConnected = AudioDevices.hasUADHardware()
+    static var uadHardwareConnected: Bool { PluginLicenses.status.uadDevice != nil }
 
     static func kind(_ p: VE22Plugin) -> String {
         switch p.auType {
@@ -519,5 +595,147 @@ struct PluginHoverModifier: ViewModifier {
 extension View {
     func pluginHoverCard(_ plugin: VE22Plugin, _ m: Studio, edge: Edge = .trailing) -> some View {
         modifier(PluginHoverModifier(plugin: plugin, m: m, edge: edge))
+    }
+}
+
+/// What this Mac has for protected plug-ins: iLok (PACE), Steinberg's eLicenser and
+/// Steinberg Licensing, and Universal Audio DSP hardware. Tests only load what can run.
+struct LicenseStatus: Equatable {
+    /// The PACE license service is installed and running (licenses on a USB key, the Mac or iLok Cloud).
+    var iLok = false
+    var iLokKey = false
+    /// "USB key found" or "Soft-eLicenser" when the eLicenser Control Center is installed with a license store.
+    var eLicenser: String?
+    /// Steinberg Activation Manager (Steinberg Licensing, no key needed).
+    var steinbergActivation = false
+    /// The Universal Audio DSP device found (Apollo, Satellite, Arrow, Twin, UAD-2), if any.
+    var uadDevice: String?
+    var checkedHardware = false
+
+    var iLokText: String { iLok ? "found" + (iLokKey ? " (USB key plugged in)" : " (licenses on this Mac or in iLok Cloud)") : "not found" }
+    var eLicenserText: String { eLicenser ?? (checkedHardware ? "not found" : "checking…") }
+    var uadText: String { uadDevice ?? (checkedHardware ? "none" : "checking…") }
+}
+
+enum PluginLicenses {
+    private(set) static var status: LicenseStatus = quickCheck(keys: "")
+
+    private static func output(_ path: String, _ args: [String]) -> String {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: path)
+        p.arguments = args
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = FileHandle.nullDevice
+        guard (try? p.run()) != nil else { return "" }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        // Not waitUntilExit(): it runs the run loop, which can start other work mid-launch.
+        while p.isRunning { usleep(1000) }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    private static func exists(_ path: String) -> Bool { FileManager.default.fileExists(atPath: path) }
+
+    /// `keys`: system_profiler's USB/Thunderbolt/PCI listing, or "" for the fast check.
+    private static func quickCheck(keys: String) -> LicenseStatus {
+        var s = LicenseStatus()
+        let processes = output("/bin/ps", ["-axo", "comm"]).lowercased()
+        s.iLok = exists("/Library/Application Support/PACEAntiPiracy") && ["licensedaemon", "ldsvc", "pace license"].contains { processes.contains($0) }
+        let lines = keys.components(separatedBy: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+        let lower = lines.map { $0.lowercased() }
+        s.iLokKey = lower.contains { $0.contains("ilok") }
+        // eLicenser: the Control Center plus a USB key or a Soft-eLicenser (a license file on this Mac).
+        let elcc = exists("/Applications/eLicenser Control Center.app") || exists("/Library/Application Support/eLicenser")
+        let usbKey = lower.contains { l in ["steinberg", "elicenser", "syncrosoft", "viennakey"].contains { l.contains($0) } }
+        let softStore = (try? FileManager.default.contentsOfDirectory(atPath: "/Library/Application Support/Syncrosoft"))?.isEmpty == false
+        if elcc && usbKey { s.eLicenser = "USB key found" } else if elcc && softStore { s.eLicenser = "Soft-eLicenser" }
+        s.steinbergActivation = exists("/Applications/Steinberg Activation Manager.app")
+        if AudioDevices.hasUADHardware() { s.uadDevice = "Universal Audio interface" }
+        else if let line = lines.first(where: { l in
+            let t = l.lowercased()
+            return (["apollo", "satellite", "arrow", "uad-2", "uad2"].contains { t.contains($0) } || t.contains("twin") && t.contains("universal audio"))
+                && !t.contains("volt")
+        }) { s.uadDevice = line.trimmingCharacters(in: CharacterSet(charactersIn: ":")) }
+        else if processes.contains("ua mixer engine") { s.uadDevice = "UA Mixer Engine running" }
+        return s
+    }
+
+    /// The full check (a few seconds, any thread): also USB keys and Thunderbolt/PCI devices.
+    @discardableResult static func refresh() -> LicenseStatus {
+        var s = quickCheck(keys: output("/usr/sbin/system_profiler", ["SPUSBDataType", "SPThunderboltDataType", "SPPCIDataType"]))
+        s.checkedHardware = true
+        status = s
+        return s
+    }
+
+    // MARK: Which protection a plug-in uses
+
+    static let iLokVendors = ["slate digital", "soundtoys", "antares", "eventide", "mcdsp", "sonnox", "universal audio (uadx)"]
+    static let eLicenserVendors = ["vienna symphonic library", "vsl"]
+
+    /// "iLok", "eLicenser", "Steinberg Licensing", or "" (none), from the plug-in's own files.
+    static func detect(_ p: VE22Plugin) -> String {
+        let vendor = p.vendor.lowercased(), name = p.name.lowercased()
+        if name.hasPrefix("uadx") || (name.hasPrefix("spark") && vendor.contains("universal audio")) { return "iLok" }
+        if let url = bundleURL(p) {
+            if exists(url.appendingPathComponent("Contents/__Pace_Eden.bundle").path) { return "iLok" }
+            if let exe = Bundle(url: url)?.executableURL, let data = try? Data(contentsOf: exe, options: .alwaysMapped) {
+                func has(_ markers: [String]) -> Bool { markers.contains { data.range(of: Data($0.utf8)) != nil } }
+                if has(["pace4eden", "paceap", "PACE Anti-Piracy"]) { return "iLok" }
+                // Steinberg's own names only: Plugin Alliance's "PluginAllianceLicenser" contains "eLicenser".
+                if has(["Syncrosoft", "Synsoft", "Steinberg eLicenser", "eLicenser Control Center"]) { return "eLicenser" }
+                if has(["Steinberg Activation", "SteinbergLicensing", "Steinberg Licensing"]) { return "Steinberg Licensing" }
+                return ""
+            }
+        }
+        if iLokVendors.contains(where: { vendor.contains($0) }) { return "iLok" }
+        if eLicenserVendors.contains(where: { vendor == $0 }) { return "eLicenser" }
+        return ""
+    }
+
+    private static func bundleURL(_ p: VE22Plugin) -> URL? {
+        if let path = p.path { return URL(fileURLWithPath: path) }
+        guard let d = AUScanner.description(p) else { return nil }
+        return AVAudioUnitComponentManager.shared().components(matching: d).first?.componentURL
+    }
+
+    /// Fills in `protection` for plug-ins not checked yet. Returns whether anything changed.
+    static func mark(_ plugins: inout [VE22Plugin]) -> Bool {
+        var changed = false
+        for i in plugins.indices where plugins[i].protection == nil {
+            plugins[i].protection = detect(plugins[i])
+            changed = true
+        }
+        return changed
+    }
+
+    static func protection(_ p: VE22Plugin) -> String { p.protection ?? detect(p) }
+    /// Protected plug-ins may show a license dialog: tests load them last, one at a time.
+    static func isProtected(_ p: VE22Plugin) -> Bool { !protection(p).isEmpty }
+
+    // MARK: Plug-ins whose license failed in this app
+
+    private static var problemsURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Documents/VE22 Studio/license-problems.json")
+    }
+    static var licenseProblems: [String: String] {
+        (try? Data(contentsOf: problemsURL)).flatMap { try? JSONDecoder().decode([String: String].self, from: $0) } ?? [:]
+    }
+    static func markLicenseProblem(_ id: String, _ note: String) {
+        var all = licenseProblems
+        all[id] = note
+        try? JSONEncoder().encode(all).write(to: problemsURL, options: .atomic)
+    }
+
+    /// Why automatic tests and the picker leave a plug-in out (nil: it can run here).
+    static func skipReason(_ p: VE22Plugin) -> String? {
+        if PluginInfo.needsUADHardware(p) && status.uadDevice == nil { return "Needs UAD hardware" }
+        if licenseProblems[PluginInfo.testKey(p)] != nil || licenseProblems[p.id] != nil { return "License problem" }
+        switch protection(p) {
+        case "iLok" where !status.iLok: return "Needs iLok"
+        case "eLicenser" where status.eLicenser == nil: return "Needs eLicenser key"
+        case "Steinberg Licensing" where !status.steinbergActivation: return "Needs Steinberg Activation Manager"
+        default: return nil
+        }
     }
 }

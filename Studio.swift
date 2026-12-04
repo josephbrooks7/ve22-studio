@@ -314,7 +314,7 @@ final class Studio: ObservableObject {
     @Published var running = false
     @Published var checks = 0
     @Published var replies = 0
-    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.21"
+    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.22"
     let updateURL = "https://github.com/josephbrooks7/ve22-studio/releases/latest/download/manifest.json"
     @Published var updateStatus = "No release feed configured"
     private var connectionMonitor: AnyCancellable?
@@ -1310,7 +1310,7 @@ final class Studio: ObservableObject {
             report("plug-in audio: any block size", abs(rmsDB(odd) - rmsDB(lowOut)) < 0.5 && abs(rmsDB(big) - rmsDB(lowOut)) < 0.5,
                    ["block441DB": rmsDB(odd), "block4096DB": rmsDB(big), "block512DB": rmsDB(lowOut)])
             // Bypass gives back the input exactly.
-            chain.slot(for: lp.id)?.bypassed = true
+            chain.slot(for: lp.id)?.bypassed = true; chain.slot(for: lp.id)?.snap()
             let (bypassed, _) = run(chain, high, silence)
             report("plug-in audio: bypass", bypassed == high, ["identical": bypassed == high])
             chain.shutdown()
@@ -1374,8 +1374,14 @@ final class Studio: ObservableObject {
     /// passes through it properly, then runs chains of them together. Results go to
     /// plugin-audio-tests.json as they come in; a plug-in that crashes the app is marked when
     /// the sweep is run again, and the sweep carries on after it. Prints "sweep done" at the end.
-    func runPluginSweep(maxPlugins: Int?) {
+    ///
+    /// `only` (`--plugintest-one <id>`) tests that one plug-in and quits; `chainIDs`
+    /// (`--plugintest-chain id,id,…`) tests that one chain and quits. One app launch per
+    /// plug-in: macOS can't unload plug-in code, and ~150 in one process ran out of
+    /// thread-local-storage keys and crashed. scripts/plugin-sweep.py drives it.
+    func runPluginSweep(maxPlugins: Int?, only: String? = nil, chainIDs: [String]? = nil, listOnly: Bool = false) {
         selfTesting = true
+        let single = only != nil || chainIDs != nil
         let url = folder.appendingPathComponent("plugin-audio-tests.json")
         var file = (try? Data(contentsOf: url)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
         var results = file["plugins"] as? [String: [String: Any]] ?? [:]
@@ -1389,20 +1395,28 @@ final class Studio: ObservableObject {
             if let data = try? JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys]), let text = String(data: data, encoding: .utf8) { print(text) }
             fflush(stdout)
         }
-        // The plug-in being tested when the app last went down crashed it.
-        let skipUAD = !PluginInfo.uadHardwareConnected
-        let uadNote = "needs Universal Audio hardware (Apollo or UAD-2), none connected — skipped so it can't pop up dialogs"
-        if let crashed = file["inProgress"] as? String {
+        // What this Mac has for protected plug-ins (iLok, eLicenser, UA hardware), checked before each run.
+        let licenses = PluginLicenses.refresh()
+        file["licenses"] = ["iLok": licenses.iLokText, "eLicenser": licenses.eLicenserText, "uadHardware": licenses.uadText,
+                            "steinbergActivationManager": licenses.steinbergActivation]
+        // The plug-in being tested when the app last went down crashed it. A copy-protected one
+        // most likely hit a license or "Corrupted Binary" dialog: never loaded automatically again.
+        if !single, let crashed = file["inProgress"] as? String {
             var r = results[crashed] ?? [:]
-            let isUAD = (r["vendor"] as? String)?.lowercased() == "universal audio" && ((r["name"] as? String)?.hasPrefix("UAD ") ?? false)
-            r["status"] = isUAD && skipUAD ? "skipped" : "fail"
-            r["problems"] = [isUAD && skipUAD ? uadNote : "crashed or stopped responding while loading or processing"]
+            if let p = plugins.first(where: { $0.id == crashed }), PluginLicenses.isProtected(p) {
+                PluginLicenses.markLicenseProblem(crashed, "\(PluginLicenses.protection(p)) plug-in stopped the app while loading")
+                r["status"] = "skipped"
+                r["problems"] = ["License problem: its \(PluginLicenses.protection(p)) copy protection stopped the app — not loaded automatically again"]
+            } else {
+                r["status"] = "fail"
+                r["problems"] = ["crashed or stopped responding while loading or processing"]
+            }
             results[crashed] = r
             file["inProgress"] = nil
             emit(["plugin": r["name"] ?? crashed, "status": "fail", "problems": ["crashed the app"]])
             save()
         }
-        if let crashedChain = file["chainInProgress"] as? String {
+        if !single, let crashedChain = file["chainInProgress"] as? String {
             var chains = file["chains"] as? [String: [String: Any]] ?? [:]
             chains[crashedChain] = ["status": "fail", "problems": ["crashed the app"]]
             file["chains"] = chains
@@ -1412,8 +1426,9 @@ final class Studio: ObservableObject {
         // A fresh scan, so the sweep tests what's installed now.
         let scanned = AUScanner.withoutInstruments(AUScanner.linkTwins(AUScanner.scan() + VST3Scanner.scan()))
         plugins = scanned.kept
+        mergeProtection()
         file["instrumentsLeftOut"] = scanned.dropped.map { "\($0.vendor) \($0.name)" }
-        print("Instruments left out of the library: " + scanned.dropped.map { "\($0.vendor) \($0.name)" }.joined(separator: ", "))
+        if !single { print("Instruments left out of the library: " + scanned.dropped.map { "\($0.vendor) \($0.name)" }.joined(separator: ", ")) }
         let effectTypes: Set<UInt32> = [kAudioUnitType_Effect, kAudioUnitType_MusicEffect]
         var seen = Set<String>()
         var effects = plugins.filter { $0.format == .au && effectTypes.contains($0.auType ?? 0) && seen.insert($0.id).inserted }
@@ -1421,17 +1436,32 @@ final class Studio: ObservableObject {
         // VST3s run through their Audio Unit twin; the ones without one can't be hosted yet.
         let vstOnly = plugins.filter { $0.format == .vst3 && AUScanner.description($0) == nil }
         file["vst3WithoutAudioUnit"] = vstOnly.map { "\($0.vendor) \($0.name)" }
-        // UAD-2 plug-ins without the hardware: not loaded at all (each would show a dialog),
-        // and earlier results for them don't count — they can't process without the DSP.
-        if skipUAD {
-            for p in effects where PluginInfo.needsUADHardware(p) {
-                results[p.id] = ["name": p.name, "vendor": p.vendor, "status": "skipped", "problems": [uadNote]]
+        // Plug-ins whose license or hardware isn't here (UAD-2 without UA hardware, iLok or
+        // eLicenser without it, a license problem before) aren't loaded at all: each would
+        // show a dialog and couldn't process anyway. Earlier results for them don't count.
+        let skipped = effects.filter { PluginLicenses.skipReason($0) != nil }
+        if !single {
+            for p in skipped {
+                results[p.id] = ["name": p.name, "vendor": p.vendor, "status": "skipped", "problems": [PluginLicenses.skipReason(p) ?? ""]]
             }
             save()
         }
-        let todo = effects.filter { results[$0.id] == nil }
-        let batch = maxPlugins.map { Array(todo.prefix($0)) } ?? todo
-        print("VE22 Studio \(installedVersion) plug-in sweep: \(effects.count) effect plug-ins" + (skipUAD ? " (\(effects.filter { PluginInfo.needsUADHardware($0) }.count) UAD-2 skipped: no UA hardware)" : "") + ", \(effects.count - todo.count) already done, testing \(batch.count) now; \(vstOnly.count) VST3 without an Audio Unit version (not hostable)")
+        if let only = only { results[only] = nil }
+        // Copy-protected plug-ins last, so a license dialog can't hold up the rest.
+        let todo = effects.filter { results[$0.id] == nil && PluginLicenses.skipReason($0) == nil }
+            .sorted { !PluginLicenses.isProtected($0) && PluginLicenses.isProtected($1) }
+        // `--plugintest-list`: what's left to test, and what passed (for chains), for the runner script.
+        if listOnly {
+            let passed = effects.filter { (results[$0.id]?["status"] as? String) == "pass" }
+            var reasons: [String: Int] = [:]
+            for p in skipped { reasons[PluginLicenses.skipReason(p) ?? "", default: 0] += 1 }
+            emit(["effects": effects.count, "skipped": reasons, "licenses": file["licenses"] ?? [:],
+                  "todo": todo.map { ["id": $0.id, "name": $0.name, "vendor": $0.vendor, "protection": PluginLicenses.protection($0)] },
+                  "passed": passed.map { $0.id }])
+            exit(0)
+        }
+        let batch = chainIDs != nil ? [] : only != nil ? todo.filter { $0.id == only } : maxPlugins.map { Array(todo.prefix($0)) } ?? todo
+        if !single { print("VE22 Studio \(installedVersion) plug-in sweep: \(effects.count) effect plug-ins" + " (\(skipped.count) skipped: license or hardware not here)" + ", \(effects.count - todo.count) already done, testing \(batch.count) now; \(vstOnly.count) VST3 without an Audio Unit version (not hostable)") }
         fflush(stdout)
 
         let rate = 44100.0
@@ -1503,7 +1533,7 @@ final class Studio: ObservableObject {
             if finite && peak > 2 && peak <= 8 { warnings.append(String(format: "hot output (peak %+.0f dBFS)", 20 * log10(peak))) }
             if load > 0.5 && load <= 1 { warnings.append(String(format: "heavy (%.0f%% CPU of one core)", load * 100)) }
             // Bypassed, the chain must hand back the input untouched.
-            for slot in chain.slots { slot.bypassed = true }
+            for slot in chain.slots { slot.bypassed = true; slot.snap() }
             let n = 4096
             let bl = UnsafeMutablePointer<Float>.allocate(capacity: n), br = UnsafeMutablePointer<Float>.allocate(capacity: n)
             bl.initialize(from: inLeft, count: n); br.initialize(from: inRight, count: n)
@@ -1519,7 +1549,10 @@ final class Studio: ObservableObject {
 
         var queue = batch
         func nextPlugin() {
-            guard !queue.isEmpty else { combinations(); return }
+            guard !queue.isEmpty else {
+                if only != nil { fflush(stdout); exit(0) }
+                combinations(); return
+            }
             let plugin = queue.removeFirst()
             file["inProgress"] = plugin.id
             results[plugin.id] = ["name": plugin.name, "vendor": plugin.vendor, "type": plugin.auType == kAudioUnitType_MusicEffect ? "music effect" : "effect"]
@@ -1560,20 +1593,33 @@ final class Studio: ObservableObject {
         // Chains of plug-ins that each work on their own: random mixes of 2–4, a few of 8,
         // and the same plug-in twice. Fixed seed, so a rerun tests the same chains.
         func combinations() {
-            let good = effects.filter { (results[$0.id]?["status"] as? String) == "pass" }
-            guard good.count >= 2 else { summary(); return }
-            var pick: UInt64 = 2026
-            func random(_ n: Int) -> Int { pick = pick &* 6364136223846793005 &+ 1442695040888963407; return Int((pick >> 33) % UInt64(n)) }
             var chains: [[VE22Plugin]] = []
-            for k in 0..<40 { chains.append((0..<(2 + k % 3)).map { _ in good[random(good.count)] }) }
-            for _ in 0..<5 { chains.append((0..<min(8, good.count)).map { _ in good[random(good.count)] }) }
-            for _ in 0..<3 { let p = good[random(good.count)]; chains.append([p, p]) }
+            if let ids = chainIDs {
+                chains = [ids.compactMap { id in effects.first { $0.id == id } }]
+                if chains[0].count != ids.count {
+                    emit(["chain": ids.joined(separator: " → "), "status": "fail", "problems": ["not every plug-in is in the library"]]); exit(0)
+                }
+            } else {
+                let good = effects.filter { (results[$0.id]?["status"] as? String) == "pass" }
+                guard good.count >= 2 else { summary(); return }
+                var pick: UInt64 = 2026
+                func random(_ n: Int) -> Int { pick = pick &* 6364136223846793005 &+ 1442695040888963407; return Int((pick >> 33) % UInt64(n)) }
+                for k in 0..<40 { chains.append((0..<(2 + k % 3)).map { _ in good[random(good.count)] }) }
+                for _ in 0..<5 { chains.append((0..<min(8, good.count)).map { _ in good[random(good.count)] }) }
+                for _ in 0..<3 { let p = good[random(good.count)]; chains.append([p, p]) }
+            }
             var done = file["chains"] as? [String: [String: Any]] ?? [:]
-            var pending = chains.filter { done[$0.map { $0.id }.joined(separator: " → ")] == nil }
-            print("Combinations: \(chains.count) chains of plug-ins that passed alone, \(pending.count) to test")
-            fflush(stdout)
+            var pending = chainIDs != nil ? chains : chains.filter { done[$0.map { $0.id }.joined(separator: " → ")] == nil }
+            if chainIDs == nil {
+                print("Combinations: \(chains.count) chains of plug-ins that passed alone, \(pending.count) to test")
+                fflush(stdout)
+            }
             func nextChain() {
-                guard !pending.isEmpty else { file["chains"] = done; save(); summary(); return }
+                guard !pending.isEmpty else {
+                    file["chains"] = done; save()
+                    if chainIDs != nil { fflush(stdout); exit(0) }
+                    summary(); return
+                }
                 let list = pending.removeFirst()
                 let key = list.map { $0.id }.joined(separator: " → ")
                 let names = list.map { $0.name }.joined(separator: " → ")
@@ -1654,7 +1700,7 @@ final class Studio: ObservableObject {
     }
 
     /// True while `--selftest` runs: no automatic restarts then.
-    private var selfTesting = false
+    var selfTesting = false
 
     /// Set when this run opened the mic before macOS allowed it. CoreAudio then
     /// gives the app silence for the rest of the run, even after you click Allow.
@@ -1821,7 +1867,7 @@ final class Studio: ObservableObject {
     @Published var audioCheck = ""
     private var healthTicks = 0
     private var findingDelay = false
-    private let router = AudioRouter()
+    let router = AudioRouter()
     private var measurementRun: AudioMeasurementRun?
     private var measurementsURL: URL { folder.appendingPathComponent("measurements.json") }
 
@@ -1911,6 +1957,9 @@ final class Studio: ObservableObject {
     }
 
     /// Plug-ins switched on in the Plug-In Manager, for the library.
+    /// Plug-ins the chain's picker offers: switched on, and their license or hardware is here.
+    var pickablePlugins: [VE22Plugin] { usablePlugins.filter { PluginLicenses.skipReason($0) == nil } }
+
     var usablePlugins: [VE22Plugin] {
         plugins.filter { p in
             !pluginsOff.contains(p.id) && !(p.format == .vst3 && p.auType != nil && !pluginsOff.contains("AU:\(p.auType!)-\(p.auSubtype ?? 0)-\(p.auManufacturer ?? 0)"))
@@ -2106,15 +2155,67 @@ final class Studio: ObservableObject {
         return (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode([VE22ChainItem].self, from: $0) } ?? []
     }()
     @Published var chainStatus = ""
-    private(set) var beforeChain: PluginChain?
-    private(set) var afterChain: PluginChain?
+    /// iLok, eLicenser and UA hardware on this Mac (checked at launch and before each test run).
+    @Published var licenseStatus = LicenseStatus()
+
+    /// Checks iLok, eLicenser and UA hardware, and which plug-ins use copy protection (once each).
+    func checkLicenses() {
+        DispatchQueue.global(qos: .utility).async {
+            let status = PluginLicenses.refresh()
+            var list = DispatchQueue.main.sync { self.plugins }
+            let changed = PluginLicenses.mark(&list)
+            DispatchQueue.main.async {
+                self.licenseStatus = status
+                guard changed else { return }
+                let protection = Dictionary(list.map { ($0.id, $0.protection) }, uniquingKeysWith: { a, _ in a })
+                for i in self.plugins.indices { if let p = protection[self.plugins[i].id] { self.plugins[i].protection = p } }
+                try? JSONEncoder().encode(self.plugins).write(to: self.folder.appendingPathComponent("plugins.json"), options: .atomic)
+            }
+        }
+    }
+
+    /// After a fresh scan: keeps what's known about each plug-in's protection, checks the rest, saves.
+    func mergeProtection() {
+        let url = folder.appendingPathComponent("plugins.json")
+        let saved = (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode([VE22Plugin].self, from: $0) } ?? []
+        let known = Dictionary(saved.map { ($0.id, $0.protection) }, uniquingKeysWith: { a, _ in a })
+        for i in plugins.indices where plugins[i].protection == nil { plugins[i].protection = known[plugins[i].id] ?? nil }
+        if PluginLicenses.mark(&plugins) { try? JSONEncoder().encode(plugins).write(to: url, options: .atomic) }
+    }
+    /// The chain test (Test chain button and `--chaintest`): every check so far, and whether it runs.
+    @Published var chainTestChecks: [ChainCheck] = []
+    @Published var chainTesting = false
+    @Published var chainTestStatus = "" { didSet { if !chainTestStatus.isEmpty { CrashWatch.shared.note("Chain test: " + chainTestStatus) } } }
+    /// "VE22 Studio crashed while…": shown at the top of the window after a crash or freeze.
+    @Published var crashNotice: String?
+
+    /// Shows and shares what went wrong last time (crash, freeze, force-quit), and freezes from now on.
+    func reportCrashes() {
+        let found = CrashWatch.shared.found
+        if let last = found.last {
+            crashNotice = last.summary + (found.count > 1 ? " — and \(found.count - 1) more since last time" : "")
+            for r in found { record("Problem: " + r.summary + (r.frames.isEmpty ? "" : " at " + r.frames.prefix(3).joined(separator: " ← "))) }
+            uploadResults("crash")
+        }
+        NotificationCenter.default.addObserver(forName: CrashWatch.problem, object: nil, queue: .main) { [weak self] note in
+            guard let self = self, let r = note.object as? CrashRecord else { return }
+            self.crashNotice = r.summary
+            self.record("Problem: " + r.summary + (r.frames.isEmpty ? "" : " at " + r.frames.prefix(3).joined(separator: " ← ")))
+            self.uploadResults("crash")
+        }
+    }
+    var beforeChain: PluginChain?
+    var afterChain: PluginChain?
     private var chainURL: URL { folder.appendingPathComponent("chain.json") }
 
     func scanPlugins() {
         guard !scanning else { return }
         scanning = true
         DispatchQueue.global(qos: .userInitiated).async {
-            let (found, instruments) = AUScanner.withoutInstruments(AUScanner.linkTwins(AUScanner.scan() + VST3Scanner.scan()))
+            let (scanned, instruments) = AUScanner.withoutInstruments(AUScanner.linkTwins(AUScanner.scan() + VST3Scanner.scan()))
+            let known = Dictionary(self.plugins.map { ($0.id, $0.protection) }, uniquingKeysWith: { a, _ in a })
+            var found = scanned.map { p -> VE22Plugin in var p = p; p.protection = known[p.id] ?? nil; return p }
+            _ = PluginLicenses.mark(&found)
             DispatchQueue.main.async {
                 let added = found.filter { p in !self.plugins.contains { $0.id == p.id } }.count
                 self.plugins = found.sorted { ($0.vendor.lowercased(), $0.name.lowercased()) < ($1.vendor.lowercased(), $1.name.lowercased()) }
@@ -2213,7 +2314,7 @@ final class Studio: ObservableObject {
     }
 
     /// Loads the chain's plug-ins at the right sample rates, then calls back.
-    private func buildChains(sourceRate: Double, afterRate: Double, then: @escaping () -> Void) {
+    func buildChains(sourceRate: Double, afterRate: Double, then: @escaping () -> Void) {
         beforeChain?.shutdown(); afterChain?.shutdown()
         beforeChain = nil; afterChain = nil
         let before = chain.filter { $0.position == .before }, after = chain.filter { $0.position == .after }
@@ -2225,7 +2326,7 @@ final class Studio: ObservableObject {
                 if self.lowLatencyMode {
                     var skipped: [String] = []
                     for slot in (first?.slots ?? []) + (second?.slots ?? []) where !slot.bypassed && slot.unit.latency > 0.003 {
-                        slot.bypassed = true
+                        slot.bypassed = true; slot.snap()
                         skipped.append(String(format: "%@ (%.0f ms)", slot.item.plugin.name, slot.unit.latency * 1000))
                     }
                     if !skipped.isEmpty { problems.append("Low Latency Mode is bypassing " + skipped.joined(separator: ", ")) }
@@ -2237,6 +2338,7 @@ final class Studio: ObservableObject {
     }
 
     func startAudio() {
+        CrashWatch.shared.note("Starting audio")
         withMicrophoneAccess { [self] in
             guard let chosenSource = audioDevice(sourceUID), let chosenMonitor = audioDevice(monitorUID) else {
                 audioStatus = "Choose an input and an output."
@@ -2312,6 +2414,7 @@ final class Studio: ObservableObject {
     }
 
     func stopAudio() {
+        CrashWatch.shared.note("Stopping audio")
         if beforeChain != nil || afterChain != nil { captureChainStates() }
         router.stop()
         beforeChain?.shutdown(); afterChain?.shutdown()
@@ -3247,6 +3350,8 @@ final class Studio: ObservableObject {
         case "latency": files = ["latency-checks.json"]
         case "mic": files = ["mic-report.json", "discovery-history.txt"]
         case "mictest": files = ["mic-tests.json"]
+        case "chain": files = ["chain-tests.json"]
+        case "crash": files = ["crash-reports.json", "discovery-history.txt"]
         default: files = Self.resultFiles
         }
         var contents: [String: Any] = [:]
@@ -3800,6 +3905,7 @@ struct AudioView: View {
             MicModeCard(m: m).card()
             DeviceTestCard(m: m).card()
             LatencyCard(m: m).card()
+            LicenseStatusRow(m: m)
             if m.appMode == .hardware {
                 DisclosureGroup(isExpanded: $showSetup) {
                     VStack(alignment: .leading, spacing: 4) {
@@ -4479,5 +4585,21 @@ struct DeviceMenu: View {
         .menuStyle(.borderlessButton)
         .frame(width: 30)
         .help("Input: \(m.audioDevice(m.sourceUID)?.name ?? "none") · Output: \(m.audioDevice(m.monitorUID)?.name ?? "none")")
+    }
+}
+
+/// iLok, eLicenser and UA hardware on this Mac: protected plug-ins only load when theirs is here.
+struct LicenseStatusRow: View {
+    @ObservedObject var m: Studio
+    var body: some View {
+        HStack(spacing: 14) {
+            Text("Plug-in licenses").font(.caption.bold())
+            Text("iLok: " + m.licenseStatus.iLokText)
+            Text("eLicenser: " + m.licenseStatus.eLicenserText)
+            Text("UAD hardware: " + m.licenseStatus.uadText)
+            Spacer()
+            Button("Check again") { m.checkLicenses() }.buttonStyle(.link)
+        }
+        .font(.caption).foregroundColor(.secondary)
     }
 }

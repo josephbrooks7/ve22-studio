@@ -22,6 +22,20 @@ low-latency input monitoring, and automatic result sharing.
   `open -n -W --stdout /tmp/cl.out ~/Applications/"VE22 Studio.app" --args --checklist`
   Add `--page Audio` to show that page; the audio-check step saves a snapshot of the app
   window (path in `countdownSnapshot`) — Terminal has no Screen Recording permission.
+- Chain test (proves plug-in chains pass audio, through the same rack/PluginChain/AudioRouter.run
+  code as live audio): `~/Applications/"VE22 Studio.app"/Contents/MacOS/VE22Studio --chaintest [--parts 1,2,4] [--plugins "Orion,L2"]`
+  Parts: 1 Apple plug-ins with known results, 2 your plug-ins, 3 live click (needs `open` for mic
+  permission, plays a beep), 4 Apple combinations (reverb, delay, pitch, tails, long run), 5 your
+  plug-ins by type. JSON lines, then `chain-tests.json`, shared as kind "chain". The Chain page's
+  "Test chain" button runs parts 1 and 2 on the plug-ins in the rack.
+- Plug-in sweep, one app launch per plug-in (macOS can't unload plug-in code; ~150 in one process
+  crashed it): `python3 scripts/plugin-sweep.py` (results in `plugin-audio-tests.json`; run it from a
+  copy of the app with `--app` if you'll rebuild meanwhile — Build and Launch replaces the app).
+- Crash and freeze reporting (CrashWatch.swift): `running.json` says what the app is doing; a 5 s
+  main-thread stall is sampled; the next launch reads macOS crash reports. Saved in
+  `crash-reports.json`, shared as kind "crash", shown at the top of the window.
+  `--freezetest` blocks the window 7 s to check it. Don't send the app signals to test crashes:
+  macOS shows the user a "quit unexpectedly" window.
 - Unit tests (Foundation-only files):
   `xcrun swiftc -O Catalog.swift Factory.swift Engine.swift AudioAnalysis.swift Probe.swift Controls.swift DSP.swift PluginScan.swift Names.swift Tests/main.swift -o /tmp/ve22-tests && /tmp/ve22-tests`
 - Older-Swift check (must pass; CI runs it): `python3 scripts/check-viewbuilder.py Studio.swift Interface.swift PlayUI.swift`
@@ -33,7 +47,7 @@ low-latency input monitoring, and automatic result sharing.
 `latency-checks.json`, `mic-tests.json` (speaker/mic tests), `discovery-history.txt` (log), `chain.json`, `plugins.json`,
 `preset-chains.json`, `measurements.json`, device state.
 Results are also uploaded to Supabase project `ihtmurlzfwlwzxrmwtqt`, table
-`public.ve22_results` (kinds: learn, controls, measurement, summary, latency, mic, mictest).
+`public.ve22_results` (kinds: learn, controls, measurement, summary, latency, mic, mictest, chain, crash).
 
 ## Releases
 
@@ -60,6 +74,22 @@ Results are also uploaded to Supabase project `ihtmurlzfwlwzxrmwtqt`, table
   processing off and prefers 48 kHz. "Automatically adjust mic level" off = the app never
   changes levels (Input gain slider shows "Auto" while on).
 - Mic samples above 0 dBFS are logged in discovery-history.txt as "Bug: mic samples above 0 dBFS".
+
+## Plug-in licenses and hardware
+
+- Automatic tests, the sweep and the chain's picker only load plug-ins whose license or hardware
+  is here (`PluginLicenses.skipReason`): "Needs UAD hardware" (UAD-2 "UAD …" and Console Recall
+  without an Apollo/UAD-2), "Needs iLok" (PACE service not running), "Needs eLicenser key",
+  "Needs Steinberg Activation Manager", "License problem" (`license-problems.json`: it showed a
+  license/"Corrupted Binary" dialog or took the app down). The library shows them greyed out.
+- Protection is detected once per plug-in and saved in `plugins.json` (`protection`): a
+  `__Pace_Eden.bundle` or PACE strings → iLok; Syncrosoft/Synsoft → eLicenser (not just
+  "eLicenser": Plugin Alliance's own licenser class contains that word). Protected plug-ins are
+  tested last. Loading out-of-process doesn't work on this Mac (macOS 12 Intel: v2 AUs fail).
+- This Mac: iLok service running (no USB key), no eLicenser, no UAD hardware.
+- Hosting notes: Audio Units load with their input bus disabled (enable both buses); some read
+  ahead (Apple's time/pitch takes 512 samples per 256), so each slot has an input queue; Waves
+  "(m)"/"(m->s)" need mono input (tried after stereo); bypass crossfades over 10 ms.
 
 ## Testing checklist (before asking the user to try things)
 
