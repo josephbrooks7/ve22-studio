@@ -722,6 +722,8 @@ struct AudioHealth {
     var buffering = 0.0
     /// Delay reported by plug-ins (look-ahead), in seconds.
     var plugins = 0.0
+    /// Each plug-in that reports a delay, for advice.
+    var pluginDelays: [(name: String, seconds: Double)] = []
     var underruns = 0
     var drops = 0
     /// Delay from the mic to the output, found from your voice.
@@ -785,6 +787,8 @@ final class AudioRouter {
         var h = AudioHealth()
         h.bufferFrames = route.bufferFrames
         h.plugins = (route.before?.latency ?? 0) + (route.after?.latency ?? 0)
+        h.pluginDelays = ((route.before?.slots ?? []) + (route.after?.slots ?? [])).filter { !$0.bypassed }
+            .map { (name: $0.item.plugin.name, seconds: max(0, $0.unit.latency)) }
         h.bluetooth = AudioDevices.isBluetooth(route.monitor.id) || AudioDevices.isBluetooth(route.source.id)
         h.heldByOtherApp = devices.contains { AudioDevices.isHeldByOtherApp($0.id) }
         let processor = route.mode == .virtual ? route.processor : nil

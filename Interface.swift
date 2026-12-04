@@ -700,6 +700,10 @@ struct ChainRack: View {
                 Text(title).font(.title3.bold())
                 if !m.chainStatus.isEmpty { Text(m.chainStatus).font(.caption).foregroundColor(.secondary).lineLimit(1) }
                 Spacer()
+                Button(action: { m.blankPreset() }) { Label("Blank preset", systemImage: "doc") }
+                    .help("New preset with every block off and an empty chain")
+                Button(action: { m.clearAllSlots() }) { Label("Clear all", systemImage: "xmark.circle") }
+                    .help("Remove every plug-in from the chain")
                 Button(action: { m.loadChainFile() }) { Label("Open…", systemImage: "folder") }
                 Button(action: { m.saveChainFile() }) { Label("Save…", systemImage: "square.and.arrow.down") }
             }
@@ -769,6 +773,19 @@ struct PluginPicker: View {
             if m.usablePlugins.isEmpty {
                 Text(m.scanning ? "Scanning…" : "No plug-ins yet.").foregroundColor(.secondary)
                 Button("Scan for plug-ins") { m.scanPlugins() }.disabled(m.scanning)
+            }
+            if !m.pedalInChain {
+                Button(action: { m.placePedal(at: index); isPresented = false }) {
+                    HStack {
+                        Text("VE-22").font(.system(size: 13, weight: .black)).italic().foregroundColor(Theme.accent)
+                        Text(m.appMode == .hardware ? "Your pedal" : "Virtual pedal").foregroundColor(.secondary)
+                        Spacer()
+                    }
+                    .padding(6)
+                    .background(RoundedRectangle(cornerRadius: 6).fill(Theme.accent.opacity(0.12)))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
             }
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 1) {
@@ -866,7 +883,20 @@ struct RackCell: View {
             .foregroundColor(.white)
             .padding(8)
         }
+        .overlay(pedalRemoveBadge, alignment: .topLeading)
         .help("The VE-22. Drag it to choose which plug-ins run before and after it.")
+    }
+
+    private var pedalRemoveBadge: some View {
+        Button(action: { m.removePedalFromChain() }) {
+            Image(systemName: "xmark").font(.system(size: 9, weight: .heavy)).foregroundColor(.white)
+                .frame(width: 20, height: 20)
+                .background(Circle().fill(Color(white: 0.35)))
+                .overlay(Circle().stroke(Color.black.opacity(0.6), lineWidth: 1.5))
+        }
+        .buttonStyle(.plain)
+        .offset(x: -6, y: -6)
+        .help("Take the VE-22 out of the chain. Add it back from any empty slot.")
     }
 
     /// Small round x on the corner, like removing an app on an iPad.

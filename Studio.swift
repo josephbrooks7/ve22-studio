@@ -287,7 +287,7 @@ final class Studio: ObservableObject {
     @Published var running = false
     @Published var checks = 0
     @Published var replies = 0
-    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.19.1"
+    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.20.0"
     let updateURL = "https://github.com/josephbrooks7/ve22-studio/releases/latest/download/manifest.json"
     @Published var updateStatus = "No release feed configured"
     private var connectionMonitor: AnyCancellable?
@@ -640,7 +640,17 @@ final class Studio: ObservableObject {
     @Published var sourceChannel = 0
     @Published var returnPair = 0
     @Published var monitorPair = 0
-    @Published var audioMode: AudioMode = UserDefaults.standard.string(forKey: "VE22AppMode") == AppMode.software.rawValue ? .virtual : .pedal
+    @Published var audioMode: AudioMode = UserDefaults.standard.object(forKey: "VE22PedalInChain") as? Bool == false ? .direct
+        : (UserDefaults.standard.string(forKey: "VE22AppMode") == AppMode.software.rawValue ? .virtual : .pedal) {
+        didSet { if (audioMode != .direct) != pedalInChain { pedalInChain = audioMode != .direct } }
+    }
+    /// Whether the VE-22 is part of the chain. Taking it out leaves only your plug-ins.
+    @Published var pedalInChain = UserDefaults.standard.object(forKey: "VE22PedalInChain") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(pedalInChain, forKey: "VE22PedalInChain")
+            if pedalInChain != (audioMode != .direct) { audioMode = pedalInChain ? (appMode == .hardware ? .pedal : .virtual) : .direct }
+        }
+    }
     @Published var appMode: AppMode = AppMode(rawValue: UserDefaults.standard.string(forKey: "VE22AppMode") ?? "") ?? .hardware
 
     /// Switches between the real pedal and the virtual one.
@@ -651,7 +661,7 @@ final class Studio: ObservableObject {
         UserDefaults.standard.set(mode.rawValue, forKey: "VE22AppMode")
         let wasRunning = audioRunning
         if wasRunning { stopAudio() }
-        audioMode = mode == .hardware ? .pedal : .virtual
+        audioMode = !pedalInChain ? .direct : (mode == .hardware ? .pedal : .virtual)
         if mode == .software, ["Learn Device"].contains(page) { page = "Pedal" }
         if wasRunning { startAudio() }
     }
@@ -788,13 +798,15 @@ final class Studio: ObservableObject {
             guard c.isEmpty || c == Self.pedalCell || ids.contains(c) else { return false }
             return c.isEmpty || seen.insert(c).inserted
         }
-        if !cells.contains(Self.pedalCell) {
+        if !pedalInChain {
+            cells = cells.map { $0 == Self.pedalCell ? "" : $0 }
+        } else if !cells.contains(Self.pedalCell) {
             let before = Set(chain.filter { $0.position == .before }.map { $0.id.uuidString })
             let last = cells.lastIndex { before.contains($0) }
             cells.insert(Self.pedalCell, at: (last ?? -1) + 1)
         }
         for item in chain where !cells.contains(item.id.uuidString) {
-            if item.position == .before { cells.insert(item.id.uuidString, at: cells.firstIndex(of: Self.pedalCell) ?? 0) }
+            if item.position == .before { cells.insert(item.id.uuidString, at: cells.firstIndex(of: Self.pedalCell) ?? cells.count) }
             else { cells.append(item.id.uuidString) }
         }
         while cells.filter({ $0 != Self.pedalCell }).count < 3 {
@@ -869,6 +881,48 @@ final class Studio: ObservableObject {
     }
 
     func addSlot() { applyLayout(chainLayout + [""]) }
+
+    /// Takes the VE-22 out of the chain: only your plug-ins process the mic.
+    func removePedalFromChain() {
+        let cells = chainLayout.map { $0 == Self.pedalCell ? "" : $0 }
+        let wasRunning = audioRunning
+        if wasRunning { stopAudio() }
+        pedalInChain = false
+        applyLayout(cells)
+        if wasRunning { startAudio() }
+    }
+
+    /// Puts the VE-22 back into the chain at a slot.
+    func placePedal(at index: Int) {
+        var cells = chainLayout.filter { $0 != Self.pedalCell }
+        let i = min(max(0, index), cells.count)
+        if i < cells.count && cells[i].isEmpty { cells[i] = Self.pedalCell } else { cells.insert(Self.pedalCell, at: i) }
+        let wasRunning = audioRunning
+        if wasRunning { stopAudio() }
+        pedalInChain = true
+        applyLayout(cells)
+        if wasRunning { startAudio() }
+    }
+
+    /// Empties every slot: back to three empty slots and the VE-22.
+    func clearAllSlots() {
+        PluginEditors.forgetAll()
+        chain = []
+        chainLayout = []
+        fixLayout()
+        chainStatus = "Cleared all slots."
+        chainChanged()
+    }
+
+    /// A blank start: a new preset with every block off and an empty chain.
+    func blankPreset() {
+        markUndo()
+        device.newPreset(name: "INIT MEMORY")
+        for block in ["DYNAMICS", "HARMONY", "EFFECT", "ECHO"] { device.set("\(block)/SW", 0) }
+        clearAllSlots()
+        scheduleSave()
+        chainStatus = "Blank preset: every block off and no plug-ins. Build your chain, then Save."
+    }
 
     func removeSlot(_ index: Int) {
         guard chainLayout.indices.contains(index), chainLayout[index].isEmpty,
@@ -1022,6 +1076,9 @@ final class Studio: ObservableObject {
                 audioStatus = "The VE-22 isn't available as an audio device. Connect it by USB and set USB MODE to VENDOR."
                 return
             }
+            // Use the buffer that worked last time on this setup.
+            let remembered = UserDefaults.standard.integer(forKey: "VE22Buffer:" + audioSetupKey)
+            if remembered > 0 && remembered != bufferChoice { bufferChoice = remembered }
             // One sample rate everywhere, so nothing has to be converted.
             let wanted = sampleRateChoice > 0 ? sampleRateChoice
                 : (audioMode == .pedal ? (pedalDevice?.sampleRate ?? chosenMonitor.sampleRate) : chosenMonitor.sampleRate)
@@ -1095,6 +1152,7 @@ final class Studio: ObservableObject {
     func setBuffer(_ frames: Int) {
         bufferChoice = frames
         UserDefaults.standard.set(frames, forKey: "VE22BufferFrames")
+        UserDefaults.standard.set(frames, forKey: "VE22Buffer:" + audioSetupKey)
         restartAudioIfRunning()
     }
 
@@ -1120,56 +1178,115 @@ final class Studio: ObservableObject {
     var latencySummary: String {
         guard audioRunning else { return "" }
         let h = audioHealth
-        var text = String(format: "≈ %.1f ms", (h.measured ?? h.total) * 1000)
+        var text = String(format: "≈ %.1f ms", h.total * 1000)
         if h.underruns > 0 { text += " • \(h.underruns) dropout\(h.underruns == 1 ? "" : "s")" }
         return text
     }
 
     /// Finds the delay from your voice: the same sound at the mic and at the
-    /// output (and coming back from the pedal), lined up.
+    /// output (and coming back from the pedal), lined up. Readings shorter
+    /// than the buffers and plug-ins allow, or far longer than expected, are
+    /// thrown away (a built-in mic hearing the speakers can fool it).
     private func findDelayFromSound() {
         guard !findingDelay, let inLog = router.inLog, let outLog = router.outLog else { return }
         let a = inLog.snapshot(), b = outLog.snapshot(), back = router.backLog?.snapshot()
+        let h = router.currentHealth()
+        let shortest = Double(h.bufferFrames * 2) / max(1, h.sampleRate) + h.plugins
+        let longest = h.total + 0.08
         findingDelay = true
         DispatchQueue.global(qos: .utility).async {
-            let total = EnvelopeLog.delay(from: a, to: b)
+            var total = EnvelopeLog.delay(from: a, to: b)
+            if let t = total, t.seconds < shortest * 0.8 || t.seconds > longest || t.match < 0.5 { total = nil }
             let trip = back.flatMap { EnvelopeLog.delay(from: a, to: $0) }
             DispatchQueue.main.async { [self] in
                 findingDelay = false
                 guard audioRunning else { return }
                 router.apply(measured: total?.seconds, pedalRoundTrip: trip?.seconds, adjust: autoLatency)
+                if checking, let t = total { checkReadings.append(t.seconds) }
             }
         }
     }
 
-    /// Runs the audio for ten seconds and reports dropouts and delay.
+    // MARK: Audio check
+
+    @Published var checking = false
+    @Published var audioChecks: [AudioCheckRecord] = {
+        let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Documents/VE22 Studio/latency-checks.json")
+        return (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode([AudioCheckRecord].self, from: $0) } ?? []
+    }()
+    private var checkReadings: [Double] = []
+    private var checkStarted = Date()
+    private var checkStartedAudio = false
+    private var checkUnderrunsAtStart = 0
+
+    /// Identifies the mic, output and mode, so results are kept per setup.
+    var audioSetupKey: String { "\(sourceUID)|\(monitorUID)|\(audioMode.rawValue)" }
+
+    /// The last check for the current setup, so you don't have to test again.
+    var lastCheck: AudioCheckRecord? { audioChecks.last { $0.setup == audioSetupKey } }
+
+    /// Listens until the delay has been measured the same way three times
+    /// (or 15 seconds pass), then stops by itself, saves and shares the result.
     func checkAudio() {
+        guard !checking else { return }
+        checkStartedAudio = !audioRunning
         if !audioRunning { startAudio() }
-        let before = router.currentHealth().underruns
-        audioCheck = "Checking for 10 seconds — sing or talk into the mic so the delay can be measured…"
-        DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [self] in
-            guard audioRunning else { audioCheck = "Audio isn't running: \(audioStatus)"; return }
-            let h = router.currentHealth()
-            audioHealth = h
-            let dropouts = max(0, h.underruns - before)
-            var lines: [String] = []
-            lines.append(h.converting ? "⚠︎ Your devices run at different sample rates, so audio is converted. Pick one rate below."
-                                      : "✓ \(Int(h.sampleRate)) Hz on every device — no sample-rate conversion.")
-            lines.append(String(format: "Delay: about %.1f ms (devices and buffers %.1f, between devices %.1f, plug-ins %.1f).",
-                                h.total * 1000, h.hardware * 1000, h.buffering * 1000, h.plugins * 1000))
-            if let m = h.measured { lines.append(String(format: "Measured from your voice: %.1f ms from the mic to the output.", m * 1000)) }
-            else { lines.append("Couldn't measure from your voice — make some sound into the mic during the check.") }
-            if let trip = h.pedalRoundTrip { lines.append(String(format: "Through the VE-22 and back: %.1f ms.", trip * 1000)) }
-            lines.append(dropouts == 0 ? "✓ No dropouts." : "⚠︎ \(dropouts) dropout\(dropouts == 1 ? "" : "s") in 10 seconds.")
-            if dropouts > 0 && bufferChoice < 1024 {
-                lines.append("Try a buffer of \(bufferChoice * 2) frames" + (autoLatency ? "" : ", or turn on automatic adjustment") + ".")
-            }
-            if h.sameDevice { lines.append("✓ Mic and headphones are on the same interface, so nothing waits between devices.") }
-            if h.bluetooth { lines.append("⚠︎ Bluetooth adds delay no setting can remove. Use wired headphones for singing.") }
-            if h.heldByOtherApp { lines.append("⚠︎ Another app has taken over one of your audio devices. Quit it for the lowest delay.") }
-            if h.plugins > 0.005 && !lowLatencyMode { lines.append("Some plug-ins add look-ahead delay. Low Latency Mode bypasses them while you monitor.") }
-            audioCheck = lines.joined(separator: "\n")
+        checking = true
+        checkReadings = []
+        checkStarted = Date()
+        checkUnderrunsAtStart = router.currentHealth().underruns
+        audioCheck = "Listening… sing or talk into the mic. This stops by itself once the delay is measured."
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [self] in checkStep() }
+    }
+
+    private func checkStep() {
+        guard checking else { return }
+        guard audioRunning else {
+            if Date().timeIntervalSince(checkStarted) > 4 { finishCheck(note: "Audio didn't start: \(audioStatus)") }
+            else { DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [self] in checkStep() } }
+            return
         }
+        findDelayFromSound()
+        let elapsed = Date().timeIntervalSince(checkStarted)
+        let recent = checkReadings.suffix(3)
+        let steady = recent.count == 3 && (recent.max()! - recent.min()!) < 0.003
+        if (steady && elapsed > 4) || elapsed > 15 {
+            finishCheck(note: nil)
+        } else {
+            if elapsed > 6 && checkReadings.isEmpty { audioCheck = "Listening… make some sound into the mic (talk, sing or clap)." }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [self] in checkStep() }
+        }
+    }
+
+    /// Ends the check now. Called by itself when there's enough, or from Stop.
+    func finishCheck(note: String? = nil) {
+        guard checking else { return }
+        checking = false
+        let h = router.currentHealth()
+        audioHealth = h
+        let sorted = checkReadings.sorted()
+        let measured = sorted.isEmpty ? nil : sorted[sorted.count / 2]
+        let dropouts = max(0, h.underruns - checkUnderrunsAtStart)
+        var entry = AudioCheckRecord(setup: audioSetupKey, input: audioDevice(sourceUID)?.name ?? "", output: audioDevice(monitorUID)?.name ?? "",
+                                      mode: audioMode.rawValue, sampleRate: h.sampleRate, buffer: bufferChoice, sameDevice: h.sameDevice,
+                                      bluetooth: h.bluetooth, converting: h.converting, estimateMs: h.total * 1000,
+                                      measuredMs: measured.map { $0 * 1000 }, pedalRoundTripMs: h.pedalRoundTrip.map { $0 * 1000 },
+                                      dropouts: dropouts, seconds: Date().timeIntervalSince(checkStarted),
+                                      plugins: Dictionary(h.pluginDelays.map { ($0.name, $0.seconds * 1000) }, uniquingKeysWith: { a, _ in a }))
+        // Dropouts with automatic adjustment on: use a bigger buffer next time.
+        if dropouts > 0 && autoLatency && bufferChoice < 1024 {
+            entry.advice = "Buffer raised to \(bufferChoice * 2) frames for this setup."
+            setBuffer(bufferChoice * 2)
+        }
+        UserDefaults.standard.set(bufferChoice, forKey: "VE22Buffer:" + audioSetupKey)
+        if let note = note { entry.advice = [entry.advice, note].compactMap { $0 }.joined(separator: " ") }
+        audioChecks.append(entry)
+        if audioChecks.count > 200 { audioChecks.removeFirst(audioChecks.count - 200) }
+        try? JSONEncoder().encode(audioChecks).write(to: folder.appendingPathComponent("latency-checks.json"), options: .atomic)
+        audioCheck = entry.report
+        record("Audio check: " + entry.report.replacingOccurrences(of: "\n", with: " "))
+        uploadResults("latency")
+        if checkStartedAudio { stopAudio() }
     }
 
     /// Times a click from the output back into the input: through the VE-22
@@ -1200,6 +1317,14 @@ final class Studio: ObservableObject {
                     if let l = VE22Analysis.latency(recording: recording, sampleRate: run.sampleRate) {
                         audioCheck = String(format: "Click test: %.1f ms from %@ back into %@. This includes the air between speaker and mic (about 3 ms per metre).",
                                             l * 1000, out.name, input.name)
+                        var r = AudioCheckRecord(setup: audioSetupKey, input: input.name, output: out.name, mode: "click test",
+                                                 sampleRate: run.sampleRate, buffer: bufferChoice, sameDevice: input.id == out.id,
+                                                 bluetooth: false, converting: false, estimateMs: audioHealth.total * 1000,
+                                                 measuredMs: nil, pedalRoundTripMs: nil, dropouts: 0, seconds: run.duration, plugins: [:])
+                        r.clickMs = l * 1000
+                        audioChecks.append(r)
+                        try? JSONEncoder().encode(audioChecks).write(to: folder.appendingPathComponent("latency-checks.json"), options: .atomic)
+                        uploadResults("latency")
                     } else {
                         audioCheck = "Click test: the mic didn't hear the click. Turn the speakers up (headphones won't reach the mic), or connect the output to the input with a cable."
                     }
@@ -1475,7 +1600,7 @@ final class Studio: ObservableObject {
 
     @Published var shareStatus = ""
     static let resultFiles = ["discovery-history.txt", "probe-ledger.json", "pedal-map.json", "pedal-dump.json", "control-map.json",
-                              "measurements.json", "knowledge-v03.json", "memory-observations.json"]
+                              "measurements.json", "knowledge-v03.json", "memory-observations.json", "latency-checks.json"]
 
     /// A plain-text summary of everything learned so far.
     func resultsSummary() -> String {
@@ -1582,6 +1707,7 @@ final class Studio: ObservableObject {
         case "learn": files = ["probe-ledger.json", "pedal-map.json", "pedal-dump.json", "knowledge-v03.json", "discovery-history.txt"]
         case "controls": files = ["control-map.json", "discovery-history.txt"]
         case "measurement": files = ["measurements.json"]
+        case "latency": files = ["latency-checks.json"]
         default: files = Self.resultFiles
         }
         var contents: [String: Any] = [:]
@@ -2407,11 +2533,19 @@ struct LatencyCard: View {
             Toggle("Low Latency Mode: bypass plug-ins that add look-ahead delay while monitoring", isOn: Binding(get: { m.lowLatencyMode }, set: { m.setLowLatencyMode($0) }))
             if m.audioRunning { status }
             HStack {
-                Button("Check audio (10 s)") { m.checkAudio() }.disabled(m.measuring)
+                if m.checking {
+                    ProgressView().controlSize(.small)
+                    Button("Stop check") { m.finishCheck(note: "Stopped early.") }
+                } else {
+                    Button("Check audio") { m.checkAudio() }.disabled(m.measuring)
+                }
                 Button(m.audioMode == .pedal ? "Click test through the VE-22" : "Click test: speakers → mic") { m.clickTest() }.disabled(m.measuring)
             }
             if !m.audioCheck.isEmpty {
                 Text(m.audioCheck).font(.caption).fixedSize(horizontal: false, vertical: true)
+            } else if let last = m.lastCheck {
+                Text("Last check, \(DateFormatter.localizedString(from: last.date, dateStyle: .short, timeStyle: .short)):\n" + last.report)
+                    .font(.caption).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             Text("Lowest delay: put the mic and headphones on the same interface, use wired headphones, and the smallest buffer that plays without dropouts. Delay above about 10 ms starts to feel late when singing.")
                 .font(.caption2).foregroundColor(.secondary)
@@ -2420,12 +2554,20 @@ struct LatencyCard: View {
 
     private var status: some View {
         let h = m.audioHealth
-        let delay = (h.measured ?? h.total) * 1000
+        let delay = h.total * 1000
         return VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 8) {
                 Circle().fill(delay < 10 && h.underruns == 0 ? Color.green : (delay < 20 ? Color.orange : Color.red)).frame(width: 9, height: 9)
                 Text(String(format: "%.1f ms", delay)).font(.title3.bold().monospacedDigit())
-                Text(h.measured != nil ? "measured from your voice" : "estimated").font(.caption).foregroundColor(.secondary)
+                Text("from the mic to your ears").font(.caption).foregroundColor(.secondary)
+                if let measured = h.measured {
+                    Text(String(format: "• measured from your voice %.1f ms", measured * 1000)).font(.caption).foregroundColor(.secondary)
+                }
+            }
+            ForEach(Array(h.pluginDelays.filter { $0.seconds > 0.001 }.enumerated()), id: \.offset) { item in
+                Text(String(format: "%@ adds %.1f ms (look-ahead). Its own low-latency setting or Low Latency Mode removes it.",
+                            item.element.name, item.element.seconds * 1000))
+                    .font(.caption).foregroundColor(.orange)
             }
             Text(String(format: "%d Hz%@ • devices and buffers %.1f ms • between devices %.1f ms • plug-ins %.1f ms • %d dropouts",
                         Int(h.sampleRate), h.converting ? " (converting)" : "", h.hardware * 1000, h.buffering * 1000, h.plugins * 1000, h.underruns))
@@ -2433,5 +2575,51 @@ struct LatencyCard: View {
             if h.sameDevice { Text("Mic and headphones share one interface: direct path, nothing waits in between.").font(.caption).foregroundColor(.green) }
             if h.bluetooth { Text("Bluetooth adds delay that can't be removed. Use wired headphones to sing.").font(.caption).foregroundColor(.orange) }
         }
+    }
+}
+
+
+/// One saved audio check or click test, kept and shared so a setup only
+/// needs testing once.
+struct AudioCheckRecord: Codable {
+    var date = Date()
+    var setup: String
+    var input: String
+    var output: String
+    var mode: String
+    var sampleRate: Double
+    var buffer: Int
+    var sameDevice: Bool
+    var bluetooth: Bool
+    var converting: Bool
+    var estimateMs: Double
+    var measuredMs: Double?
+    var pedalRoundTripMs: Double?
+    var dropouts: Int
+    var seconds: Double
+    var plugins: [String: Double]
+    var clickMs: Double?
+    var advice: String?
+
+    var report: String {
+        if let click = clickMs { return String(format: "Click test: %.1f ms from %@ back into %@.", click, output, input) }
+        var lines: [String] = []
+        lines.append(converting ? "⚠︎ Devices run at different sample rates, so audio is converted."
+                                : "✓ \(Int(sampleRate)) Hz on every device, buffer \(buffer) — no sample-rate conversion.")
+        lines.append(String(format: "Delay from the mic to your ears: about %.1f ms.", estimateMs))
+        if let m = measuredMs { lines.append(String(format: "Measured from your voice: %.1f ms.", m)) }
+        else { lines.append("Couldn't measure from your voice — wired headphones help, since a built-in mic hears the speakers.") }
+        if let trip = pedalRoundTripMs { lines.append(String(format: "Through the VE-22 and back: %.1f ms.", trip)) }
+        lines.append(dropouts == 0 ? "✓ No dropouts." : "⚠︎ \(dropouts) dropout\(dropouts == 1 ? "" : "s").")
+        for (name, ms) in plugins.sorted(by: { $0.value > $1.value }) where ms > 1 {
+            lines.append(String(format: "%@ adds %.1f ms — use its low-latency setting or Low Latency Mode while singing.", name, ms))
+        }
+        if sameDevice { lines.append("✓ Mic and headphones share one interface: direct path.") }
+        if bluetooth { lines.append("⚠︎ Bluetooth adds delay no setting can remove.") }
+        if estimateMs > 10 && !sameDevice && plugins.values.reduce(0, +) < 2 {
+            lines.append("For less delay, use an interface with the mic and headphones on the same device.")
+        }
+        if let advice = advice { lines.append(advice) }
+        return lines.joined(separator: "\n")
     }
 }
