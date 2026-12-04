@@ -781,6 +781,9 @@ struct AudioHealth {
 final class InputWatch {
     private var peak: Float = 0
     private var clipped = 0
+    /// Loudest peak since `resetSession()`, for setting the gain after a check.
+    private(set) var sessionPeak: Float = 0
+    func resetSession() { sessionPeak = 0 }
     func note(_ p: UnsafePointer<Float>, _ n: Int) {
         var m: Float = 0, c = 0
         for i in 0..<n {
@@ -789,6 +792,7 @@ final class InputWatch {
             if v >= 0.985 { c += 1 }
         }
         if m > peak { peak = m }
+        if m > sessionPeak { sessionPeak = m }
         clipped += c
     }
     /// (peak, clipped samples) since the last call.

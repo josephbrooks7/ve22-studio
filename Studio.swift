@@ -287,7 +287,7 @@ final class Studio: ObservableObject {
     @Published var running = false
     @Published var checks = 0
     @Published var replies = 0
-    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.3"
+    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.4"
     let updateURL = "https://github.com/josephbrooks7/ve22-studio/releases/latest/download/manifest.json"
     @Published var updateStatus = "No release feed configured"
     private var connectionMonitor: AnyCancellable?
@@ -1373,6 +1373,7 @@ final class Studio: ObservableObject {
         checkReadings = []
         checkStarted = Date()
         checkUnderrunsAtStart = router.currentHealth().underruns
+        router.inputWatch.resetSession()
         audioCheck = "Listening… talk, sing or clap into the mic. Finishing by itself in 6 s."
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [self] in checkStep() }
     }
@@ -1401,6 +1402,36 @@ final class Studio: ObservableObject {
         }
     }
 
+    /// After a check: sets the mic level so your loudest peaks land around
+    /// −12 dB — loud enough, with room before clipping. Uses the Mac's input
+    /// level when the device has one, otherwise the app's input gain.
+    private func setGainFromCheck() -> String? {
+        let peak = Double(router.inputWatch.sessionPeak)
+        guard peak > 0.003 else { return "Didn't hear enough from the mic to set its level — make some sound during the check." }
+        let peakDB = 20 * log10(peak)
+        let change = -12 - peakDB
+        guard abs(change) >= 3 || (AudioDevices.inputVolume(audioDevice(sourceUID)?.id ?? 0) == nil && abs(change - inputTrimDB) >= 3) else {
+            return String(format: "Mic level is good: peaks at %.0f dB.", peakDB)
+        }
+        if let id = audioDevice(sourceUID)?.id, let volume = AudioDevices.inputVolume(id) {
+            let wanted = Float(max(0.05, min(1, Double(volume) * pow(10, change / 20))))
+            if abs(wanted - volume) > 0.01, AudioDevices.setInputVolume(id, wanted) {
+                let note = String(format: "Mic peaked at %.0f dB, so the Mac's input level went %@ to %.0f%% (aiming for about −12 dB).",
+                                  peakDB, wanted < volume ? "down" : "up", wanted * 100)
+                if change > 0 && wanted >= 0.999 { return note + " It's at the maximum — turn up the gain on the mic or interface for more." }
+                return note
+            }
+        }
+        // No level the Mac can set: use the app's own gain (it can make quiet mics louder,
+        // and give the effects headroom, but can't undo a clip in the mic or interface).
+        // The meter reads before the app's gain, so the gain that puts the peaks at −12 dB is `change` itself.
+        let trim = max(-12, min(12, change))
+        setInputTrim((trim * 2).rounded() / 2)
+        var note = String(format: "Mic peaked at %.0f dB, so the app's input gain is now %+.1f dB.", peakDB, inputTrimDB)
+        if peakDB > -1 { note += " It also clipped — turn the gain down on the mic or interface." }
+        return note
+    }
+
     /// Ends the check now. Called by itself when there's enough, or from Stop.
     func finishCheck(note: String? = nil) {
         guard checking else { return }
@@ -1422,6 +1453,7 @@ final class Studio: ObservableObject {
             setBuffer(bufferChoice * 2)
         }
         UserDefaults.standard.set(bufferChoice, forKey: "VE22Buffer:" + audioSetupKey)
+        if let gainNote = setGainFromCheck() { entry.advice = [entry.advice, gainNote].compactMap { $0 }.joined(separator: " ") }
         if let note = note { entry.advice = [entry.advice, note].compactMap { $0 }.joined(separator: " ") }
         audioChecks.append(entry)
         if audioChecks.count > 200 { audioChecks.removeFirst(audioChecks.count - 200) }
