@@ -156,25 +156,29 @@ enum AudioDevices {
         return total
     }
 
-    /// The Mac's own input level for the device (0–1), when it has one. Some
-    /// devices keep it on the whole device, others on each channel.
-    private static func volumeAddresses(_ id: AudioDeviceID) -> [AudioObjectPropertyAddress] {
-        // The "virtual main volume" is the input level slider in System Settings › Sound;
-        // when it isn't there, use the device's own volume on the whole device or each channel.
-        let virtualMain = AudioObjectPropertyAddress(mSelector: 0x766D7663 /* 'vmvc' */, mScope: kAudioObjectPropertyScopeInput,
-                                                     mElement: kAudioObjectPropertyElementMain)
-        var list = [virtualMain]
-        list += [kAudioObjectPropertyElementMain, 1, 2].map {
+    /// The Mac's own input level for the device (0–1), when it has one: the
+    /// Input level slider in System Settings › Sound (reached through Audio
+    /// Hardware Services), or the device's own volume on the whole device or
+    /// each channel.
+    private static let virtualMain = AudioObjectPropertyAddress(mSelector: 0x766D7663 /* 'vmvc' */,
+                                                                mScope: kAudioObjectPropertyScopeInput,
+                                                                mElement: kAudioObjectPropertyElementMain)
+
+    private static func channelVolumes(_ id: AudioDeviceID) -> [AudioObjectPropertyAddress] {
+        [kAudioObjectPropertyElementMain, 1, 2].map {
             AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyVolumeScalar, mScope: kAudioObjectPropertyScopeInput, mElement: $0)
-        }
-        let usable = list.filter { addr in var a = addr; return AudioObjectHasProperty(id, &a) }
-        // The virtual main volume covers the whole device, so prefer it alone.
-        if let first = usable.first, first.mSelector == 0x766D7663 { return [first] }
-        return usable
+        }.filter { addr in var a = addr; return AudioObjectHasProperty(id, &a) }
     }
 
     static func inputVolume(_ id: AudioDeviceID) -> Float? {
-        guard var addr = volumeAddresses(id).first else { return nil }
+        guard id != 0 else { return nil }
+        var vm = virtualMain
+        if AudioHardwareServiceHasProperty(id, &vm) {
+            var value = Float32(0)
+            var size = UInt32(MemoryLayout<Float32>.size)
+            if AudioHardwareServiceGetPropertyData(id, &vm, 0, nil, &size, &value) == noErr { return value }
+        }
+        guard var addr = channelVolumes(id).first else { return nil }
         var value = Float32(0)
         var size = UInt32(MemoryLayout<Float32>.size)
         guard AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &value) == noErr else { return nil }
@@ -183,11 +187,20 @@ enum AudioDevices {
 
     @discardableResult
     static func setInputVolume(_ id: AudioDeviceID, _ volume: Float) -> Bool {
+        guard id != 0 else { return false }
+        var value = Float32(max(0, min(1, volume)))
+        var vm = virtualMain
+        if AudioHardwareServiceHasProperty(id, &vm) {
+            var settable: DarwinBoolean = false
+            if AudioHardwareServiceIsPropertySettable(id, &vm, &settable) == noErr, settable.boolValue,
+               AudioHardwareServiceSetPropertyData(id, &vm, 0, nil, UInt32(MemoryLayout<Float32>.size), &value) == noErr {
+                return true
+            }
+        }
         var changed = false
-        for var addr in volumeAddresses(id) {
+        for var addr in channelVolumes(id) {
             var settable: DarwinBoolean = false
             guard AudioObjectIsPropertySettable(id, &addr, &settable) == noErr, settable.boolValue else { continue }
-            var value = Float32(max(0, min(1, volume)))
             if AudioObjectSetPropertyData(id, &addr, 0, nil, UInt32(MemoryLayout<Float32>.size), &value) == noErr { changed = true }
         }
         return changed
