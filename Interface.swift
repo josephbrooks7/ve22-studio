@@ -27,7 +27,7 @@ import UniformTypeIdentifiers
         if CommandLine.arguments.contains("--chaintest") {
             let args = CommandLine.arguments
             func value(_ flag: String) -> String? { args.firstIndex(of: flag).flatMap { args.dropFirst($0 + 1).first } }
-            let parts = Set((value("--parts") ?? "1,2,3,4,5,6").split(separator: ",").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) })
+            let parts = Set((value("--parts") ?? "1,2,3,4,5,6,7").split(separator: ",").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) })
             let names = (value("--plugins") ?? "").split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { Studio.shared.runChainTest(parts: parts, names: names, quit: true) }
         }
@@ -54,6 +54,9 @@ import UniformTypeIdentifiers
         // `VE22Studio --feedbacktest`: the feedback guard on made-up signals (silent, no audio devices).
         if CommandLine.arguments.contains("--feedbacktest") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { FeedbackGuard.selfTest(); fflush(stdout); _exit(0) }
+        }
+        if CommandLine.arguments.contains("--outputtest") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { OutputFinish.selfTest(); fflush(stdout); _exit(0) }
         }
         // `VE22Studio --hovertest`: draws the hover card of a few plug-ins (one that passed, a stereo
         // version, a UAD-2 one) to PNGs in the temporary folder, to check what the card shows.

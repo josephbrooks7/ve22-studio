@@ -38,6 +38,14 @@ low-latency input monitoring, and automatic result sharing.
 - Live chain: started from Terminal (or with `--chainlog`), the app prints once a second while monitoring
   runs: path (voice/duplex/ring/pedal), mode, before/after chains and each slot's bypass, render count
   and input level. Chain test part 6 adds AUDelay while monitoring runs and checks the 250 ms echo.
+- Safe test runs (after kernel panics on Dec 4, 2026): run app tests one at a time through
+  `python3 scripts/safe-test.py --app <binary> -- --chaintest --parts 1,4` — lock file (no parallel runs),
+  `nice -n 10`, stops at 2.5 GB, low free memory or memory pressure, or 60 s without output. Keep Waves
+  plug-ins out of automatic tests until the panics are explained, and don't run the full sweep unless asked.
+  Headless runs don't spawn /usr/bin/sample for freezes (466 freeze files piled up during sweeps).
+- `--outputtest`: mono-sum check, centered mono voice, width reading, out-of-phase cancel (offline).
+- Chain test part 7: a plug-in pretending to hold the voice 25 ms (`Slot.testDelayMs`) while monitoring —
+  Low Latency Mode turns on by itself, the live copy is bypassed with a note, the chain keeps it on.
 - Plug-in sweep, one app launch per plug-in (macOS can't unload plug-in code; ~150 in one process
   crashed it): `python3 scripts/plugin-sweep.py` (results in `plugin-audio-tests.json`; run it from a
   copy of the app with `--app` if you'll rebuild meanwhile — Build and Launch replaces the app).
@@ -121,6 +129,14 @@ Results are also uploaded to Supabase project `ihtmurlzfwlwzxrmwtqt`, table
   (Waves Doubler accepts stereo in, then fails to start with -10868).
 - The sweep feeds a mono input the same signal on both sides and fails a plug-in that still makes
   sound 1.5 s after the input stopped (a beep, tone or noise), per side.
+- Plug-in delay: each slot's delay is measured with a click when it loads (`measureDelay`; not for
+  delays/reverbs, whose echo isn't delay) and the larger of measured and reported is used. Compensation is
+  automatic: the dry signal is held back by the plug-in's delay, so bypass/crossfades never jump in time.
+  Tiles show "+N ms". Over 10 ms while monitoring: Low Latency Mode turns on by itself and the live copy
+  is bypassed ("Off while you monitor…"); the saved chain keeps it on. GW MixCentric (m) measures 81.6 ms.
+- Mono/stereo: the output ends in `OutputFinish` (mono-sum check, L/R meters, width); a pair whose right
+  channel doesn't exist gets L+R; inputs are labelled Mono / Stereo (linked) / Dual mono (independent,
+  own right-side gain).
 - Hosting notes: Audio Units load with their input bus disabled (enable both buses); some read
   ahead (Apple's time/pitch takes 512 samples per 256), so each slot has an input queue; Waves
   "(m)"/"(m->s)" need mono input (tried after stereo); bypass crossfades over 10 ms.

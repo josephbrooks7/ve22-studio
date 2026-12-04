@@ -265,6 +265,7 @@ extension Studio {
         if parts.contains(5) { steps.add(status("Part 5: your plug-ins by type…")); steps.add { [self] in chainTestPart5($0) } }
         if parts.contains(3) { steps.add(status("Part 3: live click through the chain…")); steps.add { [self] in chainTestPart3($0) } }
         if parts.contains(6) { steps.add(status("Part 6: add a plug-in while monitoring…")); steps.add { [self] in chainTestPart6($0) } }
+        if parts.contains(7) { steps.add(status("Part 7: a plug-in with long delay while monitoring…")); steps.add { [self] in chainTestPart7($0) } }
         steps.run { [self] in
             // Put everything back as it was.
             beforeChain?.shutdown(); afterChain?.shutdown()
@@ -874,6 +875,64 @@ extension Studio {
                 }
             }
             waitForSlot()
+        }
+    }
+
+    // MARK: - Part 7: a plug-in over 10 ms while monitoring
+
+    /// AUPeakLimiter pretending to hold the voice back 25 ms: Low Latency Mode must turn on by itself,
+    /// the live copy must be bypassed with a note on its tile, and the chain must keep it on.
+    /// Your Low Latency setting is put back afterwards.
+    func chainTestPart7(_ done: @escaping () -> Void) {
+        let group = "Long delay while monitoring"
+        if audioDevices.isEmpty { refreshDevices() }
+        guard audioDevice(monitorUID) != nil, audioDevice(sourceUID) != nil else {
+            chainCheck(7, group, "plug-in over 10 ms", false, "choose an input and an output first"); done(); return
+        }
+        let wasLowLatency = lowLatencyMode
+        lowLatencyMode = false
+        if audioMode != .direct { audioMode = .direct }
+        micMode = .performance
+        echoCancellation = false
+        let wasSilent = LoopTest.startSilent
+        LoopTest.startSilent = true
+        PluginEditors.forgetAll()
+        let limiter = Self.applePlugin("AUPeakLimiter", "lmtr")
+        PluginChain.Slot.testDelayMs[limiter.name] = 25
+        if !plugins.contains(where: { $0.id == limiter.id }) { plugins.append(limiter) }
+        let item = VE22ChainItem(plugin: limiter, position: .before)
+        chain = [item]
+        chainLayout = []
+        fixLayout()
+        persistChain()
+        func finish() {
+            if audioRunning { stopAudio() }
+            PluginChain.Slot.testDelayMs = [:]
+            lowLatencyMode = wasLowLatency
+            UserDefaults.standard.set(wasLowLatency, forKey: "VE22LowLatency")
+            LoopTest.startSilent = wasSilent
+            done()
+        }
+        startAudio()
+        // Built, switched to Low Latency Mode, restarted once: give it time.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [self] in
+            guard audioRunning, let slot = router.before?.slot(for: item.id) ?? router.after?.slot(for: item.id) else {
+                chainCheck(7, group, "monitoring runs with the plug-in", false, "audio \(audioRunning ? "running" : "stopped"): \(audioStatus)"); finish(); return
+            }
+            let rate = router.before?.sampleRate ?? 44100
+            let ms = Double(slot.delayFrames(sampleRate: rate)) / rate * 1000
+            chainCheck(7, group, "its delay is measured", abs(ms - 25) < 1, String(format: "%.1f ms", ms))
+            chainCheck(7, group, "Low Latency Mode turned on by itself", lowLatencyMode, lowLatencyMode ? "on" : "still off")
+            chainCheck(7, group, "the live copy is bypassed while monitoring", slot.bypassed && slot.dryDelay == 0,
+                       "bypassed \(slot.bypassed), delay kept \(slot.dryDelay) frames")
+            let note = slotNotes[item.id] ?? ""
+            chainCheck(7, group, "its tile explains why", note.contains("Off while you monitor"), note.isEmpty ? "(no note)" : note)
+            let saved = chain.first { $0.id == item.id }
+            chainCheck(7, group, "the chain keeps it on for playback and mixing", saved.map { !$0.bypassed } ?? false,
+                       saved == nil ? "it left the chain" : saved!.bypassed ? "bypassed in the chain" : "on in the chain")
+            let shown = slotDelays[item.id] ?? 0
+            chainCheck(7, group, "its tile shows the delay", abs(shown - 25) < 1, String(format: "+%.1f ms", shown))
+            finish()
         }
     }
 

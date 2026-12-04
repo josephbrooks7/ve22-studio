@@ -1691,7 +1691,7 @@ final class AudioRouter {
             let partner = route.stereo && channel + 1 < io.inputChannels ? channel + 1 : -1
             let loadMeter = load
             let duplexRate = io.sampleRate
-            let outMeter = returnMeter
+            let outMeter = returnMeter; let finish = self.finish
             io.process = { buffers, l, r, n, host in
                 let began = mach_absolute_time()
                 defer { loadMeter.note(start: began, frames: n, sampleRate: duplexRate) }
@@ -2014,5 +2014,36 @@ final class AudioMeasurementRun {
     deinit {
         signal.deallocate()
         recording.deallocate()
+    }
+}
+
+
+extension OutputFinish {
+    /// `--outputtest`: the mono-sum check, a centered mono voice and the width reading.
+    static func selfTest() {
+        func line(_ check: String, _ pass: Bool, _ detail: String) {
+            let d: [String: Any] = ["output": check, "pass": pass, "detail": detail]
+            if let data = try? JSONSerialization.data(withJSONObject: d), let s = String(data: data, encoding: .utf8) { print(s) }
+        }
+        let n = 512
+        let l = UnsafeMutablePointer<Float>.allocate(capacity: n), r = UnsafeMutablePointer<Float>.allocate(capacity: n)
+        defer { l.deallocate(); r.deallocate() }
+        // A mono voice copied to both sides: centered, no width, unchanged by the mono check.
+        let f = OutputFinish()
+        for i in 0..<n { let v = Float(sin(Double(i) * 0.05)) * 0.5; l[i] = v; r[i] = v }
+        f.process(l, r, n)
+        let w = f.takeWidth()
+        line("mono voice is centered", w <= -100, String(format: "side %.0f dB under the middle", -w))
+        // A wide effect (left only): the mono check gives both ears (L+R)/2.
+        f.monoSum = true
+        for i in 0..<n { l[i] = 0.8; r[i] = 0 }
+        f.process(l, r, n)
+        line("mono check sums L+R to both sides", l[0] == 0.4 && r[0] == 0.4 && l[n - 1] == r[n - 1], String(format: "L %.2f, R %.2f (from L 0.80, R 0.00)", l[0], r[0]))
+        let wide = f.takeWidth()
+        line("width reading sees a one-sided signal", abs(wide) < 0.01, String(format: "side %.1f dB against the middle", wide))
+        // Opposite sides cancel when summed (out of phase): the check must show it, not hide it.
+        for i in 0..<n { l[i] = 0.5; r[i] = -0.5 }
+        f.process(l, r, n)
+        line("out-of-phase sides cancel in mono (as on a mono PA)", l[0] == 0 && r[0] == 0, String(format: "L %.2f, R %.2f", l[0], r[0]))
     }
 }

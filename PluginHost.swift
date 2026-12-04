@@ -208,6 +208,8 @@ final class PluginChain {
             }
             let peak = y.map { abs($0) }.max() ?? 0
             if peak > 1e-4, let first = y.firstIndex(where: { abs($0) > peak * 0.3 }) { measuredFrames = first - paddedFrames }
+            // Chain test part 7: a plug-in that pretends to have look-ahead (no Apple plug-in has 10+ ms).
+            if let ms = Slot.testDelayMs[item.plugin.name] { measuredFrames = Int(ms / 1000 * sampleRate) }
             unit.reset()
             clearInput()
         }
@@ -230,6 +232,8 @@ final class PluginChain {
 
         /// The delay measured with a click when the plug-in loaded (frames; -1: not measured).
         var measuredFrames = -1
+        /// Tests only: a delay (ms) to report for a plug-in by name, as if it had look-ahead.
+        static var testDelayMs: [String: Double] = [:]
         /// The plug-in's delay in frames: what it reports or what was measured, whichever is
         /// longer (some report none), plus silence it got at the start for reading ahead.
         func delayFrames(sampleRate: Double) -> Int {
@@ -279,7 +283,10 @@ final class PluginChain {
     /// (measured when it loaded), so bypassing or crossfading it never jumps in time or doubles
     /// the sound. Low Latency Mode's bypasses keep none (they're there to cut delay).
     func updateCompensation() {
-        for slot in slots { slot.dryDelay = slot.bypassReason?.contains("Low Latency") == true ? 0 : slot.delayFrames(sampleRate: sampleRate) }
+        for slot in slots {
+            let cutForLatency = slot.bypassReason.map { $0.contains("Low Latency") || $0.contains("Off while you monitor") } ?? false
+            slot.dryDelay = cutForLatency ? 0 : slot.delayFrames(sampleRate: sampleRate)
+        }
     }
 
     private init(sampleRate: Double, slots: [Slot]) {

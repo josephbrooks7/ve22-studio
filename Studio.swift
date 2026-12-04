@@ -315,7 +315,7 @@ final class Studio: ObservableObject {
     @Published var running = false
     @Published var checks = 0
     @Published var replies = 0
-    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.25"
+    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.26"
     let updateURL = "https://github.com/josephbrooks7/ve22-studio/releases/latest/download/manifest.json"
     @Published var updateStatus = "No release feed configured"
     private var connectionMonitor: AnyCancellable?
@@ -3050,7 +3050,7 @@ final class Studio: ObservableObject {
     static let silentTests: Bool = {
         let args = CommandLine.arguments
         let testFlags = ["--selftest", "--checklist", "--chaintest", "--plugintest", "--plugintest-all", "--plugintest-one",
-                         "--plugintest-chain", "--plugintest-list", "--freezetest", "--hovertest", "--feedbacktest", "--noisetest"]
+                         "--plugintest-chain", "--plugintest-list", "--freezetest", "--hovertest", "--feedbacktest", "--noisetest", "--outputtest"]
         return testFlags.contains(where: args.contains) && !args.contains("--with-sound")
     }()
 
@@ -3845,6 +3845,10 @@ struct KnobHotspot: View {
         self.outlined = outlined
     }
 
+    /// A plain String: the string-literal form is parsed as Markdown on macOS 12, where it crashed once
+    /// (NSAttributedString enumerateAttribute inside .help, Dec 4 2026).
+    private var hotspotHelp: String { knob.rawValue.uppercased() + ": drag to turn • click to push • double-click to push twice • ⌥-drag to push and turn" }
+
     var body: some View {
         Circle().fill(Color.white.opacity(0.001))
             .overlay(Circle().strokeBorder(Color.cyan.opacity(outlined ? 0.35 : 0), lineWidth: 2))
@@ -3860,7 +3864,7 @@ struct KnobHotspot: View {
                     m.press(NSEvent.modifierFlags.contains(.option) ? .pushTurn(knob, delta) : .turn(knob, delta))
                 }
                 .onEnded { _ in steps = 0 })
-            .help("\(knob.rawValue.uppercased()): drag to turn • click to push • double-click to push twice • ⌥-drag to push and turn")
+            .help(hotspotHelp)
     }
 }
 

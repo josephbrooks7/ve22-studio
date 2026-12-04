@@ -47,6 +47,10 @@ final class CrashWatch {
     private var lastPong = Date()
     private var frozenSince: Date?
     private var freezeRecord: CrashRecord?
+    /// Headless test runs (one launch per plug-in) don't sample: hundreds of /usr/bin/sample runs
+    /// during a sweep weighed on the Mac (466 freeze files on Dec 4, 2026). Otherwise once per 5 min.
+    private var headless = false
+    private var lastSample = Date.distantPast
     /// Problems found at launch (from the previous run) and since: for the banner and sharing.
     private(set) var found: [CrashRecord] = []
 
@@ -58,6 +62,7 @@ final class CrashWatch {
         found = reportsSinceLastLaunch(previous: previous)
         if !found.isEmpty { save(found) }
         tracking = !headless
+        self.headless = headless
         if tracking {
             write()
             atexit { CrashWatch.shared.stopCleanly() }
@@ -119,7 +124,9 @@ final class CrashWatch {
                                         activity: currentActivity, reason: "the window stopped responding", frames: [], file: nil)
                     lock.lock(); frozenSince = since; freezeRecord = r; lock.unlock()
                     if tracking { write() }
-                    let (frames, file) = sampleMainThread()
+                    let mayCost = !headless && Date().timeIntervalSince(lastSample) > 300
+                    if mayCost { lastSample = Date() }
+                    let (frames, file) = mayCost ? sampleMainThread() : ([], nil)
                     r.frames = frames
                     r.file = file
                     lock.lock(); let stillFrozen = frozenSince != nil
@@ -196,8 +203,13 @@ final class CrashWatch {
             }
             records.append(r.record)
         }
-        // Left running.json behind with no crash report: froze and was closed, or was killed.
-        if let previous = previous, !matchedPrevious {
+        // Left running.json behind with no crash report: froze and was closed, or was killed —
+        // unless that copy of the app is still running (a test launched beside it).
+        let stillRunning = previousPID.map { pid -> Bool in
+            pid != Int(ProcessInfo.processInfo.processIdentifier) && kill(pid_t(pid), 0) == 0
+                && NSRunningApplication(processIdentifier: pid_t(pid))?.bundleIdentifier == Bundle.main.bundleIdentifier
+        } ?? false
+        if let previous = previous, !matchedPrevious, !stillRunning {
             let frozen = previous["frozenSince"] != nil
             let when = (previous["updated"] as? Double).map { Date(timeIntervalSince1970: $0) } ?? Date()
             records.append(CrashRecord(kind: frozen ? "froze and was closed" : "quit unexpectedly",
