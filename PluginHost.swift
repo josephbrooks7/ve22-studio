@@ -228,23 +228,28 @@ final class PluginChain {
                         if unit.renderResourcesAllocated { unit.deallocateRenderResources() }
                         // Stereo in and out; else mono in, stereo out (Waves "(m->s)"); else mono (Waves "(m)").
                         let mono = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1)!
+                        // Each layout is tried all the way through starting the plug-in: some accept a
+                        // format they then refuse to run with (Waves Doubler "(m->s)" takes stereo in,
+                        // then fails with -10868), so the next layout must still get its turn.
+                        // The mono source is a stereo pair with the same signal on both sides.
                         var outFormat = format, lastError: Error?
                         for (i, o) in [(format, format), (mono, format), (mono, mono)] {
                             do {
+                                if unit.renderResourcesAllocated { unit.deallocateRenderResources() }
                                 if unit.inputBusses.count > 0 { try unit.inputBusses[0].setFormat(i) }
                                 if unit.outputBusses.count > 0 { try unit.outputBusses[0].setFormat(o) }
+                                // Audio Units load with their input switched off: without this they never
+                                // ask for the audio, every render fails, and the voice passes untouched.
+                                if unit.inputBusses.count > 0 { unit.inputBusses[0].isEnabled = true }
+                                if unit.outputBusses.count > 0 { unit.outputBusses[0].isEnabled = true }
+                                unit.maximumFramesToRender = 4096
+                                try unit.allocateRenderResources()
                                 outFormat = o
                                 lastError = nil
                                 break
                             } catch { lastError = error }
                         }
                         if let e = lastError { throw e }
-                        // Audio Units load with their input switched off: without this they never
-                        // ask for the audio, every render fails, and the voice passes untouched.
-                        if unit.inputBusses.count > 0 { unit.inputBusses[0].isEnabled = true }
-                        if unit.outputBusses.count > 0 { unit.outputBusses[0].isEnabled = true }
-                        unit.maximumFramesToRender = 4096
-                        try unit.allocateRenderResources()
                         loaded[index] = Slot(item: item, unit: unit, format: format, outputFormat: outFormat)
                     } catch {
                         problems.append("\(item.plugin.name) needs a different audio format: \(error.localizedDescription)")
@@ -806,11 +811,19 @@ enum PluginLicenses {
         if v.contains("->") {
             let parts = v.components(separatedBy: "->")
             if parts.contains(where: { ["5", "6", "7", "8"].contains($0) }) { return "Surround version" }
-            if monoInput && parts.first == "s" { return "Stereo version — the mic is mono" }
+            if monoInput && parts.first == "s" && hasMonoVersion.contains(familyKey(p)) { return "Stereo version — the mic is mono" }
             return nil
         }
-        if monoInput && (v == "s" || v == "stereo") { return "Stereo version — the mic is mono" }
+        if monoInput && (v == "s" || v == "stereo") && hasMonoVersion.contains(familyKey(p)) { return "Stereo version — the mic is mono" }
         return nil
+    }
+
+    /// Plug-in families (vendor + name without the channel version) that have a mono-input version.
+    /// A stereo-only plug-in (S1 Imager, IR-L…) stays usable with a mono mic: it gets the mic on both sides.
+    static var hasMonoVersion: Set<String> = []
+    static func familyKey(_ p: VE22Plugin) -> String { p.vendor + "|" + p.format.rawValue + "|" + baseName(p) }
+    static func noteLibrary(_ plugins: [VE22Plugin]) {
+        hasMonoVersion = Set(plugins.filter { p in channelVersion(p).map { $0 == "m" || $0 == "mono" || $0.hasPrefix("m->") } ?? false }.map(familyKey))
     }
 
     /// Why automatic tests and the picker leave a plug-in out (nil: it can run here).

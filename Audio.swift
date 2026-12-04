@@ -906,23 +906,87 @@ final class InputWatch {
     func take() -> (Float, Int) { defer { peak = 0; clipped = 0 }; return (peak, clipped) }
 }
 
-/// Mutes the output when it hears feedback: a loud, steady, ringing tone
-/// that keeps going. Fades in and out so it never clicks.
+/// Stops feedback: a loud, steady, ringing tone that keeps going while the mic hears it.
+/// Normally it mutes the output (fading, so it never clicks). In speaker mode (`notchMode`) it
+/// puts a narrow notch filter at the ringing pitch instead and the music carries on; it only
+/// mutes if a notch doesn't stop it or all of them are used.
+/// Reverb and delay tails aren't feedback: they ring on with the mic quiet (the voice has
+/// stopped) and their level falls or pulses, so neither test below fires on them.
 final class FeedbackGuard {
     private var rms = [Float](repeating: 0, count: 1024)
     private var zcr = [Float](repeating: 0, count: 1024)
+    private var mics = [Float](repeating: 0, count: 1024)
     private var index = 0
     private var filled = 0
     private var gain: Float = 1
     private(set) var muted = false
     private(set) var tripped = 0
     var enabled = true
+    /// Speaker mode: notch the ringing pitch instead of muting.
+    var notchMode = false
+    /// The latest mic block's level (input side); feedback only counts while the mic hears it.
+    var micLevel: Float = 0
+    static let maxNotches = 8
+    /// Pitches notched so far (Hz), in order; read from the main thread for the notice.
+    private(set) var notchFrequencies = [Float](repeating: 0, count: FeedbackGuard.maxNotches)
+    private(set) var notchCount = 0
+    private var coeffs = [Float](repeating: 0, count: FeedbackGuard.maxNotches * 5)
+    private var stateL = [Float](repeating: 0, count: FeedbackGuard.maxNotches * 4)
+    private var stateR = [Float](repeating: 0, count: FeedbackGuard.maxNotches * 4)
 
     func unmute() { muted = false; filled = 0 }
 
-    /// Audio thread: checks and applies the mute to the output block.
+    /// Input side: the mic block's level, so feedback is only called while the mic hears it.
+    func noteMic(_ p: UnsafePointer<Float>, _ n: Int) {
+        var sum: Float = 0
+        for i in 0..<n { sum += p[i] * p[i] }
+        micLevel = (sum / Float(max(1, n))).squareRoot()
+    }
+
+    /// A narrow notch (RBJ biquad, Q 12) at `frequency`; false when one is already there or all are used.
+    private func addNotch(_ frequency: Float, sampleRate: Double) -> Bool {
+        guard frequency > 40, Double(frequency) < sampleRate * 0.45, notchCount < Self.maxNotches else { return false }
+        for k in 0..<notchCount where abs(notchFrequencies[k] - frequency) < frequency * 0.04 { return false }
+        let w = 2 * Float.pi * frequency / Float(sampleRate)
+        let alpha = sin(w) / (2 * 12)
+        let a0 = 1 + alpha, c = cos(w)
+        let k = notchCount * 5
+        coeffs[k] = 1 / a0; coeffs[k + 1] = -2 * c / a0; coeffs[k + 2] = 1 / a0
+        coeffs[k + 3] = -2 * c / a0; coeffs[k + 4] = (1 - alpha) / a0
+        for j in 0..<4 { stateL[notchCount * 4 + j] = 0; stateR[notchCount * 4 + j] = 0 }
+        notchFrequencies[notchCount] = frequency
+        notchCount += 1
+        return true
+    }
+
+    private func notch(_ x: UnsafeMutablePointer<Float>, _ n: Int, _ state: inout [Float]) {
+        for f in 0..<notchCount {
+            let k = f * 5, s = f * 4
+            let b0 = coeffs[k], b1 = coeffs[k + 1], b2 = coeffs[k + 2], a1 = coeffs[k + 3], a2 = coeffs[k + 4]
+            var x1 = state[s], x2 = state[s + 1], y1 = state[s + 2], y2 = state[s + 3]
+            for i in 0..<n {
+                let v = x[i]
+                var y = b0 * v + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
+                if abs(y) < 1e-20 { y = 0 }
+                x2 = x1; x1 = v; y2 = y1; y1 = y
+                x[i] = y
+            }
+            state[s] = x1; state[s + 1] = x2; state[s + 2] = y1; state[s + 3] = y2
+        }
+    }
+
+    /// Ringing found: notch it in speaker mode, otherwise (or if notching fails) mute.
+    private func stop(pitch: Float, sampleRate: Double) {
+        tripped += 1
+        filled = 0
+        if notchMode && addNotch(pitch, sampleRate: sampleRate) { return }
+        muted = true
+    }
+
+    /// Audio thread: checks and applies the protection to the output block.
     func process(_ l: UnsafeMutablePointer<Float>, _ r: UnsafeMutablePointer<Float>, _ n: Int, sampleRate: Double) {
         guard n > 1 else { return }
+        if notchCount > 0 { notch(l, n, &stateL); notch(r, n, &stateR) }
         var sum: Float = 0, crossings = 0
         for i in 0..<n {
             sum += l[i] * l[i]
@@ -930,14 +994,19 @@ final class FeedbackGuard {
         }
         rms[index] = (sum / Float(n)).squareRoot()
         zcr[index] = Float(crossings) / Float(n)
+        mics[index] = micLevel
         index = (index + 1) % rms.count
         filled = min(rms.count, filled + 1)
         // About 0.8 s of blocks: loud, level steady and pitch steady = ringing.
         // (A held sung note wavers in level and pitch far more than feedback.)
         let blocks = max(16, min(rms.count, Int(0.8 * sampleRate / Double(n))))
         if enabled && !muted && filled >= blocks {
-            var mean: Float = 0, zMean: Float = 0
-            for k in 0..<blocks { let j = (index - 1 - k + rms.count) % rms.count; mean += rms[j]; zMean += zcr[j] }
+            var mean: Float = 0, zMean: Float = 0, micQuiet = false
+            for k in 0..<blocks {
+                let j = (index - 1 - k + rms.count) % rms.count
+                mean += rms[j]; zMean += zcr[j]
+                if mics[j] < 0.02 { micQuiet = true }
+            }
             mean /= Float(blocks); zMean /= Float(blocks)
             var spread: Float = 0, zSpread: Float = 0
             for k in 0..<blocks {
@@ -945,9 +1014,10 @@ final class FeedbackGuard {
                 spread = max(spread, abs(rms[j] - mean))
                 zSpread = max(zSpread, abs(zcr[j] - zMean))
             }
-            if mean > 0.45 && spread < mean * 0.15 && zMean > 0.002 && zSpread < zMean * 0.05 {
-                muted = true
-                tripped += 1
+            // In speaker mode a tail with the mic quiet (−34 dB or less at any point) isn't feedback.
+            let micHearsIt = !notchMode || !micQuiet
+            if mean > 0.45 && spread < mean * 0.15 && zMean > 0.002 && zSpread < zMean * 0.05 && micHearsIt {
+                stop(pitch: zMean * Float(sampleRate) / 2, sampleRate: sampleRate)
             }
         }
         // A runaway loop (mic hearing the speakers) keeps growing, so it never looks
@@ -955,9 +1025,13 @@ final class FeedbackGuard {
         // far past full scale: a quarter of a second above 0 dBFS is never a voice.
         let quarter = max(4, min(rms.count, Int(0.25 * sampleRate / Double(n))))
         if enabled && !muted && filled >= quarter {
-            var over = true
-            for k in 0..<quarter where rms[(index - 1 - k + rms.count) % rms.count] < 1 { over = false; break }
-            if over { muted = true; tripped += 1 }
+            var over = true, zMean: Float = 0
+            for k in 0..<quarter {
+                let j = (index - 1 - k + rms.count) % rms.count
+                if rms[j] < 1 { over = false; break }
+                zMean += zcr[j]
+            }
+            if over { stop(pitch: zMean / Float(quarter) * Float(sampleRate) / 2, sampleRate: sampleRate) }
         }
         let target: Float = muted ? 0 : 1
         let step: Float = 1 / Float(n)
@@ -1446,7 +1520,7 @@ final class AudioRouter {
                 let began = mach_absolute_time()
                 defer { loadMeter.note(start: began, frames: n, sampleRate: rate) }
                 inLog.add(p, frames: n, hostTime: host)
-                meter.note(p, n)
+                meter.note(p, n); guardian.noteMic(p, n)
                 watch.note(p, n)
                 loop.record(p, n, host: host)
                 AudioRouter.copy(p, gain.pointee, l, r, n)
@@ -1485,7 +1559,7 @@ final class AudioRouter {
                 let began = mach_absolute_time()
                 defer { loadMeter.note(start: began, frames: n, sampleRate: duplexRate) }
                 guard let p = buffers[channel].mData?.assumingMemoryBound(to: Float.self) else { return }
-                meter.note(p, n)
+                meter.note(p, n); guardian.noteMic(p, n)
                 watch.note(p, n)
                 loop.record(p, n, host: host)
                 if partner >= 0, let q = buffers[partner].mData?.assumingMemoryBound(to: Float.self) {
@@ -1539,7 +1613,7 @@ final class AudioRouter {
                 inLog.add(p, frames: n, hostTime: host)
                 watch.note(p, n)
                 loop.record(p, n, host: host)
-                meter.note(p, n)
+                meter.note(p, n); guardian.noteMic(p, n)
                 if partner >= 0, let q = buffers[partner].mData?.assumingMemoryBound(to: Float.self) {
                     watch.note(q, n)
                     meter.note(q, n)

@@ -1156,6 +1156,7 @@ final class Studio: ObservableObject {
     /// (PluginLicenses.channelReason); plug-ins already in the chain switch to the version that fits.
     func syncInputChannels() {
         PluginLicenses.monoInput = !stereoActive
+        PluginLicenses.noteLibrary(plugins)
         fitChainVersions()
     }
 
@@ -1549,12 +1550,15 @@ final class Studio: ObservableObject {
         fflush(stdout)
 
         let rate = 44100.0
-        // 1 s of stereo noise at about −18 dBFS RMS, then 0.5 s of silence for tails.
+        // 1 s of noise at about −18 dBFS RMS, then 2 s of silence: tails die away, and anything
+        // still sounding at the end (steady) is the plug-in making sound by itself (a beep, noise).
+        // With a mono mic both sides get the same signal, as they do live.
         var seed: UInt32 = 12345
         func noise() -> Float { seed = seed &* 1664525 &+ 1013904223; return (Float(seed >> 8) / Float(1 << 24) - 0.5) * 0.44 }
-        let signalLength = Int(1.5 * rate), loud = Int(rate)
+        let signalSeconds = 3.0
+        let signalLength = Int(signalSeconds * rate), loud = Int(rate)
         let inLeft = (0..<signalLength).map { $0 < loud ? noise() : 0 }
-        let inRight = (0..<signalLength).map { $0 < loud ? noise() : 0 }
+        let inRight = PluginLicenses.monoInput ? inLeft : (0..<signalLength).map { $0 < loud ? noise() : 0 }
 
         /// Runs a chain on a fresh thread, so a plug-in that hangs can't stop the sweep.
         func render(_ chain: PluginChain, timeout: Double, _ completion: @escaping (([Float], [Float], Double)?) -> Void) {
@@ -1609,13 +1613,27 @@ final class Studio: ObservableObject {
             let peak = Double(max(l.map { abs($0) }.max() ?? 0, r.map { abs($0) }.max() ?? 0))
             let ms = (l.reduce(0.0) { $0 + Double($1 * $1) } + r.reduce(0.0) { $0 + Double($1 * $1) }) / Double(2 * l.count)
             let outDB = ms > 0 ? 10 * log10(ms) : -999
-            let load = seconds / 1.5
+            let load = seconds / signalSeconds
             if !finite { problems.append("outputs NaN or infinity") }
             if finite && peak > 8 { problems.append(String(format: "output far too loud (peak %+.0f dBFS)", 20 * log10(peak))) }
             if load > 1 { problems.append(String(format: "too slow for real time (%.0f%% of the time available)", load * 100)) }
             if finite && outDB < -90 { warnings.append("silent output (might be a gate, analyzer or need settings)") }
             if finite && peak > 2 && peak <= 8 { warnings.append(String(format: "hot output (peak %+.0f dBFS)", 20 * log10(peak))) }
             if load > 0.5 && load <= 1 { warnings.append(String(format: "heavy (%.0f%% CPU of one core)", load * 100)) }
+            // Sound with no input: the last half second (1.5 s after the input stopped) holding steady
+            // above −50 dB on a side. A tail fades; a beep or hum doesn't.
+            if finite {
+                let q = Int(0.25 * rate)
+                func level(_ x: [Float], _ from: Int) -> Double {
+                    10 * log10(max(1e-20, x[from..<(from + q)].reduce(0.0) { $0 + Double($1 * $1) } / Double(q)))
+                }
+                var sides: [String] = []
+                for (name, x) in [("left", l), ("right", r)] {
+                    let a = level(x, x.count - 2 * q), b = level(x, x.count - q)
+                    if b > -50 && b > a - 1.5 { sides.append(String(format: "%@ %.0f dB", name, b)) }
+                }
+                if !sides.isEmpty { problems.append("makes sound with no input (a beep, tone or noise) — " + sides.joined(separator: ", ")) }
+            }
             // Bypassed, the chain must hand back the input untouched.
             for slot in chain.slots { slot.bypassed = true; slot.snap() }
             let n = 4096

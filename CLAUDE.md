@@ -100,7 +100,12 @@ Results are also uploaded to Supabase project `ihtmurlzfwlwzxrmwtqt`, table
 - Channel versions ("(m)", "(s)", "(m->s)", "(5->5)"…): with a mono input (the built-in mic, or one
   channel of an interface) only mono-input versions are offered, tested or kept in the chain
   (`PluginLicenses.channelReason` / `fittingVersion`; a "(s)" in the chain switches to "(m->s)" or "(m)").
-  Surround versions are never used. Stereo versions come back with Stereo input on an interface.
+  Mono in, stereo out ("(m->s)") is fine; a plug-in that only comes as "(s)" (S1 Imager, IR-L…) stays
+  usable and gets the mic on both sides. Surround versions are never used. Stereo versions come back
+  with Stereo input on an interface. Each channel layout is tried through allocateRenderResources
+  (Waves Doubler accepts stereo in, then fails to start with -10868).
+- The sweep feeds a mono input the same signal on both sides and fails a plug-in that still makes
+  sound 1.5 s after the input stopped (a beep, tone or noise), per side.
 - Hosting notes: Audio Units load with their input bus disabled (enable both buses); some read
   ahead (Apple's time/pitch takes 512 samples per 256), so each slot has an input queue; Waves
   "(m)"/"(m->s)" need mono input (tried after stereo); bypass crossfades over 10 ms.
