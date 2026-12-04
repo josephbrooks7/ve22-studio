@@ -8,6 +8,15 @@ import UniformTypeIdentifiers
 // exporting and sending presets.
 
 @main struct VE22App: App {
+    init() {
+        // `VE22Studio --selftest [seconds]`: runs input monitoring, prints a JSON
+        // report of the mic and audio path to the terminal, and quits.
+        if let i = CommandLine.arguments.firstIndex(of: "--selftest") {
+            let seconds = CommandLine.arguments.dropFirst(i + 1).first.flatMap(Double.init) ?? 6
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { Studio.shared.runSelfTest(seconds: seconds) }
+        }
+    }
+
     var body: some Scene {
         WindowGroup { Dashboard().preferredColorScheme(.dark) }
     }

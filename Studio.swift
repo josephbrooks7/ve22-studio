@@ -307,7 +307,7 @@ final class Studio: ObservableObject {
     @Published var running = false
     @Published var checks = 0
     @Published var replies = 0
-    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.19"
+    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.20"
     let updateURL = "https://github.com/josephbrooks7/ve22-studio/releases/latest/download/manifest.json"
     @Published var updateStatus = "No release feed configured"
     private var connectionMonitor: AnyCancellable?
@@ -756,6 +756,45 @@ final class Studio: ObservableObject {
         }
         record("Mic report: \(report)")
         uploadResults("mic")
+    }
+
+    /// Headless check for the terminal: turns on input monitoring, waits, then
+    /// prints the mic report, the audio health and any problems as JSON, and quits.
+    func runSelfTest(seconds: Double) {
+        refreshDevices()
+        print("VE22 Studio \(installedVersion) self-test: \(Int(seconds)) s, mic \(audioDevice(sourceUID)?.name ?? "none") → \(audioDevice(monitorUID)?.name ?? "none"), permission \(microphoneStatus)")
+        fflush(stdout)
+        startAudio()
+        router.inputWatch.resetSession()
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [self] in
+            var report = router.micReport()
+            let h = router.currentHealth()
+            report["version"] = installedVersion
+            report["permission"] = microphoneStatus
+            report["audioStatus"] = audioStatus
+            report["device"] = audioDevice(sourceUID)?.name ?? ""
+            report["output"] = audioDevice(monitorUID)?.name ?? ""
+            if let id = audioDevice(sourceUID)?.id {
+                report["inputVolume"] = AudioDevices.inputVolume(id).map { Double($0) } ?? -1
+                report["inputMuted"] = AudioDevices.inputMuted(id).map { $0 ? "yes" : "no" } ?? "unknown"
+                report["dataSource"] = AudioDevices.inputDataSource(id) ?? "none"
+            }
+            report["sampleRate"] = h.sampleRate
+            report["bufferFrames"] = h.bufferFrames
+            report["delayMs"] = h.total * 1000
+            report["dropouts"] = h.underruns
+            report["dspLoad"] = h.dspLoad
+            report["micPeakDB"] = report["rawPeak"].flatMap { $0 as? Double }.map { $0 > 0 ? 20 * log10($0) : -999 } ?? -999
+            report["notice"] = protectionNotice
+            if JSONSerialization.isValidJSONObject(report),
+               let data = try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]),
+               let text = String(data: data, encoding: .utf8) {
+                print(text)
+            }
+            fflush(stdout)
+            stopAudio()
+            exit(0)
+        }
     }
 
     /// Clears macOS's microphone decision for this app, so it asks again on the next launch.
