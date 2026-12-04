@@ -267,6 +267,7 @@ extension Studio {
         if parts.contains(6) { steps.add(status("Part 6: add a plug-in while monitoring…")); steps.add { [self] in chainTestPart6($0) } }
         if parts.contains(7) { steps.add(status("Part 7: a plug-in with long delay while monitoring…")); steps.add { [self] in chainTestPart7($0) } }
         if parts.contains(8) { steps.add(status("Part 8: timing across a chain…")); steps.add { [self] in chainTestPart8($0) } }
+        if parts.contains(9) { steps.add(status("Part 9: versions follow the signal…")); steps.add { [self] in chainTestPart9($0) } }
         steps.run { [self] in
             // Put everything back as it was.
             beforeChain?.shutdown(); afterChain?.shutdown()
@@ -1130,6 +1131,34 @@ extension Studio {
             for item in [reverb, delay, eq, comp, pitch] { PluginEditors.forget(item.id) }
             done()
         }
+    }
+
+    // MARK: - Part 9: channel versions follow the signal (no plug-ins loaded)
+
+    /// With a mono mic: a plug-in before any stereo effect gets its mono version; after a reverb that
+    /// makes the voice stereo ("(m->s)"), the next one gets its stereo version "(s)".
+    func chainTestPart9(_ done: @escaping () -> Void) {
+        let group = "Versions follow the signal"
+        let wasMono = PluginLicenses.monoInput
+        PluginLicenses.monoInput = true
+        defer { PluginLicenses.monoInput = wasMono; done() }
+        func find(_ name: String) -> VE22Plugin? { plugins.first { $0.name == name && $0.format == .au } }
+        guard let reverb = find("Abbey Road Chambers (m->s)"), let cla = find("CLA-76 (m)"), find("CLA-76 (s)") != nil else {
+            chainCheck(9, group, "plug-ins for the check", true, "Abbey Road Chambers / CLA-76 versions aren't installed — skipped"); return
+        }
+        let a = VE22ChainItem(plugin: cla, position: .before)
+        let b = VE22ChainItem(plugin: reverb, position: .before)
+        let c = VE22ChainItem(plugin: cla, position: .before)
+        chain = [a, b, c]
+        let names = fittedChain().chain.map { $0.plugin.name }
+        chainCheck(9, group, "before the stereo reverb: mono version", names[0] == "CLA-76 (m)", names[0])
+        chainCheck(9, group, "the reverb keeps mono in, stereo out", names[1] == "Abbey Road Chambers (m->s)", names[1])
+        chainCheck(9, group, "after the stereo reverb: stereo version", names[2] == "CLA-76 (s)", names[2])
+        var off = b; off.bypassed = true
+        chain = [a, off, c]
+        let bypassed = fittedChain().chain.map { $0.plugin.name }
+        chainCheck(9, group, "with the reverb bypassed the voice stays mono", bypassed[2] == "CLA-76 (m)", bypassed[2])
+        chain = []
     }
 
     // MARK: - Part 8: timing across a chain

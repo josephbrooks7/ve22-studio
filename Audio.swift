@@ -538,6 +538,27 @@ final class DuplexIO {
 
 /// The last step before the output: the mono-sum check (L+R on both sides, to hear how the
 /// stereo effects sound on a mono PA) and the left/right output meters, read as a linked pair.
+/// Catches impossible audio (not a number, or above +24 dBFS): the block becomes silence, so garbage
+/// can never reach the ears as a full-scale noise, and it's counted for the live log.
+final class BadAudioCheck {
+    private(set) var blocks = 0
+    private(set) var worst: Float = 0
+    func takeBlocks() -> Int { defer { blocks = 0 }; return blocks }
+    /// Returns true when the block was bad (and silenced).
+    @discardableResult
+    func clean(_ l: UnsafeMutablePointer<Float>, _ r: UnsafeMutablePointer<Float>, _ n: Int) -> Bool {
+        var bad = false, w: Float = 0
+        for i in 0..<n {
+            let a = l[i], b = r[i]
+            if !a.isFinite || !b.isFinite || abs(a) > 16 || abs(b) > 16 { bad = true; if a.isFinite && b.isFinite { w = max(w, abs(a), abs(b)) } }
+        }
+        guard bad else { return false }
+        memset(l, 0, n * 4); memset(r, 0, n * 4)
+        blocks += 1; worst = max(worst, w)
+        return true
+    }
+}
+
 final class OutputFinish {
     /// On: both sides get (L+R)/2.
     var monoSum = false
@@ -1552,6 +1573,8 @@ final class AudioRouter {
     private var returnMeter = PeakMeter()
     /// The end of every path: mono-sum check and the left/right output meters.
     let finish = OutputFinish()
+    /// Impossible audio found right after the plug-ins, and at the output (ring path).
+    let afterChainCheck = BadAudioCheck(), outputCheck = BadAudioCheck()
     private var scratch: [UnsafeMutablePointer<Float>] = []
     private(set) var running = false
     private(set) var inputSampleRate: Double = 48000
@@ -1827,6 +1850,7 @@ final class AudioRouter {
             let ring = AudioRing(inputRate: capture.sampleRate, outputRate: monitor.sampleRate, targetFrames: target, minFrames: smallest)
             ring.adaptive = route.adaptive
             let bypass = DryBypass(flag: flag)
+            let afterChainCheck = self.afterChainCheck, outputCheck = self.outputCheck
             capture.onAudio = { buffers, n, host in
                 let began = mach_absolute_time()
                 guard let p = buffers[channel].mData?.assumingMemoryBound(to: Float.self) else { return }
@@ -1847,12 +1871,14 @@ final class AudioRouter {
                     AudioRouter.run(left, right, mono, n, before: box.before, processor: processor, after: box.after)
                 }
                 loop.recordProcessed(left, n)
+                afterChainCheck.clean(left, right, n)
                 ring.write(left: left, right: right, frames: n)
                 loadMeter.note(start: began, frames: n, sampleRate: captureRate)
             }
             let finish = self.finish
             monitor.source = { l, r, n, host in
                 ring.read(left: l, right: r, frames: n)
+                outputCheck.clean(l, r, n)
                 finish.process(l, r, n)
                 guardian.process(l, r, n, sampleRate: monitorRate)
                 stage.process(l, r, n, sampleRate: monitorRate)

@@ -864,6 +864,11 @@ final class Studio: ObservableObject {
         let outDiff = router.finish.takeDiff()
         line += outDiff > 1e-7 ? String(format: " | at the output L/R differ %.0f dB", 20 * log10(outDiff)) : " | at the output L = R"
         if router.feedback.muted { line += " | MUTED by the feedback guard" }
+        let badChain = router.afterChainCheck.takeBlocks(), badOut = router.outputCheck.takeBlocks()
+        if badChain + badOut > 0 {
+            line += String(format: " | IMPOSSIBLE AUDIO silenced: %d block(s) right after the plug-ins, %d at the output (worst %.0f dB)",
+                           badChain, badOut, 20 * log10(max(router.afterChainCheck.worst, router.outputCheck.worst, 1e-6)))
+        }
         let fb = router.feedback
         line += String(format: " | ringing check: out %.0f dB, level wobble %.0f%%, pitch wobble %.0f%%, notches %d%@",
                        20 * log10(max(fb.lastLevel, 1e-6)), fb.lastLevelSpread * 100, fb.lastPitchSpread * 100, fb.notchCount, fb.notchMode ? "" : " (mute mode)")
@@ -1339,23 +1344,46 @@ final class Studio: ObservableObject {
         fitChainVersions()
     }
 
-    /// Swaps chain plug-ins whose channel version doesn't fit the input ("SSLEQ (s)" with a mono
-    /// mic → "SSLEQ (m)"). Settings, bypass and place in the chain are kept.
-    func fitChainVersions() {
-        guard !plugins.isEmpty else { return }
-        var swapped: [String] = []
-        var updated = chain
-        for i in updated.indices {
-            let p = updated[i].plugin
-            guard PluginLicenses.channelReason(p) != nil, let fit = PluginLicenses.fittingVersion(p, in: plugins), fit.id != p.id else { continue }
-            swapped.append("\(p.name) → \(fit.name)")
-            PluginEditors.forget(updated[i].id)
-            updated[i].plugin = fit
+    /// Picks each chain plug-in's channel version from the signal reaching it, in chain order: the mic's
+    /// mono voice gets mono versions ("SSLEQ (s)" → "(m)"); once a plug-in makes it stereo (a reverb,
+    /// delay, doubler, "(m->s)"…) the ones after it get their stereo version ("(m)" → "(s)"), so the
+    /// effect keeps its width. Settings, bypass and place in the chain are kept.
+    func fittedChain() -> (chain: [VE22ChainItem], swapped: [String]) {
+        guard !plugins.isEmpty else { return (chain, []) }
+        var updated = chain, swapped: [String] = []
+        for side in [VE22ChainItem.Position.before, .after] {
+            // The VE-22 (pedal or software) sends stereo on to the chain after it.
+            var stereo = !PluginLicenses.monoInput || (side == .after && audioMode != .direct)
+            for i in updated.indices where updated[i].position == side {
+                let p = updated[i].plugin
+                var fit: VE22Plugin?
+                if stereo {
+                    let v = PluginLicenses.channelVersion(p)
+                    if v == "m" || v == "mono" || v?.hasPrefix("m->") == true { fit = PluginLicenses.stereoVersion(p, in: plugins) }
+                } else if PluginLicenses.channelReason(p) != nil {
+                    fit = PluginLicenses.fittingVersion(p, in: plugins)
+                }
+                if let fit = fit, fit.id != p.id {
+                    swapped.append("\(p.name) → \(fit.name)")
+                    PluginEditors.forget(updated[i].id)
+                    updated[i].plugin = fit
+                }
+                if !updated[i].bypassed && PluginLicenses.makesStereo(updated[i].plugin) { stereo = true }
+            }
         }
+        return (updated, swapped)
+    }
+
+    func fitChainVersions() {
+        let (updated, swapped) = fittedChain()
         guard !swapped.isEmpty else { return }
         chain = updated
         chainChanged()
-        let note = (PluginLicenses.monoInput ? "The mic is mono, so the chain uses mono versions: " : "Switched to the versions that fit the input: ") + swapped.joined(separator: ", ")
+        noteVersionSwaps(swapped)
+    }
+
+    private func noteVersionSwaps(_ swapped: [String]) {
+        let note = "Versions follow the signal (mono voice → mono versions, after a stereo effect → stereo versions): " + swapped.joined(separator: ", ")
         chainStatus = note
         record(note)
     }
@@ -2706,6 +2734,9 @@ final class Studio: ObservableObject {
     private var chainSwapBusy = false, chainSwapAgain = false
 
     private func chainChanged() {
+        // Each plug-in gets the version that fits the signal reaching it (mono until a stereo effect).
+        let (fitted, swapped) = fittedChain()
+        if !swapped.isEmpty { chain = fitted; noteVersionSwaps(swapped) }
         persistChain()
         guard audioRunning else { return }
         // While the audio runs, a change in the rack goes in live: nothing stops, the plug-ins already
@@ -2773,8 +2804,9 @@ final class Studio: ObservableObject {
         let before = chain.filter { $0.position == .before }, after = chain.filter { $0.position == .after }
         // Reused slots follow the rack's bypass switches.
         for item in chain { (reuseBefore[item.id] ?? reuseAfter[item.id])?.bypassed = item.bypassed }
-        reuseBefore = reuseBefore.filter { id, _ in before.contains { $0.id == id } }
-        reuseAfter = reuseAfter.filter { id, _ in after.contains { $0.id == id } }
+        // Same place and the same plug-in (a version switch, "(m)" → "(s)", loads the other one).
+        reuseBefore = reuseBefore.filter { id, slot in before.contains { $0.id == id && $0.plugin.id == slot.item.plugin.id } }
+        reuseAfter = reuseAfter.filter { id, slot in after.contains { $0.id == id && $0.plugin.id == slot.item.plugin.id } }
         PluginChain.make(before, sampleRate: sourceRate, reuse: reuseBefore) { first, problems1 in
             PluginChain.make(after, sampleRate: afterRate, reuse: reuseAfter) { second, problems2 in
                 if live {

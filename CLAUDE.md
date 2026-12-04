@@ -151,6 +151,12 @@ Results are also uploaded to Supabase project `ihtmurlzfwlwzxrmwtqt`, table
   the next block (callbacks read them through `ChainBox`; old chains are kept 2 s, removed plug-ins stop
   after 0.5 s). Chain test part 6 checks it (`router.starts` doesn't change). Restarting while a plug-in's
   window was open garbled the output (L/R differing at +8 dB).
+- Channel versions follow the signal in chain order (`fittedChain`, run on every rack change): mono versions
+  until a plug-in makes the voice stereo (`PluginLicenses.makesStereo`: "(m->s)", reverbs, delays, doublers,
+  chorus, wideners), stereo "(s)" versions after it; after the VE-22 it's stereo. Chain test part 9.
+- Impossible audio (NaN or above +24 dBFS) is silenced per block right after the plug-ins and at the output
+  (`BadAudioCheck`, ring path) and logged as "IMPOSSIBLE AUDIO" — Auto-Tune → GW VoiceCentric (m) live gave
+  L/R differing by 263 dB at the output (Dec 4) while each slot's output was clean; not reproduced headless.
 - Test runs never save the rack (`persistChain`/`persistLayout` skip when `Studio.silentTests`): a measurement
   run emptied the user's chain.json while their app was open (Dec 4).
 - With the built-in mic as input (headphones leak into it too), the feedback guard always notches ringing

@@ -963,6 +963,26 @@ enum PluginLicenses {
         return siblings.first
     }
 
+    /// The same plug-in's stereo-in version ("(s)"), for a place in the chain where the signal is stereo.
+    static func stereoVersion(_ p: VE22Plugin, in library: [VE22Plugin]) -> VE22Plugin? {
+        let base = baseName(p)
+        return library.first { $0.id != p.id && $0.vendor == p.vendor && $0.format == p.format && baseName($0) == base
+            && (channelVersion($0) == "s" || channelVersion($0) == "stereo") }
+    }
+
+    /// Whether the plug-in turns a mono voice into stereo (or keeps it stereo): "(m->s)", and effects
+    /// that spread the sound — reverbs, delays, doublers, chorus, wideners. "(m)" versions never do.
+    static func makesStereo(_ p: VE22Plugin) -> Bool {
+        if let v = channelVersion(p) {
+            if v == "m" || v == "mono" { return false }
+            if v.hasSuffix("->s") { return true }
+        }
+        let text = (p.name + " " + p.category).lowercased()
+        return ["verb", "delay", "echo", "doubl", "chorus", "wide", "width", "imager", "stereo", "adt", "flang", "phaser",
+                "spread", "ensemble", "chamber", "plate", "hall", "room", "space", "shimmer", "dimension", "micro shift", "h3000"]
+            .contains(where: text.contains)
+    }
+
     /// Why a channel version doesn't fit the input: surround always, stereo-input with a mono mic.
     static func channelReason(_ p: VE22Plugin) -> String? {
         guard let v = channelVersion(p) else { return nil }
