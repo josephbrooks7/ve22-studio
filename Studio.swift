@@ -2775,8 +2775,14 @@ struct LatencyCard: View {
                 Text("Last check, \(DateFormatter.localizedString(from: last.date, dateStyle: .short, timeStyle: .short)):\n" + last.report)
                     .font(.caption).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
             }
+            VStack(alignment: .leading, spacing: 6) {
+            Text(m.appMode == .hardware
+                 ? "Direct monitoring: plug your headphones into the VE-22's PHONES jack and turn input monitoring off — you hear the pedal and its effects with no delay. Turn input monitoring on only to hear your plug-ins too, and don't listen both ways at once (it sounds like a chorus)."
+                 : "Input monitoring sends your voice through the Mac and your plug-ins, so there's a little delay. If your interface has direct monitoring, turn it off while input monitoring is on, or you'll hear yourself twice (it sounds like a chorus).")
+                .font(.caption).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
             Text("Lowest delay: put the mic and headphones on the same interface, use wired headphones, and the smallest buffer that plays without dropouts. Delay above about 10 ms starts to feel late when singing.")
                 .font(.caption2).foregroundColor(.secondary)
+            }
         }
     }
 
