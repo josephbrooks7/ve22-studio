@@ -779,8 +779,13 @@ final class Studio: ObservableObject {
             line += String(format: " | %@ bypassed %@ renders %d in %.1f dB backlog %d delay %.1f ms (reports %.1f, measured %@)", s.item.plugin.name, s.bypassed ? "yes" : "no", s.renders,
                            20 * log10(max(activity[s.item.id] ?? 0, 1e-9)), s.backlog, Double(s.delayFrames(sampleRate: rate)) / rate * 1000, s.unit.latency * 1000,
                            s.measuredFrames < 0 ? "–" : String(format: "%.1f", Double(s.measuredFrames) / rate * 1000))
+            let sides = s.takeSides()
+            func db(_ x: Float) -> String { x > 1e-7 ? String(format: "%.0f", 20 * log10(x)) : "-inf" }
+            line += " out L \(db(sides.l)) R \(db(sides.r)) dB, L/R differ \(db(sides.diff)) dB"
             if let note = notes[s.item.id] { line += " (\(note))" }
         }
+        let outDiff = router.finish.takeDiff()
+        line += outDiff > 1e-7 ? String(format: " | at the output L/R differ %.0f dB", 20 * log10(outDiff)) : " | at the output L = R"
         print(line + " | " + (live.isEmpty ? "no plug-ins in the chain" : live))
         fflush(stdout)
     }
@@ -1490,7 +1495,7 @@ final class Studio: ObservableObject {
             for (address, value) in values { tree.parameter(withAddress: address)?.value = value }
         }
         // Runs stereo audio through a chain in blocks, like the audio thread does.
-        func run(_ chain: PluginChain, _ left: [Float], _ right: [Float], block: Int = 512) -> ([Float], [Float]) {
+        func run(_ chain: PluginChain, _ left: [Float], _ right: [Float], block: Int = 128) -> ([Float], [Float]) {
             let n = left.count
             let l = UnsafeMutablePointer<Float>.allocate(capacity: n), r = UnsafeMutablePointer<Float>.allocate(capacity: n)
             defer { l.deallocate(); r.deallocate() }
@@ -1787,6 +1792,16 @@ final class Studio: ObservableObject {
             }
             // A mono "(m)" plug-in fed the same signal on both sides must give the same on both sides
             // (a side it doesn't fill buzzes or beeps in one ear).
+            // Every plug-in on a mono input: how far apart the two sides are, and the layout it runs in.
+            if finite, PluginLicenses.monoInput {
+                var worst: Float = 0, peakR: Float = 0
+                for i in 0..<l.count { worst = max(worst, abs(l[i] - r[i])); peakR = max(peakR, abs(r[i])) }
+                details["sidesDifferDB"] = worst > 0 ? 20 * log10(Double(worst)) : -999
+                details["rightPeakDB"] = peakR > 0 ? 20 * log10(Double(peakR)) : -999
+                if let s = chain.slots.first {
+                    details["layout"] = "\(s.input.format.channelCount) in → \(s.output.format.channelCount) out"
+                }
+            }
             if finite, PluginLicenses.monoInput, chain.slots.count == 1, chain.slots.first.map({ PluginLicenses.channelVersion($0.item.plugin) == "m" }) == true {
                 var worst: Float = 0
                 for i in 0..<l.count { worst = max(worst, abs(l[i] - r[i])) }

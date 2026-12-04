@@ -541,15 +541,20 @@ final class DuplexIO {
 final class OutputFinish {
     /// On: both sides get (L+R)/2.
     var monoSum = false
+    /// The largest left/right difference reaching the output since the log last read it.
+    private var diff: Float = 0
+    func takeDiff() -> Float { defer { diff = 0 }; return diff }
     let left = PeakMeter(), right = PeakMeter()
     /// How much of the stereo width would be lost summed to mono (side vs mid, dB), for the check.
     private var mid: Float = 0, side: Float = 0
     func process(_ l: UnsafeMutablePointer<Float>, _ r: UnsafeMutablePointer<Float>, _ n: Int) {
-        var m: Float = 0, s: Float = 0
+        var m: Float = 0, s: Float = 0, d = diff
         for i in 0..<n {
             let a = l[i], b = r[i]
             m += (a + b) * (a + b); s += (a - b) * (a - b)
+            d = max(d, abs(a - b))
         }
+        diff = d
         mid += m; side += s
         if monoSum {
             for i in 0..<n { let v = 0.5 * (l[i] + r[i]); l[i] = v; r[i] = v }

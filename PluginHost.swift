@@ -233,6 +233,13 @@ final class PluginChain {
 
         /// The delay measured with a click when the plug-in loaded (frames; -1: not measured).
         var measuredFrames = -1
+        /// Live: the largest left/right difference in its output, and its output peaks per side
+        /// (since the log last read them) — to find a plug-in that makes one ear differ.
+        var sideDiff: Float = 0, outPeakL: Float = 0, outPeakR: Float = 0
+        func takeSides() -> (diff: Float, l: Float, r: Float) {
+            defer { sideDiff = 0; outPeakL = 0; outPeakR = 0 }
+            return (sideDiff, outPeakL, outPeakR)
+        }
         /// What it reported when it loaded (s): if that changes (Auto-Tune's Low Latency switch), the
         /// load-time measurement no longer holds.
         var reportedAtLoad: Double = 0
@@ -417,6 +424,9 @@ final class PluginChain {
                 continue
             }
             let rw = list.count > 1 ? (list[1].mData?.assumingMemoryBound(to: Float.self) ?? lw) : lw
+            var d = slot.sideDiff, pl = slot.outPeakL, pr = slot.outPeakR
+            for i in 0..<n { d = max(d, abs(lw[i] - rw[i])); pl = max(pl, abs(lw[i])); pr = max(pr, abs(rw[i])) }
+            slot.sideDiff = d; slot.outPeakL = pl; slot.outPeakR = pr
             if slot.mix == 1 && target == 1 {
                 memcpy(left, lw, n * 4)
                 memcpy(right, rw, n * 4)
