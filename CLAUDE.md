@@ -141,6 +141,11 @@ Results are also uploaded to Supabase project `ihtmurlzfwlwzxrmwtqt`, table
   measured, though it keeps reporting 60.5 — so the measured delay wins over the reported one. The switch
   shows mic-to-ears delay (`totalDelayMs`). Compensation can't make a plug-in's output earlier: for live
   monitoring only the plug-in's own low-latency mode removes the echo.
+- Chains: each slot is handled on its own (Low delay, measured delay, compensation). Over 10 ms a tile says
+  whether the delay is built in (no low-latency setting, e.g. GW MixCentric's look-ahead) and lists up to 3
+  faster plug-ins of the same kind you have (`fasterAlternatives`, from plugin-audio-tests.json); the status
+  names the slowest plug-in. Chain test part 8: a 3-plug-in chain's delay is the sum, and bypassing any or
+  all of them never moves the sound in time.
 - Feedback guard: ignores the first 1.5 s after audio starts (a sample-rate switch clicked loudly and muted
   the output by mistake); a restart clears a leftover "Feedback detected" message. `--chainlog` shows
   "MUTED by the feedback guard" and "mic to ears N ms".

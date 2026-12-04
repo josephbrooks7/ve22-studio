@@ -729,6 +729,52 @@ final class Studio: ObservableObject {
         record("Low delay plug-in settings \(on ? "on" : "off")")
         restartAudioIfRunning()
     }
+    /// Tile note for a plug-in over 10 ms: whether its delay can be lowered, and faster ones you have.
+    func lateNote(_ s: PluginChain.Slot, _ ms: Double) -> String {
+        if !s.lowDelaySet.isEmpty && !lowDelayPlugins {
+            return String(format: "+%.0f ms — turn on ⚡ Low delay (it has %@)", ms, s.lowDelaySet[0])
+        }
+        var note = s.lowDelaySet.isEmpty
+            ? String(format: "+%.0f ms look-ahead built into it (no low-latency setting) — late for live monitoring", ms)
+            : String(format: "+%.0f ms even in its low-latency mode", ms)
+        let faster = fasterAlternatives(to: s.item.plugin)
+        if !faster.isEmpty {
+            note += ". Faster ones you have: " + faster.map { String(format: "%@ (%.1f ms)", $0.name, $0.ms) }.joined(separator: ", ")
+        }
+        return note
+    }
+
+    /// Delays measured by the plug-in tests (plugin-audio-tests.json), by plug-in id.
+    private static var testedDelays: [String: Double] = {
+        let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Documents/VE22 Studio/plugin-audio-tests.json")
+        guard let data = try? Data(contentsOf: url),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let plugins = json["plugins"] as? [String: [String: Any]] else { return [:] }
+        var out: [String: Double] = [:]
+        for (id, r) in plugins where (r["status"] as? String) == "pass" || (r["status"] as? String) == "warn" {
+            if let ms = (r["measuredDelayMs"] as? Double) ?? (r["latencyMs"] as? Double) { out[id] = ms }
+        }
+        return out
+    }()
+    private var alternativesCache: [String: [(name: String, ms: Double)]] = [:]
+
+    /// Up to 3 plug-ins of the same kind you can use here that add under 5 ms.
+    func fasterAlternatives(to plugin: VE22Plugin) -> [(name: String, ms: Double)] {
+        if let cached = alternativesCache[plugin.id] { return cached }
+        let kind = Self.pluginType(plugin)
+        var seen = Set<String>()
+        let found = pickablePlugins
+            .filter { $0.id != plugin.id && $0.name != plugin.name && Self.pluginType($0) == kind }
+            .compactMap { p -> (name: String, ms: Double)? in
+                guard let ms = Self.testedDelays[p.id] ?? knownDelays[p.id], ms < 5, seen.insert(p.name).inserted else { return nil }
+                return (p.name, ms)
+            }
+            .sorted { $0.ms < $1.ms }
+        let best = Array(found.prefix(3))
+        alternativesCache[plugin.id] = best
+        return best
+    }
+
     /// What you hear: mic to ears, in ms (devices, buffers and plug-ins), while monitoring.
     var totalDelayMs: Double? {
         guard audioRunning else { return nil }
@@ -767,8 +813,16 @@ final class Studio: ObservableObject {
         for item in hostable where !slots.contains(where: { $0.item.id == item.id }) { notes[item.id] = "Didn't load — not in the audio path" }
         let processing = slots.filter { !$0.bypassed && $0.lastStatus == noErr && (activity[$0.item.id] ?? 0) > 0 }.count
         var delays: [UUID: Double] = [:]
+        var slowest: (name: String, ms: Double)?
         for c in [router.before, router.after].compactMap({ $0 }) {
-            for s in c.slots { delays[s.item.id] = Double(s.delayFrames(sampleRate: c.sampleRate)) / c.sampleRate * 1000 }
+            for s in c.slots {
+                let ms = Double(s.delayFrames(sampleRate: c.sampleRate)) / c.sampleRate * 1000
+                delays[s.item.id] = ms
+                guard !s.bypassed else { continue }
+                if ms > (slowest?.ms ?? 0) { slowest = (s.item.plugin.name, ms) }
+                // Each plug-in in the chain on its own: over 10 ms, say why and what to do about it.
+                if ms > 10 && notes[s.item.id] == nil { notes[s.item.id] = lateNote(s, ms) }
+            }
         }
         if delays != slotDelays {
             slotDelays = delays
@@ -780,7 +834,10 @@ final class Studio: ObservableObject {
         }
         let total = ((router.before?.latency ?? 0) + (router.after?.latency ?? 0)) * 1000
         var live = hostable.isEmpty ? "" : processing == 0 ? "Chain: not in audio path" : "Chain: \(processing) plug-in\(processing == 1 ? "" : "s") processing"
-        if !live.isEmpty && total >= 0.5 { live += String(format: " · plug-ins make you %.0f ms late", total) }
+        if !live.isEmpty && total >= 0.5 {
+            live += String(format: " · plug-ins make you %.0f ms late", total)
+            if let s = slowest, s.ms >= 5, s.ms < total - 0.5 || slots.count > 1 { live += String(format: " (most from %@, %.0f ms)", s.name, s.ms) }
+        }
         if activity != slotActivity { slotActivity = activity }
         if notes != slotNotes { slotNotes = notes }
         if live != chainLive { chainLive = live }

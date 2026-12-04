@@ -121,6 +121,9 @@ final class PluginChain {
         var inputPeak: Float = 0
         /// Why the app (not the user) bypassed it: Low Latency Mode, CPU protection.
         var bypassReason: String?
+        /// The plug-in's own low-latency switches that Low delay turned on ("Latency Removal"); empty
+        /// when it has none (its delay is built in, like GW MixCentric's 82 ms look-ahead).
+        var lowDelaySet: [String] = []
         /// How much of the plug-in's output is heard (0 bypassed … 1 on); it glides over
         /// 10 ms when `bypassed` changes, so switching a plug-in off mid-note doesn't click.
         var mix: Float = -1
@@ -356,7 +359,7 @@ final class PluginChain {
                         // The layout the plug-in's name declares comes first: a Waves "(m)" can accept
                         // stereo, then fill only the left side (the right plays stale audio: a buzz).
                         var outFormat = format, lastError: Error?
-                        _ = PluginChain.applyLowDelay(unit)
+                        let lowDelayNames = PluginChain.applyLowDelay(unit)
                         let version = PluginLicenses.channelVersion(item.plugin)
                         let layouts: [(AVAudioFormat, AVAudioFormat)] =
                             version == "m" || version == "mono" ? [(mono, mono), (mono, format), (format, format)]
@@ -380,6 +383,7 @@ final class PluginChain {
                         }
                         if let e = lastError { throw e }
                         let slot = Slot(item: item, unit: unit, format: format, outputFormat: outFormat)
+                        slot.lowDelaySet = lowDelayNames
                         slot.measureDelay(sampleRate: sampleRate)
                         loaded[index] = slot
                     } catch {

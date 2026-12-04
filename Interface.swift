@@ -27,7 +27,7 @@ import UniformTypeIdentifiers
         if CommandLine.arguments.contains("--chaintest") {
             let args = CommandLine.arguments
             func value(_ flag: String) -> String? { args.firstIndex(of: flag).flatMap { args.dropFirst($0 + 1).first } }
-            let parts = Set((value("--parts") ?? "1,2,3,4,5,6,7").split(separator: ",").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) })
+            let parts = Set((value("--parts") ?? "1,2,3,4,5,6,7,8").split(separator: ",").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) })
             let names = (value("--plugins") ?? "").split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { Studio.shared.runChainTest(parts: parts, names: names, quit: true) }
         }

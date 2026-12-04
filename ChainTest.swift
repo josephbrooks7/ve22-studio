@@ -266,6 +266,7 @@ extension Studio {
         if parts.contains(3) { steps.add(status("Part 3: live click through the chain…")); steps.add { [self] in chainTestPart3($0) } }
         if parts.contains(6) { steps.add(status("Part 6: add a plug-in while monitoring…")); steps.add { [self] in chainTestPart6($0) } }
         if parts.contains(7) { steps.add(status("Part 7: a plug-in with long delay while monitoring…")); steps.add { [self] in chainTestPart7($0) } }
+        if parts.contains(8) { steps.add(status("Part 8: timing across a chain…")); steps.add { [self] in chainTestPart8($0) } }
         steps.run { [self] in
             // Put everything back as it was.
             beforeChain?.shutdown(); afterChain?.shutdown()
@@ -1085,6 +1086,40 @@ extension Studio {
         }
     }
 
+    // MARK: - Part 8: timing across a chain
+
+    /// Three plug-ins with their own delays in a row: the chain's delay is the sum, and bypassing any one
+    /// of them (or all) never moves the sound in time — each slot's dry signal is held back by its delay.
+    func chainTestPart8(_ done: @escaping () -> Void) {
+        let group = "Timing across a chain"
+        let rate = 44100.0
+        let items = [VE22ChainItem(plugin: Self.applePlugin("AUPeakLimiter", "lmtr"), position: .before),
+                     VE22ChainItem(plugin: Self.applePlugin("AUDynamicsProcessor", "dcmp"), position: .before),
+                     VE22ChainItem(plugin: Self.applePlugin("AUPeakLimiter", "lmtr"), position: .before)]
+        chainTestBuild(items, rate: rate) { [self] ok in
+            guard ok, chainTestSlots.count == 3 else { chainCheck(8, group, "3 slots load", false, "the chain didn't build"); done(); return }
+            let at = 1000
+            let click = ChainSignals.click(16384, at: at, amp: 0.1)
+            func position() -> Int { clickFound(chainTestRender(click, rate: rate).left).index - at }
+            let each = chainTestSlots.map { $0.delayFrames(sampleRate: rate) }
+            let total = Int(((beforeChain?.latency ?? 0) * rate).rounded())
+            let pos = position()
+            chainCheck(8, group, "the chain's delay is the sum of its plug-ins'", abs(pos - total) <= 2 && abs(each.reduce(0, +) - total) <= 1,
+                       "click at \(pos) samples; plug-ins \(each.map(String.init).joined(separator: " + ")) = \(total)")
+            for (i, item) in items.enumerated() {
+                setBypass(item.id, true)
+                let p = position()
+                chainCheck(8, group, "bypassing plug-in \(i + 1) keeps the timing", abs(p - pos) <= 2, "click at \(p) samples (\(pos) with all on)")
+                setBypass(item.id, false)
+            }
+            for item in items { setBypass(item.id, true) }
+            let p = position()
+            chainCheck(8, group, "bypassing all of them keeps the timing", abs(p - pos) <= 2, "click at \(p) samples (\(pos) with all on)")
+            for item in items { setBypass(item.id, false) }
+            done()
+        }
+    }
+
     // MARK: - Part 5: your plug-ins by type
 
     static func pluginType(_ p: VE22Plugin) -> String {
@@ -1095,7 +1130,7 @@ extension Studio {
         if has(["delay", "echo", "ep-34", "dly"]) { return "delay" }
         if has(["verb", "plate", "hall", "chamber", "lexicon", "224", "emt", "space", "room"]) { return "reverb" }
         if has(["limit", "l1", "l2", "l3", "maxim", "clipper"]) { return "limiter" }
-        if has(["comp", "1176", "la-2a", "la2a", "cla-76", "cla-2a", "vox", "fairchild", "distressor", "leveler", "opto", "dbx", "dyn", "160"]) { return "compressor" }
+        if has(["comp", "centric", "1176", "la-2a", "la2a", "cla-76", "cla-2a", "vox", "fairchild", "distressor", "leveler", "opto", "dbx", "dyn", "160"]) { return "compressor" }
         if has(["eq", "equaliz", "pultec", "puigtec", "q10", "filter", "1073", "550", "560"]) { return "eq" }
         if has(["satur", "tape", "distort", "drive", "decapitator", "trash", "tube", "exciter", "harmonic", "fuzz", "crush", "amp"]) { return "saturation" }
         return "other"
