@@ -1676,19 +1676,26 @@ final class Studio: ObservableObject {
             if finite && outDB < -90 { warnings.append("silent output (might be a gate, analyzer or need settings)") }
             if finite && peak > 2 && peak <= 8 { warnings.append(String(format: "hot output (peak %+.0f dBFS)", 20 * log10(peak))) }
             if load > 0.5 && load <= 1 { warnings.append(String(format: "heavy (%.0f%% CPU of one core)", load * 100)) }
-            // Sound with no input: the last half second (1.5 s after the input stopped) holding steady
-            // above −50 dB on a side. A tail fades; a beep or hum doesn't.
+            // Sound with no input: a beep or hum holds steady — the last second (1–2 s after the input
+            // stopped) in four quarters all within 1.5 dB, above −50 dB, and no quieter than just after
+            // the input stopped. Delay repeats pulse and tails fade, so they don't count. One side only
+            // (what a broken plug-in sounds like in one ear) fails; both sides is a note.
             if finite {
                 let q = Int(0.25 * rate)
                 func level(_ x: [Float], _ from: Int) -> Double {
                     10 * log10(max(1e-20, x[from..<(from + q)].reduce(0.0) { $0 + Double($1 * $1) } / Double(q)))
                 }
-                var sides: [String] = []
+                var steady: [String: Double] = [:]
                 for (name, x) in [("left", l), ("right", r)] {
-                    let a = level(x, x.count - 2 * q), b = level(x, x.count - q)
-                    if b > -50 && b > a - 1.5 { sides.append(String(format: "%@ %.0f dB", name, b)) }
+                    let quarters = (1...4).map { level(x, x.count - $0 * q) }
+                    let early = level(x, loud + q)
+                    if let lo = quarters.min(), let hi = quarters.max(), lo > -50, hi - lo < 1.5, quarters[0] > early - 3 { steady[name] = quarters[0] }
                 }
-                if !sides.isEmpty { problems.append("makes sound with no input (a beep, tone or noise) — " + sides.joined(separator: ", ")) }
+                if steady.count == 1, let (side, db) = steady.first {
+                    problems.append(String(format: "makes a steady sound on the %@ only with no input (%.0f dB) — a beep or tone in one ear", side, db))
+                } else if steady.count == 2 {
+                    warnings.append(String(format: "keeps a steady sound going with no input (%.0f dB) — a drone, hum or endless feedback", steady["left"] ?? 0))
+                }
             }
             // Bypassed, the chain must hand back the input untouched.
             for slot in chain.slots { slot.bypassed = true; slot.snap() }
