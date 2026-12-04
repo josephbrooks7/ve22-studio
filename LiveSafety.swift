@@ -10,8 +10,9 @@ import Foundation
 /// either. Settings live in a small block of memory the window writes and the
 /// audio thread reads (like the router's input gain), and survive audio restarts.
 final class OutputStage {
-    /// 0 master gain (linear), 1 mute (0/1), 2 ceiling (linear), 3 limiter on (0/1), 4 output trim (linear).
-    private let settings = UnsafeMutablePointer<Float>.allocate(capacity: 5)
+    /// 0 master gain (linear), 1 mute (0/1), 2 ceiling (linear), 3 limiter on (0/1), 4 output trim (linear),
+    /// 5 test tone (0/1), 6 gate open (0/1), 7 gate rise time (s), 8 start silent (0/1).
+    private let settings = UnsafeMutablePointer<Float>.allocate(capacity: 9)
 
     /// Master level, linear (1 = 0 dB, at most +12 dB).
     var gain: Float {
@@ -26,6 +27,27 @@ final class OutputStage {
     var trimDB: Double {
         get { 20 * log10(Double(max(settings[4], 0.0001))) }
         set { settings[4] = Float(pow(10, max(-20, min(20, newValue)) / 20)) }
+    }
+    /// Live's test tone: 1 kHz at −18 dBFS with 20 ms fades, in place of the program; stops by itself after 30 s.
+    var toneOn: Bool {
+        get { settings[5] > 0.5 }
+        set { settings[5] = newValue ? 1 : 0 }
+    }
+    static let toneDB = -18.0
+    static let toneSeconds = 30.0
+    /// Live's gate: closing fades out in 50 ms, opening ramps up over `gateRiseSeconds` (a straight line, never a jump).
+    var gateOpen: Bool {
+        get { settings[6] > 0.5 }
+        set { settings[6] = newValue ? 1 : 0 }
+    }
+    var gateRiseSeconds: Double {
+        get { Double(settings[7]) }
+        set { settings[7] = Float(max(0.001, newValue)) }
+    }
+    /// After `reset()` (every audio start) the gate starts closed and ramps up: Live never starts at full level.
+    var startsSilent: Bool {
+        get { settings[8] > 0.5 }
+        set { settings[8] = newValue ? 1 : 0 }
     }
     /// Master mute: fades out over about 10 ms instead of clicking.
     var muted: Bool {
@@ -45,6 +67,11 @@ final class OutputStage {
     // Audio-thread state.
     private var current: Float = 1
     private var currentTrim: Float = 1
+    private var gate: Float = 1
+    private var toneLevelNow: Float = 0
+    private var tonePhase: Double = 0
+    private var toneCount = 0
+    private var meter: Float = 0
     private var reduction: Float = 1
     private var started = false
 
@@ -56,6 +83,7 @@ final class OutputStage {
 
     init() {
         settings[0] = 1; settings[1] = 0; settings[2] = Float(pow(10, -1.0 / 20)); settings[3] = 1; settings[4] = 1
+        settings[5] = 0; settings[6] = 1; settings[7] = 0.2; settings[8] = 0
     }
 
     /// Forget the smoothing state so the next start begins at the set level, not from silence.
@@ -72,6 +100,9 @@ final class OutputStage {
         var broken: Int
     }
 
+    /// Loudest sample sent to the device since the last call (after the limiter), for Live's meter.
+    func takeMeter() -> Float { defer { meter = 0 }; return meter }
+
     func take() -> Stats {
         let s = Stats(peak: peak, reductionDB: deepest >= 1 ? 0 : -20 * log10(Double(max(deepest, 0.0001))), overs: overs, broken: broken)
         peak = 0; deepest = 1; overs = 0; broken = 0
@@ -82,7 +113,20 @@ final class OutputStage {
         let rate = Float(max(8000, sampleRate))
         let target = settings[1] > 0.5 ? 0 : settings[0]
         let trimTarget = settings[4]
-        if !started { current = target; currentTrim = trimTarget; started = true }
+        let gateTarget: Float = settings[6] > 0.5 ? 1 : 0
+        if !started { current = target; currentTrim = trimTarget; gate = settings[8] > 0.5 ? 0 : gateTarget; started = true }
+        let rise = 1 / (max(0.001, settings[7]) * rate), fall = 1 / (0.05 * rate)
+        // Test tone: 1 kHz at −18 dBFS, 20 ms fades, 30 s at most.
+        var toneTarget: Float = settings[5] > 0.5 ? 1 : 0
+        if toneTarget > 0 {
+            toneCount += n
+            if Double(toneCount) > Self.toneSeconds * Double(rate) { settings[5] = 0; toneTarget = 0 }
+        } else {
+            toneCount = 0
+        }
+        let toneStep = 1 / (0.02 * rate), toneAmp = Float(pow(10, Self.toneDB / 20))
+        let w = 2 * Double.pi * 1000 / Double(rate)
+        var te = toneLevelNow, phase = tonePhase, gt = gate, mt = meter
         // 10 ms level smoothing; 120 ms limiter release; instant attack, so no look-ahead delay.
         let smooth = expf(-1 / (0.010 * rate))
         let release = expf(-1 / (0.120 * rate))
@@ -96,18 +140,30 @@ final class OutputStage {
             if !a.isFinite { a = 0; bad += 1 }
             if !b.isFinite { b = 0; bad += 1 }
             a *= g * t; b *= g * t
+            if toneTarget > 0 || te > 0 {
+                te = toneTarget > 0 ? min(1, te + toneStep) : max(0, te - toneStep)
+                let v = toneAmp * Float(sin(phase))
+                phase += w
+                if phase > 2 * Double.pi { phase -= 2 * Double.pi }
+                a = a * (1 - te) + v * te; b = b * (1 - te) + v * te
+            }
+            if gt < gateTarget { gt = min(gateTarget, gt + rise) } else if gt > gateTarget { gt = max(gateTarget, gt - fall) }
+            a *= gt; b *= gt
             let x = max(abs(a), abs(b))
             if x > 1 { over += 1 }
             if limit {
                 let needed: Float = x > ceiling ? ceiling / x : 1
-                if needed < red { red = needed } else { red = 1 - (1 - red) * release }
+                // Release, but never past what this sample needs (releasing just after a peak went 0.004 dB over).
+                if needed < red { red = needed } else { red = min(needed, 1 - (1 - red) * release) }
                 if red < low { low = red }
                 a *= red; b *= red
             }
             l[i] = a; r[i] = b
             let y = max(abs(a), abs(b))
             if y > top { top = y }
+            if y > mt { mt = y }
         }
+        toneLevelNow = te; tonePhase = phase; gate = gt; meter = mt
         current = g; currentTrim = t; reduction = red; peak = top; deepest = low; overs = over; broken = bad
     }
 }
@@ -350,5 +406,247 @@ enum FaderLaw {
         var carry = 0.0
         let small = (0..<5).map { _ in scrollSteps(3, precise: true, carry: &carry) }.reduce(0, +)
         report(small == 1 && scrollSteps(-1, precise: false, carry: &carry) == -1, "scrolling: 15 trackpad points = 1 step, a wheel click = 1 step")
+    }
+}
+
+// MARK: - Live mode (testable parts; Core Audio and the window are in LiveMode.swift)
+
+enum LiveMath {
+    static func gain(_ db: Double) -> Double { db <= -120 ? 0 : pow(10, db / 20) }
+    static func db(_ gain: Double) -> Double { gain <= 0 ? -.infinity : 20 * log10(gain) }
+    /// (L+R)/2 to both sides, so a 3.5 mm → 1/4" cable into one mono input never cancels the voice.
+    static func monoSum(_ l: UnsafeMutablePointer<Float>, _ r: UnsafeMutablePointer<Float>, _ n: Int) {
+        for i in 0..<n { let v = 0.5 * (l[i] + r[i]); l[i] = v; r[i] = v }
+    }
+}
+
+/// One output Live can send to: a device's channel pair, with a plain name.
+struct LiveOutput: Codable, Equatable, Identifiable {
+    enum Kind: String, Codable { case jack, headphones, monitor, other }
+    var deviceUID: String
+    var deviceName: String
+    var pair: Int
+    var name: String
+    var kind: Kind
+    var id: String { deviceUID + "#\(pair)" }
+
+    /// The one-line cable tip shown while Live.
+    var tip: String {
+        kind == .monitor || kind == .other ? "Use balanced TRS cables into the mixer's line inputs."
+            : "Use a 3.5mm/1/4\" → dual 1/4\" TS (Y) cable, or a DI with the pad on."
+    }
+
+    /// A device's output pair named from the channel names its driver reports ("MON L", "HP R"…):
+    /// "MacBook headphone jack", "Scarlett 2i2 – Monitor outs", "Apollo Twin – Headphones", "X – Outputs 3–4".
+    static func describe(deviceName: String, deviceUID: String, builtInJack: Bool, pair: Int, channelNames: [String]) -> LiveOutput {
+        if builtInJack { return LiveOutput(deviceUID: deviceUID, deviceName: deviceName, pair: pair, name: "MacBook headphone jack", kind: .jack) }
+        let words = Set(channelNames.joined(separator: " ").lowercased()
+            .components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty })
+        let numbers = "\(pair * 2 + 1)–\(pair * 2 + 2)"
+        let label: String, kind: Kind
+        if !words.isDisjoint(with: ["hp", "phones", "phone", "headphone", "headphones", "hph"]) {
+            label = "Headphones"; kind = .headphones
+        } else if !words.isDisjoint(with: ["mon", "monitor", "monitors", "main", "mains", "speaker", "speakers"]) {
+            label = "Monitor outs"; kind = .monitor
+        } else if words.contains("line") {
+            label = "Line outs \(numbers)"; kind = .monitor
+        } else if pair == 0 {
+            label = "Monitor outs"; kind = .monitor   // outputs 1–2 are the main outs on nearly every interface
+        } else {
+            label = "Outputs \(numbers)"; kind = .other
+        }
+        return LiveOutput(deviceUID: deviceUID, deviceName: deviceName, pair: pair, name: "\(deviceName) – \(label)", kind: kind)
+    }
+
+    /// Two pairs with the same name (two "Headphones" outs) get their channel numbers.
+    static func distinct(_ list: [LiveOutput]) -> [LiveOutput] {
+        var counts: [String: Int] = [:]
+        for o in list { counts[o.name, default: 0] += 1 }
+        return list.map { o in
+            var o = o
+            if counts[o.name, default: 0] > 1 { o.name += " (\(o.pair * 2 + 1)–\(o.pair * 2 + 2))" }
+            return o
+        }
+    }
+}
+
+/// Everything Live changes, saved before it changes anything, so Live off — or the next launch after a
+/// crash during Live — puts it all back.
+struct LiveSaved: Codable, Equatable {
+    var wasRunning: Bool
+    var monitorUID: String
+    var monitorPair: Int
+    var bufferFrames: Int
+    var masterDB: Double
+    var trimDB: Double
+    var masterMuted: Bool
+    var monoCheck: Bool
+    var limiterOn: Bool
+    var limiterCeilingDB: Double
+    /// The device whose volume Live locked, and its volume and mute before (nil: the Mac can't set it).
+    var outputUID: String
+    var outputVolume: Float?
+    var outputMuted: Bool?
+}
+
+enum LiveStore {
+    static let key = "VE22LiveSaved"
+    static func save(_ s: LiveSaved, _ d: UserDefaults) {
+        if let data = try? JSONEncoder().encode(s) { d.set(data, forKey: key) }
+    }
+    static func load(_ d: UserDefaults) -> LiveSaved? {
+        d.data(forKey: key).flatMap { try? JSONDecoder().decode(LiveSaved.self, from: $0) }
+    }
+    static func clear(_ d: UserDefaults) { d.removeObject(forKey: key) }
+}
+
+/// The Mac's volume and mute for an output device (Core Audio in the app, a stand-in in the tests).
+protocol LiveVolumeControl {
+    func volume(_ uid: String) -> Float?
+    func canSetVolume(_ uid: String) -> Bool
+    @discardableResult func setVolume(_ uid: String, _ v: Float) -> Bool
+    func muted(_ uid: String) -> Bool?
+    @discardableResult func setMuted(_ uid: String, _ on: Bool) -> Bool
+}
+
+enum LiveVolume {
+    /// The calibrated level Live holds: 0.80 on the Mac's jack, full (0 dB) on an interface that has a volume.
+    static func level(_ kind: LiveOutput.Kind) -> Float { kind == .jack ? 0.8 : 1.0 }
+
+    /// Sets and returns the locked level, or nil when the Mac can't set this device's volume (Scarlett, Apollo:
+    /// the monitor knob or UAD Console sets it) — then nothing is changed and the knob tip is shown instead.
+    static func lock(_ o: LiveOutput, _ c: LiveVolumeControl) -> Float? {
+        guard c.canSetVolume(o.deviceUID) else { return nil }
+        let v = level(o.kind)
+        c.setVolume(o.deviceUID, v)
+        if c.muted(o.deviceUID) == true { c.setMuted(o.deviceUID, false) }
+        return v
+    }
+
+    /// Puts the device's volume and mute back as they were before Live (only what was saved).
+    static func restore(_ s: LiveSaved, _ c: LiveVolumeControl) {
+        if let v = s.outputVolume { c.setVolume(s.outputUID, v) }
+        if let m = s.outputMuted { c.setMuted(s.outputUID, m) }
+    }
+}
+
+extension LiveOutput {
+    static func selfTest(_ report: (Bool, String) -> Void) {
+        report(abs(LiveMath.gain(-6) - 0.501187) < 1e-5 && abs(LiveMath.db(0.5) + 6.0206) < 1e-3 && LiveMath.gain(-200) == 0 && LiveMath.db(0) == -.infinity,
+               "Live: dB ↔ gain (−6 dB = 0.501, 0.5 = −6.02 dB)")
+        let l = UnsafeMutablePointer<Float>.allocate(capacity: 4), r = UnsafeMutablePointer<Float>.allocate(capacity: 4)
+        defer { l.deallocate(); r.deallocate() }
+        l[0] = 1; r[0] = -1; l[1] = 0.5; r[1] = 0.5; l[2] = 0.8; r[2] = 0; l[3] = 0; r[3] = 0.2
+        LiveMath.monoSum(l, r, 4)
+        report(l[0] == 0 && r[0] == 0 && l[1] == 0.5 && r[1] == 0.5 && abs(l[2] - 0.4) < 1e-7 && l[2] == r[2] && abs(l[3] - 0.1) < 1e-7 && l[3] == r[3],
+               "Live: mono sum is (L+R)/2 on both sides")
+        let jack = describe(deviceName: "Built-in Output", deviceUID: "BuiltIn", builtInJack: true, pair: 0, channelNames: [])
+        let mon = describe(deviceName: "Apollo Twin", deviceUID: "UA", builtInJack: false, pair: 0, channelNames: ["MON L", "MON R"])
+        let hp = describe(deviceName: "Apollo Twin", deviceUID: "UA", builtInJack: false, pair: 1, channelNames: ["HP L", "HP R"])
+        let scarlett = describe(deviceName: "Scarlett 2i2", deviceUID: "S", builtInJack: false, pair: 0, channelNames: [])
+        let phones = describe(deviceName: "Scarlett 18i8", deviceUID: "S8", builtInJack: false, pair: 2, channelNames: ["Headphones 1 L", "Headphones 1 R"])
+        let line = describe(deviceName: "Box", deviceUID: "B", builtInJack: false, pair: 1, channelNames: ["Line Out 3", "Line Out 4"])
+        let other = describe(deviceName: "Box", deviceUID: "B", builtInJack: false, pair: 3, channelNames: ["", ""])
+        let shampoo = describe(deviceName: "Box", deviceUID: "B", builtInJack: false, pair: 2, channelNames: ["Shampoo 5"])
+        report(jack.name == "MacBook headphone jack" && jack.kind == .jack, "Live: built-in jack → \(jack.name)")
+        report(mon.name == "Apollo Twin – Monitor outs" && mon.kind == .monitor && hp.name == "Apollo Twin – Headphones" && hp.kind == .headphones,
+               "Live: Apollo MON/HP channels → \(mon.name), \(hp.name)")
+        report(scarlett.name == "Scarlett 2i2 – Monitor outs" && phones.name == "Scarlett 18i8 – Headphones" && line.name == "Box – Line outs 3–4"
+               && other.name == "Box – Outputs 7–8" && other.kind == .other && shampoo.kind == .other,
+               "Live: unnamed pair 1–2 = monitor outs; headphones, line outs and other pairs by name (\(line.name), \(other.name))")
+        let two = distinct([hp, describe(deviceName: "Apollo Twin", deviceUID: "UA", builtInJack: false, pair: 2, channelNames: ["HP 2 L", "HP 2 R"])])
+        report(two.map(\.name) == ["Apollo Twin – Headphones (3–4)", "Apollo Twin – Headphones (5–6)"], "Live: two headphone outs get their channel numbers")
+        report(jack.tip.contains("TS (Y) cable") && hp.tip.contains("TS (Y)") && mon.tip.contains("balanced TRS"), "Live: cable tip per output")
+    }
+}
+
+/// A stand-in for the Mac's volume, for the tests: devices with and without a settable volume.
+final class FakeVolume: LiveVolumeControl {
+    var volumes: [String: Float] = [:]
+    var mutes: [String: Bool] = [:]
+    var settable: Set<String> = []
+    func volume(_ uid: String) -> Float? { volumes[uid] }
+    func canSetVolume(_ uid: String) -> Bool { settable.contains(uid) }
+    func setVolume(_ uid: String, _ v: Float) -> Bool { guard settable.contains(uid) else { return false }; volumes[uid] = v; return true }
+    func muted(_ uid: String) -> Bool? { mutes[uid] }
+    func setMuted(_ uid: String, _ on: Bool) -> Bool { guard settable.contains(uid) else { return false }; mutes[uid] = on; return true }
+}
+
+enum LiveStateTests {
+    static func selfTest(_ report: (Bool, String) -> Void) {
+        let suite = "ve22-live-tests"
+        guard let d = UserDefaults(suiteName: suite) else { report(false, "Live: test defaults"); return }
+        d.removePersistentDomain(forName: suite)
+        defer { d.removePersistentDomain(forName: suite) }
+        let fake = FakeVolume()
+        fake.settable = ["BuiltIn"]
+        fake.volumes = ["BuiltIn": 0.42, "Scarlett": 1]
+        fake.mutes = ["BuiltIn": true]
+        let jack = LiveOutput(deviceUID: "BuiltIn", deviceName: "Built-in Output", pair: 0, name: "MacBook headphone jack", kind: .jack)
+        let scarlett = LiveOutput(deviceUID: "Scarlett", deviceName: "Scarlett 2i2", pair: 0, name: "Scarlett 2i2 – Monitor outs", kind: .monitor)
+
+        // A device with a settable volume: locked at 0.80 and unmuted, then put back.
+        let saved = LiveSaved(wasRunning: true, monitorUID: "Old", monitorPair: 1, bufferFrames: 512, masterDB: -3, trimDB: 2, masterMuted: false,
+                              monoCheck: false, limiterOn: false, limiterCeilingDB: -0.5, outputUID: "BuiltIn",
+                              outputVolume: fake.volume("BuiltIn"), outputMuted: fake.muted("BuiltIn"))
+        LiveStore.save(saved, d)
+        let locked = LiveVolume.lock(jack, fake)
+        report(locked == 0.8 && fake.volumes["BuiltIn"] == 0.8 && fake.mutes["BuiltIn"] == false, "Live: settable volume locked at 0.80 and unmuted")
+        LiveVolume.restore(saved, fake)
+        report(fake.volumes["BuiltIn"] == 0.42 && fake.mutes["BuiltIn"] == true, "Live off: volume 0.42 and mute put back")
+
+        // A device without a settable volume: nothing changed (the knob tip is shown instead).
+        report(LiveVolume.lock(scarlett, fake) == nil && fake.volumes["Scarlett"] == 1, "Live: an interface without a settable volume is left alone")
+
+        // Crash recovery: what was saved before Live is still there for the next launch, and gone once restored.
+        report(LiveStore.load(d) == saved, "Live: saved state survives (crash recovery reads it on the next launch)")
+        LiveStore.clear(d)
+        report(LiveStore.load(d) == nil, "Live: saved state cleared once restored")
+    }
+}
+
+extension OutputStage {
+    /// Live's audio checks: test tone level, gate ramps, limiter ceiling under overload.
+    static func liveSelfTest(_ report: (Bool, String) -> Void) {
+        let n = 48000, rate = 48000.0
+        let l = UnsafeMutablePointer<Float>.allocate(capacity: n), r = UnsafeMutablePointer<Float>.allocate(capacity: n)
+        defer { l.deallocate(); r.deallocate() }
+        // Test tone: −18 dBFS ±0.1 dB once faded in; the program underneath is replaced.
+        let a = OutputStage()
+        a.toneOn = true
+        for i in 0..<n { l[i] = 0.9; r[i] = 0.9 }
+        a.process(l, r, n, sampleRate: rate)
+        var peak: Float = 0
+        for i in (n / 2)..<n { peak = max(peak, abs(l[i])) }
+        let toneDB = 20 * log10(Double(peak))
+        report(abs(toneDB + 18) <= 0.1, String(format: "Live: test tone at %.2f dBFS (−18 ± 0.1)", toneDB))
+        var step: Float = 0
+        for i in 1..<960 { step = max(step, abs(l[i] - l[i - 1])) }
+        report(step < 0.02, String(format: "Live: test tone crossfades in over 20 ms without a jump (largest step %.4f)", step))
+        for _ in 0..<31 { for i in 0..<n { l[i] = 0; r[i] = 0 }; a.process(l, r, n, sampleRate: rate) }
+        report(!a.toneOn, "Live: test tone stops by itself after 30 s")
+
+        // Gate: starts silent, ramps up over 200 ms in a straight line, closes in 50 ms.
+        let b = OutputStage(); b.startsSilent = true; b.gateRiseSeconds = 0.2; b.gateOpen = true; b.reset()
+        for i in 0..<n { l[i] = 0.5; r[i] = 0.5 }
+        b.process(l, r, n, sampleRate: rate)
+        var jump: Float = abs(l[0])
+        for i in 1..<n { jump = max(jump, abs(l[i] - l[i - 1])) }
+        let at100 = l[4800], at200 = l[9600]
+        report(l[0] < 0.001 && abs(at100 - 0.25) < 0.01 && abs(at200 - 0.5) < 0.001 && jump < 0.001,
+               String(format: "Live: ramps up from silence over 200 ms (%.3f at 100 ms, %.3f at 200 ms, largest step %.5f)", at100, at200, jump))
+        b.gateOpen = false
+        for i in 0..<n { l[i] = 0.5; r[i] = 0.5 }
+        b.process(l, r, n, sampleRate: rate)
+        report(l[2400] < 0.001 && l[1200] > 0.2, "Live off: fades out over 50 ms")
+
+        // Limiter: a +12 dB overload never passes −1 dBFS.
+        let c = OutputStage(); c.limiterOn = true; c.ceilingDB = -1
+        for i in 0..<n { let v = 3.98 * Float(sin(2 * Double.pi * 440 * Double(i) / rate)); l[i] = v; r[i] = v }
+        c.process(l, r, n, sampleRate: rate)
+        var top: Float = 0
+        for i in 0..<n { top = max(top, abs(l[i]), abs(r[i])) }
+        report(top <= Float(pow(10, -1.0 / 20)) + 1e-6, String(format: "Live: +12 dB overload limited to %.2f dBFS (ceiling −1)", 20 * log10(Double(top))))
+        report(c.takeMeter() == top, "Live: the meter reads after the limiter")
     }
 }

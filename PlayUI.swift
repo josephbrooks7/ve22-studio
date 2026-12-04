@@ -675,10 +675,12 @@ struct LevelMeter: View {
     @State private var peak: Float = 0
 
     private static let segments = 24
-    /// Segment i lights at this level (0 dB at the top, -48 dB at the bottom).
-    private func threshold(_ i: Int) -> Float { pow(10, (-48 + 48 * Float(Self.segments - 1 - i) / Float(Self.segments - 1)) / 20) }
+    /// Segment i lights at this level (0 dB at the top, −60 dB at the bottom, so a quiet mic still shows).
+    private static let floorDB: Float = -60
+    private func segmentDB(_ i: Int) -> Float { Self.floorDB - Self.floorDB * Float(Self.segments - 1 - i) / Float(Self.segments - 1) }
+    private func threshold(_ i: Int) -> Float { pow(10, segmentDB(i) / 20) }
     private func color(_ i: Int) -> Color {
-        let db = -48 + 48 * Float(Self.segments - 1 - i) / Float(Self.segments - 1)
+        let db = segmentDB(i)
         if db > -3 { return .red }
         if db >= -18 { return .green }
         return Theme.glow
