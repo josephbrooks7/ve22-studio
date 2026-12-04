@@ -288,7 +288,7 @@ final class Studio: ObservableObject {
     @Published var running = false
     @Published var checks = 0
     @Published var replies = 0
-    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.16"
+    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.17"
     let updateURL = "https://github.com/josephbrooks7/ve22-studio/releases/latest/download/manifest.json"
     @Published var updateStatus = "No release feed configured"
     private var connectionMonitor: AnyCancellable?
@@ -1622,6 +1622,20 @@ final class Studio: ObservableObject {
         audioCheck += "\nInput monitoring is off again. Turn it on to hear yourself."
     }
 
+    /// What the mic recorded during the last click test, for the little picture on the Audio page.
+    @Published var lastClickWave: [Float] = []
+    /// Where the beep was found in it (0–1), if it was.
+    @Published var lastClickMarker: Double?
+
+    /// Peak level in `points` equal slices, for drawing a recording.
+    static func envelope(_ x: [Float], points: Int) -> [Float] {
+        guard !x.isEmpty else { return [] }
+        let step = max(1, x.count / points)
+        return stride(from: 0, to: x.count, by: step).map { i in
+            x[i..<min(x.count, i + step)].reduce(0) { max($0, abs($1)) }
+        }
+    }
+
     /// A 15 ms, 1.5 kHz tone burst with soft edges: loud enough for laptop speakers.
     static func toneBurst(sampleRate: Double) -> [Float] {
         let n = Int(sampleRate * 0.015)
@@ -1708,9 +1722,12 @@ final class Studio: ObservableObject {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [self] in
                 let recording = loop.take()
                 measuring = false
+                lastClickWave = Studio.envelope(recording, points: 240)
+                lastClickMarker = nil
                 let heard = recording.map { abs($0) }.max() ?? 0
                 var found: Double?
                 if loop.playedAt > 0, loop.recordStart > 0, let k = Studio.findBurstIndex(in: recording, sampleRate: loop.sampleRate) {
+                    lastClickMarker = recording.isEmpty ? nil : Double(k) / Double(recording.count)
                     let heardAt = Double(AudioConvertHostTimeToNanos(loop.recordStart)) / 1e9 + Double(k) / loop.sampleRate
                     let playedAt = Double(AudioConvertHostTimeToNanos(loop.playedAt)) / 1e9
                     let outputDelay = Double(AudioDevices.latencyFrames(out.id, input: false)) / max(1, loop.sampleRate)
@@ -2958,7 +2975,10 @@ struct LatencyCard: View {
                 Button(m.audioMode == .pedal ? "Click test through the VE-22" : "Click test: speakers → mic") { m.clickTest() }.disabled(m.measuring)
             }
             if !m.audioCheck.isEmpty {
-                Text(m.audioCheck).font(.caption).fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(m.audioCheck).font(.caption).fixedSize(horizontal: false, vertical: true)
+                    if !m.lastClickWave.isEmpty && m.audioCheck.hasPrefix("Click test") { ClickWave(wave: m.lastClickWave, marker: m.lastClickMarker) }
+                }
             } else if let last = m.lastCheck {
                 Text("Last check, \(DateFormatter.localizedString(from: last.date, dateStyle: .short, timeStyle: .short)):\n" + last.report)
                     .font(.caption).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -3105,5 +3125,36 @@ struct MicPermissionRow: View {
         }
         .padding(10)
         .background(RoundedRectangle(cornerRadius: 10).fill(Color.secondary.opacity(0.08)))
+    }
+}
+
+
+/// What the mic heard during the click test, with the beep marked when found.
+struct ClickWave: View {
+    let wave: [Float]
+    let marker: Double?
+
+    var body: some View {
+        GeometryReader { g in
+            let peak = max(0.001, wave.max() ?? 0.001)
+            ZStack(alignment: .leading) {
+                Path { p in
+                    let w = g.size.width / CGFloat(max(1, wave.count))
+                    for (i, v) in wave.enumerated() {
+                        let h = CGFloat(v / peak) * g.size.height / 2
+                        let x = CGFloat(i) * w
+                        p.move(to: CGPoint(x: x, y: g.size.height / 2 - h))
+                        p.addLine(to: CGPoint(x: x, y: g.size.height / 2 + h))
+                    }
+                }
+                .stroke(Color.green.opacity(0.8), lineWidth: 1)
+                if let marker = marker {
+                    Rectangle().fill(Color.orange).frame(width: 2).offset(x: g.size.width * CGFloat(marker))
+                }
+            }
+        }
+        .frame(width: 420, height: 48)
+        .background(RoundedRectangle(cornerRadius: 6).fill(Color.black.opacity(0.4)))
+        .overlay(Text(marker != nil ? "beep found" : "beep not found").font(.caption2).foregroundColor(marker != nil ? .orange : .secondary).padding(4), alignment: .topTrailing)
     }
 }
