@@ -159,9 +159,18 @@ enum AudioDevices {
     /// The Mac's own input level for the device (0–1), when it has one. Some
     /// devices keep it on the whole device, others on each channel.
     private static func volumeAddresses(_ id: AudioDeviceID) -> [AudioObjectPropertyAddress] {
-        [kAudioObjectPropertyElementMain, 1, 2].map {
+        // The "virtual main volume" is the input level slider in System Settings › Sound;
+        // when it isn't there, use the device's own volume on the whole device or each channel.
+        let virtualMain = AudioObjectPropertyAddress(mSelector: 0x766D7663 /* 'vmvc' */, mScope: kAudioObjectPropertyScopeInput,
+                                                     mElement: kAudioObjectPropertyElementMain)
+        var list = [virtualMain]
+        list += [kAudioObjectPropertyElementMain, 1, 2].map {
             AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyVolumeScalar, mScope: kAudioObjectPropertyScopeInput, mElement: $0)
-        }.filter { addr in var a = addr; return AudioObjectHasProperty(id, &a) }
+        }
+        let usable = list.filter { addr in var a = addr; return AudioObjectHasProperty(id, &a) }
+        // The virtual main volume covers the whole device, so prefer it alone.
+        if let first = usable.first, first.mSelector == 0x766D7663 { return [first] }
+        return usable
     }
 
     static func inputVolume(_ id: AudioDeviceID) -> Float? {

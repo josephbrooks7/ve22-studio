@@ -287,7 +287,7 @@ final class Studio: ObservableObject {
     @Published var running = false
     @Published var checks = 0
     @Published var replies = 0
-    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.2"
+    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.3"
     let updateURL = "https://github.com/josephbrooks7/ve22-studio/releases/latest/download/manifest.json"
     @Published var updateStatus = "No release feed configured"
     private var connectionMonitor: AnyCancellable?
@@ -703,6 +703,7 @@ final class Studio: ObservableObject {
     @Published var feedbackMuted = false
     @Published var micClipping = false
     private var overloadStreak = 0
+    private var lastClip = Date.distantPast
     private var lastNotice = Date.distantPast
     @Published var audioCheck = ""
     private var healthTicks = 0
@@ -1139,6 +1140,11 @@ final class Studio: ObservableObject {
                                    returnPair: returnPair, monitor: monitor, monitorPair: monitorPair, mode: audioMode, processor: processor,
                                    before: beforeChain, after: afterChain, bufferFrames: bufferChoice, adaptive: autoLatency)
             do {
+                // 0.21.2 could push the input gain far down by itself; undo that once.
+                if !UserDefaults.standard.bool(forKey: "VE22TrimReset1") {
+                    UserDefaults.standard.set(true, forKey: "VE22TrimReset1")
+                    if inputTrimDB < -6 { setInputTrim(0) }
+                }
                 router.inputGain = Float(pow(10, inputTrimDB / 20))
                 router.feedbackProtection = feedbackProtection
                 feedbackMuted = false
@@ -1253,16 +1259,19 @@ final class Studio: ObservableObject {
         }
         // Mic gain: clipping happens before the app, so turn the input down.
         let (peak, clipped) = router.inputWatch.take()
-        micClipping = clipped > 0
-        if clipped > 0 && Date().timeIntervalSince(lastNotice) > 3 {
+        // A few samples at the top is a real clip; a single one is usually a tap or pop.
+        micClipping = clipped >= 8
+        if micClipping { lastClip = Date() }
+        else if protectionNotice.hasPrefix("Your mic") && Date().timeIntervalSince(lastClip) > 6 { protectionNotice = "" }
+        if micClipping && Date().timeIntervalSince(lastNotice) > 3 {
             if autoGain, let id = audioDevice(sourceUID)?.id, let volume = AudioDevices.inputVolume(id), volume > 0.06,
                AudioDevices.setInputVolume(id, volume * 0.7) {
                 notice(String(format: "Your mic was clipping, so the Mac's input level went down to %.0f%%. If it still clips, turn down the gain knob on your interface or mic.", volume * 70))
-            } else if autoGain && inputTrimDB > -24 {
-                // The device has no input level the Mac can set: turn down the app's own input gain
-                // so the plug-ins and the VE-22 aren't driven into distortion.
-                setInputTrim(inputTrimDB - 3)
-                notice(String(format: "Your mic is clipping and this device's level can't be changed from the Mac, so the app's input gain went down to %.0f dB. That stops the distortion growing in the effects; for a clean sound also turn down the gain on the mic or interface.", inputTrimDB))
+            } else if autoGain && inputTrimDB > -6 {
+                // The device has no level the Mac can set. Give the effects some headroom once
+                // (the clip itself happens before the app, so turning down further wouldn't help).
+                setInputTrim(-6)
+                notice("Your mic is clipping and its level can't be changed from the Mac, so the app's input gain went to −6 dB to keep the effects clean. The clip itself happens in the mic or interface — turn its gain down for a clean sound.")
             } else {
                 notice("Your mic is clipping (peaks at \(peak >= 0.999 ? "0" : String(format: "%.0f", 20 * log10(Double(max(peak, 0.0001))))) dB). Turn down the gain knob on your interface or mic — clipping can't be undone after it happens.")
             }
@@ -1321,7 +1330,7 @@ final class Studio: ObservableObject {
         let a = inLog.snapshot(), b = outLog.snapshot(), back = router.backLog?.snapshot()
         let h = router.currentHealth()
         let shortest = Double(h.bufferFrames * 2) / max(1, h.sampleRate) + h.plugins
-        let longest = h.total + 0.08
+        let longest = h.total + 0.03
         findingDelay = true
         DispatchQueue.global(qos: .utility).async {
             var total = EnvelopeLog.delay(from: a, to: b)
