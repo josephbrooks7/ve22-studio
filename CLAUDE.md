@@ -33,6 +33,8 @@ low-latency input monitoring, and automatic result sharing.
   permission, plays a beep), 4 Apple combinations (reverb, delay, pitch, tails, long run), 5 your
   plug-ins by type. JSON lines, then `chain-tests.json`, shared as kind "chain". The Chain page's
   "Test chain" button runs parts 1 and 2 on the plug-ins in the rack.
+- Hover cards: `VE22Studio --hovertest` draws the plug-in hover card for a tested plug-in, a stereo
+  version and a UAD-2 one to `$TMPDIR/ve22-hover-N.png` (no window; Terminal can't move the mouse).
 - Plug-in sweep, one app launch per plug-in (macOS can't unload plug-in code; ~150 in one process
   crashed it): `python3 scripts/plugin-sweep.py` (results in `plugin-audio-tests.json`; run it from a
   copy of the app with `--app` if you'll rebuild meanwhile — Build and Launch replaces the app).

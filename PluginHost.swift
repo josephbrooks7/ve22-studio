@@ -464,12 +464,40 @@ enum PluginInfo {
     }
 
     /// The plug-in's own icon: the Audio Unit's, else its bundle's.
+    /// Small pictures of macOS's generic icons, to recognise a plug-in that has none of its own.
+    private static let genericIcons: [Data] = {
+        let types = ["public.data", "com.apple.bundle", "public.item", "com.apple.audio-unit", "public.folder"]
+        var icons = types.map { NSWorkspace.shared.icon(forFileType: $0) }
+        icons.append(NSWorkspace.shared.icon(forFileType: NSFileTypeForHFSTypeCode(OSType(kGenericDocumentIcon))))
+        return icons.compactMap(thumbnail)
+    }()
+
+    private static func thumbnail(_ image: NSImage) -> Data? {
+        guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 16, pixelsHigh: 16, bitsPerSample: 8, samplesPerPixel: 4,
+                                         hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 64, bitsPerPixel: 32) else { return nil }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        image.draw(in: NSRect(x: 0, y: 0, width: 16, height: 16))
+        NSGraphicsContext.restoreGraphicsState()
+        return rep.bitmapData.map { Data(bytes: $0, count: 16 * 64) }
+    }
+
+    private static func isGeneric(_ image: NSImage) -> Bool {
+        guard let t = thumbnail(image) else { return false }
+        return genericIcons.contains { g in
+            // Nearly the same pixels (allowing for scaling differences).
+            zip(t, g).reduce(0) { $0 + abs(Int($1.0) - Int($1.1)) } < t.count * 4
+        }
+    }
+
     static func icon(_ p: VE22Plugin) -> NSImage? {
         if let icon = icons[p.id] { return icon }
         var icon = component(p)?.icon
         if icon == nil, let path = p.path ?? component(p)?.componentURL?.path {
             icon = NSWorkspace.shared.icon(forFile: path)
         }
+        // A plug-in without its own icon gets macOS's blank file or bundle: show a waveform instead.
+        if let i = icon, isGeneric(i) { return nil }
         if let icon = icon { icons[p.id] = icon }
         return icon
     }
@@ -505,7 +533,9 @@ struct PluginHoverCard: View {
     @ObservedObject var m: Studio
 
     private var facts: String {
-        [plugin.format.rawValue, PluginInfo.kind(plugin), plugin.category, plugin.version.isEmpty ? "" : "v" + plugin.version]
+        let kind = PluginInfo.kind(plugin)
+        let category = plugin.category.caseInsensitiveCompare(kind) == .orderedSame ? "" : plugin.category
+        return [plugin.format.rawValue, kind, category, plugin.version.isEmpty ? "" : "v" + plugin.version]
             .filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
@@ -519,15 +549,17 @@ struct PluginHoverCard: View {
                 }
             }
             Text(facts).font(.caption).foregroundColor(.secondary)
-            if PluginInfo.needsUADHardware(plugin) && !PluginInfo.uadHardwareConnected {
-                Label("Needs UA hardware (Apollo or UAD-2) — none connected", systemImage: "cpu")
+            if let reason = PluginLicenses.skipReason(plugin) {
+                Label(reason == "Needs UAD hardware" ? "Needs UA hardware (Apollo or UAD-2) — none connected" : reason,
+                      systemImage: reason.hasPrefix("Needs UAD") ? "cpu" : reason.contains("version") ? "speaker.wave.2" : "lock")
                     .font(.caption).foregroundColor(.orange)
             } else {
                 Label(plugin.hostable ? "Runs in the vocal chain" : "Needs its Audio Unit version to run",
                       systemImage: plugin.hostable ? "checkmark.circle" : "exclamationmark.circle")
                     .font(.caption).foregroundColor(plugin.hostable ? .green : .orange)
             }
-            PluginTestLine(result: m.pluginTestResult(plugin))
+            // Skipped here for the reason shown above: no "Not tested" line repeating it.
+            if PluginLicenses.skipReason(plugin) == nil { PluginTestLine(result: m.pluginTestResult(plugin)) }
         }
         .padding(12)
         .frame(width: 270, alignment: .leading)

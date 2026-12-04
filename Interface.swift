@@ -32,7 +32,7 @@ import UniformTypeIdentifiers
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { Studio.shared.runChainTest(parts: parts, names: names, quit: true) }
         }
         // One plug-in or chain per launch, with no window (scripts/plugin-sweep.py runs these).
-        if ["--plugintest-one", "--plugintest-chain", "--plugintest-list"].contains(where: CommandLine.arguments.contains) {
+        if ["--plugintest-one", "--plugintest-chain", "--plugintest-list", "--hovertest"].contains(where: CommandLine.arguments.contains) {
             NSApplication.shared.setActivationPolicy(.prohibited)
         }
         if CommandLine.arguments.contains("--plugintest-list") {
@@ -46,6 +46,32 @@ import UniformTypeIdentifiers
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { Studio.shared.runPluginSweep(maxPlugins: limit) }
         } else if CommandLine.arguments.contains("--plugintest") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { Studio.shared.runPluginTestOnly() }
+        }
+        // `VE22Studio --hovertest`: draws the hover card of a few plug-ins (one that passed, a stereo
+        // version, a UAD-2 one) to PNGs in the temporary folder, to check what the card shows.
+        if CommandLine.arguments.contains("--hovertest") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                let m = Studio.shared
+                if m.audioDevices.isEmpty { m.refreshDevices() }
+                m.syncInputChannels()
+                let picks = [m.plugins.first { PluginLicenses.skipReason($0) == nil && m.pluginTestResult($0)?.status == "pass" && PluginInfo.icon($0) != nil },
+                             m.plugins.first { PluginLicenses.channelReason($0) != nil },
+                             m.plugins.first { PluginInfo.needsUADHardware($0) }].compactMap { $0 }
+                for (n, p) in picks.enumerated() {
+                    let view = NSHostingView(rootView: PluginHoverCard(plugin: p, m: m).background(Color(NSColor.windowBackgroundColor)))
+                    view.frame = CGRect(origin: .zero, size: view.fittingSize)
+                    let window = NSWindow(contentRect: view.frame, styleMask: .borderless, backing: .buffered, defer: false)
+                    window.contentView = view
+                    view.layoutSubtreeIfNeeded()
+                    guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { continue }
+                    view.cacheDisplay(in: view.bounds, to: rep)
+                    let url = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("ve22-hover-\(n).png")
+                    try? rep.representation(using: .png, properties: [:])?.write(to: url)
+                    print("{\"plugin\": \"\(p.name)\", \"card\": \"\(url.path)\"}")
+                }
+                fflush(stdout)
+                _exit(0)
+            }
         }
         // `VE22Studio --freezetest`: blocks the window for 7 s, to check freeze reporting.
         if CommandLine.arguments.contains("--freezetest") {
