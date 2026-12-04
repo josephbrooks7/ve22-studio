@@ -27,7 +27,7 @@ import UniformTypeIdentifiers
         if CommandLine.arguments.contains("--chaintest") {
             let args = CommandLine.arguments
             func value(_ flag: String) -> String? { args.firstIndex(of: flag).flatMap { args.dropFirst($0 + 1).first } }
-            let parts = Set((value("--parts") ?? "1,2,3,4,5").split(separator: ",").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) })
+            let parts = Set((value("--parts") ?? "1,2,3,4,5,6").split(separator: ",").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) })
             let names = (value("--plugins") ?? "").split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { Studio.shared.runChainTest(parts: parts, names: names, quit: true) }
         }
@@ -877,6 +877,34 @@ struct ChainView: View {
     }
 }
 
+/// Blinks when audio reaches a chain slot (brighter when louder); grey while monitoring runs and
+/// nothing arrives; hidden when monitoring is off.
+struct SlotActivityDot: View {
+    let level: Float?
+    let running: Bool
+
+    var body: some View {
+        let l = level ?? 0
+        let lit = l > 0 ? min(1, max(0.35, Double(1 + log10(Double(max(l, 1e-4))) / 4))) : 0
+        Circle()
+            .fill(lit > 0 ? Color.green.opacity(lit) : Color.gray.opacity(running ? 0.5 : 0))
+            .frame(width: 7, height: 7)
+            .help(lit > 0 ? "Audio is reaching this plug-in" : running ? "No audio reaching this plug-in" : "")
+    }
+}
+
+/// "Chain: 2 plug-ins processing" or "Chain: not in audio path" while monitoring runs.
+struct ChainLiveLabel: View {
+    @ObservedObject var m: Studio
+
+    var body: some View {
+        if !m.chainLive.isEmpty {
+            Text(m.chainLive).font(.caption.bold())
+                .foregroundColor(m.chainLive.contains("not in") ? .orange : .green)
+        }
+    }
+}
+
 /// The vocal chain as rounded-square slots, used on Play and Vocal chain.
 struct ChainRack: View {
     @ObservedObject var m: Studio
@@ -886,6 +914,7 @@ struct ChainRack: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text(title).font(.title3.bold())
+                ChainLiveLabel(m: m)
                 if !m.chainStatus.isEmpty { Text(m.chainStatus).font(.caption).foregroundColor(.secondary).lineLimit(1) }
                 Spacer()
                 Button(action: { m.blankPreset() }) { Label("Blank preset", systemImage: "doc") }
@@ -1108,6 +1137,7 @@ struct RackCell: View {
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
                     Text(item.plugin.format.rawValue).font(.system(size: 9, weight: .heavy)).foregroundColor(.white.opacity(0.6))
+                    SlotActivityDot(level: m.slotActivity[item.id], running: m.audioRunning)
                     Spacer()
                     Button(action: { m.setBypass(item.id, !item.bypassed) }) {
                         Image(systemName: "power").font(.caption.bold()).foregroundColor(item.bypassed ? .gray : Theme.glow)
@@ -1118,7 +1148,12 @@ struct RackCell: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Spacer(minLength: 0)
                     Text(item.plugin.name).font(.system(size: 13, weight: .bold)).foregroundColor(.white).lineLimit(2)
-                    Text(item.plugin.hostable ? item.plugin.vendor : "Needs its AU version").font(.caption2).foregroundColor(.white.opacity(0.6)).lineLimit(1)
+                    if let note = m.slotNotes[item.id] {
+                        // Why it isn't processing: a bypass the app made, or a load/render failure.
+                        Text(note).font(.caption2.bold()).foregroundColor(.orange).lineLimit(2)
+                    } else {
+                        Text(item.plugin.hostable ? item.plugin.vendor : "Needs its AU version").font(.caption2).foregroundColor(.white.opacity(0.6)).lineLimit(1)
+                    }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
                 .contentShape(Rectangle())

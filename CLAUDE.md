@@ -35,6 +35,9 @@ low-latency input monitoring, and automatic result sharing.
   "Test chain" button runs parts 1 and 2 on the plug-ins in the rack.
 - Hover cards: `VE22Studio --hovertest` draws the plug-in hover card for a tested plug-in, a stereo
   version and a UAD-2 one to `$TMPDIR/ve22-hover-N.png` (no window; Terminal can't move the mouse).
+- Live chain: started from Terminal (or with `--chainlog`), the app prints once a second while monitoring
+  runs: path (voice/duplex/ring/pedal), mode, before/after chains and each slot's bypass, render count
+  and input level. Chain test part 6 adds AUDelay while monitoring runs and checks the 250 ms echo.
 - Plug-in sweep, one app launch per plug-in (macOS can't unload plug-in code; ~150 in one process
   crashed it): `python3 scripts/plugin-sweep.py` (results in `plugin-audio-tests.json`; run it from a
   copy of the app with `--app` if you'll rebuild meanwhile — Build and Launch replaces the app).

@@ -264,6 +264,7 @@ extension Studio {
         if parts.contains(4) { steps.add(status("Part 4: Apple plug-in combinations…")); steps.add { [self] in chainTestPart4($0) } }
         if parts.contains(5) { steps.add(status("Part 5: your plug-ins by type…")); steps.add { [self] in chainTestPart5($0) } }
         if parts.contains(3) { steps.add(status("Part 3: live click through the chain…")); steps.add { [self] in chainTestPart3($0) } }
+        if parts.contains(6) { steps.add(status("Part 6: add a plug-in while monitoring…")); steps.add { [self] in chainTestPart6($0) } }
         steps.run { [self] in
             // Put everything back as it was.
             beforeChain?.shutdown(); afterChain?.shutdown()
@@ -776,6 +777,103 @@ extension Studio {
                     done()
                 }
             }
+        }
+    }
+
+    // MARK: - Part 6: adding a plug-in while monitoring runs
+
+    /// Monitoring on with an empty chain and no VE-22 ("Nothing (dry)"); then AUDelay goes in
+    /// through the rack's own add (the Vocal chain page's double-click) while it runs. A click put
+    /// into the live input (silent: nothing is played) must come out dry and again 250 ms later.
+    func chainTestPart6(_ done: @escaping () -> Void) {
+        let group = "Live add"
+        if audioDevices.isEmpty { refreshDevices() }
+        guard audioDevice(monitorUID) != nil, audioDevice(sourceUID) != nil else {
+            chainCheck(6, group, "add a plug-in while monitoring", false, "choose an input and an output first"); done(); return
+        }
+        if audioMode != .direct { audioMode = .direct }
+        micMode = .performance
+        echoCancellation = false
+        let wasSilent = LoopTest.startSilent
+        LoopTest.startSilent = true
+        PluginEditors.forgetAll()
+        chain = []
+        chainLayout = []
+        fixLayout()
+        persistChain()
+        func finish() {
+            if audioRunning { stopAudio() }
+            LoopTest.startSilent = wasSilent
+            done()
+        }
+        startAudio()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [self] in
+            guard audioRunning else {
+                chainCheck(6, group, "monitoring starts with no VE-22", false, "audio didn't start: \(audioStatus)"); finish(); return
+            }
+            chainCheck(6, group, "monitoring runs dry (no VE-22)", true, "path \(router.path), \(audioMode.rawValue), empty chain")
+            let delay = plugins.first { $0.name == "AUDelay" && $0.vendor == "Apple" } ?? Self.applePlugin("AUDelay", "dely")
+            if !plugins.contains(where: { $0.id == delay.id }) { plugins.append(delay) }
+            addPlugins([delay.id])
+            guard let item = chain.first(where: { $0.plugin.id == delay.id }) else {
+                chainCheck(6, group, "AUDelay goes into the chain", false, "the rack didn't add it"); finish(); return
+            }
+            // The running audio must pick it up by itself.
+            let began = Date()
+            func waitForSlot() {
+                if audioRunning, let slot = router.before?.slot(for: item.id) ?? router.after?.slot(for: item.id) {
+                    chainCheck(6, group, "the running audio picks up the new plug-in", true,
+                               String(format: "rebuilt in %.1f s; path %@; before %d slot(s), after %d", Date().timeIntervalSince(began), router.path,
+                                      router.before?.slots.count ?? 0, router.after?.slots.count ?? 0))
+                    measure(slot)
+                } else if Date().timeIntervalSince(began) > 8 {
+                    chainCheck(6, group, "the running audio picks up the new plug-in", false,
+                               "after 8 s: audio \(audioRunning ? "running" : "stopped"), before \(router.before?.slots.count ?? 0) slot(s)")
+                    finish()
+                } else {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { waitForSlot() }
+                }
+            }
+            func measure(_ slot: PluginChain.Slot) {
+                let tree = slot.unit.parameterTree
+                tree?.parameter(withAddress: AUParameterAddress(kDelayParam_DelayTime))?.value = 0.25
+                tree?.parameter(withAddress: AUParameterAddress(kDelayParam_Feedback))?.value = 0
+                tree?.parameter(withAddress: AUParameterAddress(kDelayParam_WetDryMix))?.value = 50
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [self] in
+                    guard let loop = router.loopTest else { finish(); return }
+                    let rendersBefore = slot.renders
+                    let rate = loop.sampleRate
+                    loop.start(Studio.toneBurst(sampleRate: rate), internalLoop: true)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [self] in
+                        let processed = loop.takeProcessed()
+                        let renders = slot.renders - rendersBefore
+                        let sent = loop.sentPeak
+                        let note = slotNotes[item.id]
+                        let live = chainLive
+                        chainCheck(6, group, "AUDelay renders in the live audio", renders > 0 && slot.lastStatus == noErr,
+                                   "\(renders) render calls in 1 s, last status \(slot.lastStatus)" + (note.map { "; tile says: \($0)" } ?? ""))
+                        chainCheck(6, group, "status bar", live.contains("processing"), live.isEmpty ? "(empty)" : live)
+                        chainCheck(6, group, "nothing was played through the speakers", sent == 0,
+                                   sent == 0 ? "the output got pure silence" : String(format: "peak %.1f dBFS", ChainSignals.db(sent)))
+                        let start = max(0, loop.injectedFrame - 64)
+                        let dryEnd = min(processed.count, loop.injectedFrame + Int(0.1 * rate))
+                        guard loop.injectedFrame >= 0, dryEnd > start,
+                              let dry = Studio.findBurstIndex(in: Array(processed[start..<dryEnd]), sampleRate: rate).map({ $0 + start }) else {
+                            chainCheck(6, group, "the click comes through", false, "no click in the output after the chain"); finish(); return
+                        }
+                        let from = dry + Int(0.1 * rate), to = min(processed.count, dry + Int(0.5 * rate))
+                        let echo = to > from ? Studio.findBurstIndex(in: Array(processed[from..<to]), sampleRate: rate).map { $0 + from } : nil
+                        let gap = echo.map { Double($0 - dry) / rate * 1000 } ?? 0
+                        let burst = Studio.toneBurst(sampleRate: rate).count
+                        let echoLevel = echo.map { ChainSignals.db(ChainSignals.peak(processed[$0..<min(processed.count, $0 + burst)])) } ?? -200
+                        let dryLevel = ChainSignals.db(ChainSignals.peak(processed[dry..<min(processed.count, dry + burst)]))
+                        chainCheck(6, group, "the echo comes out 250 ms later (OUT differs from IN)", echo != nil && abs(gap - 250) < 3 && echoLevel > dryLevel - 12,
+                                   echo == nil ? "no echo after the click" : String(format: "echo %.1f ms after the click, %.1f dB vs the click's %.1f dB", gap, echoLevel, dryLevel))
+                        finish()
+                    }
+                }
+            }
+            waitForSlot()
         }
     }
 

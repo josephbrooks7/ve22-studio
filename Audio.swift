@@ -1422,6 +1422,9 @@ final class AudioRouter {
         h.heldByOtherApp = devices.contains { AudioDevices.isHeldByOtherApp($0.id) }
         let processor = route.mode == .virtual ? route.processor : nil
         let before = route.before, after = route.after
+        self.before = before
+        self.after = after
+        path = route.mode == .pedal ? "pedal" : route.voice ? "voice" : route.source.id == route.monitor.id ? "duplex" : "ring"
         let left = UnsafeMutablePointer<Float>.allocate(capacity: maxFrames)
         let right = UnsafeMutablePointer<Float>.allocate(capacity: maxFrames)
         let mono = UnsafeMutablePointer<Float>.allocate(capacity: maxFrames)
@@ -1637,7 +1640,13 @@ final class AudioRouter {
         for p in scratch { p.deallocate() }
         scratch = []
         running = false
+        before = nil; after = nil; path = ""
     }
+
+    /// What the running audio uses: its path ("voice", "duplex", "ring", "pedal") and plug-in chains.
+    private(set) var path = ""
+    private(set) var before: PluginChain?
+    private(set) var after: PluginChain?
 
     /// Peak levels since the last call: (source, pedal return).
     /// (mic as it arrives, sound going to your ears or into the pedal's return).

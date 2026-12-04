@@ -115,6 +115,12 @@ final class PluginChain {
         /// Result of the last render, and how many renders failed (audio passes through untouched then).
         var lastStatus: OSStatus = noErr
         var failedRenders = 0
+        /// Render calls so far, and the loudest input sample since the app last looked (audio
+        /// reaching this slot): the tile's activity dot and the chain log read these.
+        var renders = 0
+        var inputPeak: Float = 0
+        /// Why the app (not the user) bypassed it: Low Latency Mode, CPU protection.
+        var bypassReason: String?
         /// How much of the plug-in's output is heard (0 bypassed … 1 on); it glides over
         /// 10 ms when `bypassed` changes, so switching a plug-in off mid-note doesn't click.
         var mix: Float = -1
@@ -270,6 +276,10 @@ final class PluginChain {
             slot.output.frameLength = AVAudioFrameCount(n)
             _ = inChannels
             slot.enqueue(left, right, n)
+            var peak = slot.inputPeak
+            for i in 0..<n { peak = max(peak, abs(left[i]), abs(right[i])) }
+            slot.inputPeak = peak
+            slot.renders += 1
             let list = UnsafeMutableAudioBufferListPointer(slot.output.mutableAudioBufferList)
             for i in 0..<min(list.count, 2) {
                 list[i].mData = UnsafeMutableRawPointer(outChannels[i])

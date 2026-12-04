@@ -704,6 +704,54 @@ final class Studio: ObservableObject {
     @Published var audioStatus = "Stopped"
     @Published var sourceLevel: Float = 0
     @Published var returnLevel: Float = 0
+    /// Audio reaching each chain slot since the last look (input peak; 0: no render), why a slot
+    /// isn't processing (a bypass the app made, a load or render failure), and the chain's state
+    /// for the status bar ("Chain: 2 plug-ins processing" / "Chain: not in audio path").
+    @Published var slotActivity: [UUID: Float] = [:]
+    @Published var slotNotes: [UUID: String] = [:]
+    @Published var chainLive = ""
+    private var lastRenders: [UUID: Int] = [:]
+    private var chainTimer: Timer?
+    private var chainLogged = Date.distantPast
+    /// Prints the chain's state every second while monitoring (started from Terminal, or `--chainlog`).
+    static let chainLog = CommandLine.arguments.contains("--chainlog") || isatty(1) != 0
+
+    /// What the running audio does with the chain, 10 times a second (a timer, so it runs without a window too).
+    func watchChain() {
+        guard audioRunning else { return }
+        let slots = (router.before?.slots ?? []) + (router.after?.slots ?? [])
+        var activity: [UUID: Float] = [:], notes: [UUID: String] = [:]
+        for s in slots {
+            let id = s.item.id
+            let fresh = s.renders != lastRenders[id]
+            lastRenders[id] = s.renders
+            activity[id] = fresh ? max(s.inputPeak, 1e-6) : 0
+            s.inputPeak = 0
+            if s.bypassed, let reason = s.bypassReason { notes[id] = reason }
+            else if s.lastStatus != noErr { notes[id] = "Can't process: error \(s.lastStatus) — audio passes untouched" }
+        }
+        let hostable = chain.filter { AUScanner.description($0.plugin) != nil }
+        for item in hostable where !slots.contains(where: { $0.item.id == item.id }) { notes[item.id] = "Didn't load — not in the audio path" }
+        let processing = slots.filter { !$0.bypassed && $0.lastStatus == noErr && (activity[$0.item.id] ?? 0) > 0 }.count
+        let live = hostable.isEmpty ? "" : processing == 0 ? "Chain: not in audio path" : "Chain: \(processing) plug-in\(processing == 1 ? "" : "s") processing"
+        if activity != slotActivity { slotActivity = activity }
+        if notes != slotNotes { slotNotes = notes }
+        if live != chainLive { chainLive = live }
+        guard Self.chainLog, Date().timeIntervalSince(chainLogged) >= 1 else { return }
+        chainLogged = Date()
+        func describe(_ c: PluginChain?) -> String {
+            guard let c = c else { return "nil" }
+            return "\(c.slots.count) slot\(c.slots.count == 1 ? "" : "s")"
+        }
+        var line = "[chain] path \(router.path) mode \(audioMode.rawValue) before \(describe(router.before)) after \(describe(router.after))"
+        for s in slots {
+            line += String(format: " | %@ bypassed %@ renders %d in %.1f dB", s.item.plugin.name, s.bypassed ? "yes" : "no", s.renders,
+                           20 * log10(max(activity[s.item.id] ?? 0, 1e-9)))
+            if let note = notes[s.item.id] { line += " (\(note))" }
+        }
+        print(line + " | " + (live.isEmpty ? "no plug-ins in the chain" : live))
+        fflush(stdout)
+    }
     @Published var measurements: [VE22Measurement] = []
     @Published var measuring = false
     /// Sample rate for every device, or 0 to match the output device.
@@ -1126,7 +1174,7 @@ final class Studio: ObservableObject {
         }
         guard !swapped.isEmpty else { return }
         chain = updated
-        saveChainFile()
+        chainChanged()
         let note = (PluginLicenses.monoInput ? "The mic is mono, so the chain uses mono versions: " : "Switched to the versions that fit the input: ") + swapped.joined(separator: ", ")
         chainStatus = note
         record(note)
@@ -2040,7 +2088,7 @@ final class Studio: ObservableObject {
     }
 
     /// Rebuilds the chain from the rack: plug-ins left of the VE-22 run before it.
-    func applyLayout(_ cells: [String]) {
+    func applyLayout(_ cells: [String], added: Bool = false) {
         let pedal = cells.firstIndex(of: Self.pedalCell) ?? cells.count
         var items: [VE22ChainItem] = []
         for (i, c) in cells.enumerated() {
@@ -2050,7 +2098,8 @@ final class Studio: ObservableObject {
         }
         chainLayout = cells
         UserDefaults.standard.set(cells, forKey: "VE22ChainLayout")
-        let changed = items != chain
+        // `added`: new items were appended to `chain` already, so comparing can't see them.
+        let changed = added || items != chain
         chain = items
         if changed { chainChanged() } else { persistChain() }
     }
@@ -2069,7 +2118,7 @@ final class Studio: ObservableObject {
             if i < cells.count && cells[i].isEmpty { cells[i] = item.id.uuidString } else { cells.insert(item.id.uuidString, at: i) }
             i += 1
         }
-        applyLayout(cells)
+        applyLayout(cells, added: true)
         chainStatus = found.count == 1 ? "Added \(found[0].name)." : "Added \(found.count) plug-ins."
     }
 
@@ -2298,7 +2347,10 @@ final class Studio: ObservableObject {
     func setBypass(_ id: UUID, _ bypassed: Bool) {
         guard let i = chain.firstIndex(where: { $0.id == id }) else { return }
         chain[i].bypassed = bypassed
-        (beforeChain?.slot(for: id) ?? afterChain?.slot(for: id))?.bypassed = bypassed
+        if let slot = beforeChain?.slot(for: id) ?? afterChain?.slot(for: id) {
+            slot.bypassed = bypassed
+            slot.bypassReason = nil
+        }
         persistChain()
     }
 
@@ -2372,6 +2424,7 @@ final class Studio: ObservableObject {
                     var skipped: [String] = []
                     for slot in (first?.slots ?? []) + (second?.slots ?? []) where !slot.bypassed && slot.unit.latency > 0.003 {
                         slot.bypassed = true; slot.snap()
+                        slot.bypassReason = String(format: "Bypassed by Low Latency Mode (adds %.0f ms)", slot.unit.latency * 1000)
                         skipped.append(String(format: "%@ (%.0f ms)", slot.item.plugin.name, slot.unit.latency * 1000))
                     }
                     if !skipped.isEmpty { problems.append("Low Latency Mode is bypassing " + skipped.joined(separator: ", ")) }
@@ -2435,6 +2488,8 @@ final class Studio: ObservableObject {
                 feedbackMuted = false
                 try router.start(route)
                 audioRunning = true
+                chainTimer?.invalidate()
+                chainTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in self?.watchChain() }
                 audioHealth = router.currentHealth()
                 switch audioMode {
                 case .pedal: audioStatus = "\(source.name) → VE-22 → \(monitor.name)"
@@ -2460,6 +2515,8 @@ final class Studio: ObservableObject {
 
     func stopAudio() {
         CrashWatch.shared.note("Stopping audio")
+        chainTimer?.invalidate(); chainTimer = nil
+        slotActivity = [:]; chainLive = ""; lastRenders = [:]
         if beforeChain != nil || afterChain != nil { captureChainStates() }
         router.stop()
         beforeChain?.shutdown(); afterChain?.shutdown()
@@ -2638,6 +2695,7 @@ final class Studio: ObservableObject {
         let slots = (beforeChain?.slots ?? []) + (afterChain?.slots ?? [])
         if let heaviest = slots.filter({ !$0.bypassed }).max(by: { $0.cost < $1.cost }), heaviest.cost > 0.15 {
             setBypass(heaviest.item.id, true)
+            heaviest.bypassReason = String(format: "Bypassed by CPU protection (%.0f%% of each cycle)", heaviest.cost * 100)
             notice(String(format: "%@ was using %.0f%% of each audio cycle, so it's bypassed to keep the audio running. Turn it back on with its power button.", heaviest.item.plugin.name, heaviest.cost * 100))
         } else if Date().timeIntervalSince(lastNotice) > 5 {
             notice("The Mac is close to its limit (\(percent)%). Close other apps or raise the buffer to avoid dropouts.")
@@ -4053,7 +4111,10 @@ struct AudioView: View {
             meter("Mic", m.sourceLevel)
             meter(m.audioMode == .pedal ? "From VE-22" : "Output", m.returnLevel)
             InputGainRow(m: m)
-            Text(m.audioStatus).font(.caption).foregroundColor(.secondary)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(m.audioStatus).font(.caption).foregroundColor(.secondary)
+                ChainLiveLabel(m: m)
+            }
         }
     }
 
