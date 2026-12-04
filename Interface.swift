@@ -915,6 +915,7 @@ struct RackCell: View {
     private func plugin(_ item: VE22ChainItem) -> some View {
         ZStack {
             RoundedRectangle(cornerRadius: 22).fill(LinearGradient(colors: [Color(white: 0.24), Color(white: 0.12)], startPoint: .top, endPoint: .bottom))
+                .onTapGesture { m.openPlugin(item.id) }
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
                     Text(item.plugin.format.rawValue).font(.system(size: 9, weight: .heavy)).foregroundColor(.white.opacity(0.6))
@@ -924,9 +925,15 @@ struct RackCell: View {
                     }
                     .buttonStyle(.plain).help(item.bypassed ? "Turn on" : "Bypass")
                 }
-                Spacer(minLength: 0)
-                Text(item.plugin.name).font(.system(size: 13, weight: .bold)).foregroundColor(.white).lineLimit(2)
-                Text(item.plugin.hostable ? item.plugin.vendor : "Needs its AU version").font(.caption2).foregroundColor(.white.opacity(0.6)).lineLimit(1)
+                // The whole area under the top row opens the plug-in.
+                VStack(alignment: .leading, spacing: 4) {
+                    Spacer(minLength: 0)
+                    Text(item.plugin.name).font(.system(size: 13, weight: .bold)).foregroundColor(.white).lineLimit(2)
+                    Text(item.plugin.hostable ? item.plugin.vendor : "Needs its AU version").font(.caption2).foregroundColor(.white.opacity(0.6)).lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                .contentShape(Rectangle())
+                .onTapGesture { m.openPlugin(item.id) }
             }
             .padding(12)
             .opacity(item.bypassed ? 0.5 : 1)
