@@ -129,7 +129,26 @@ final class Studio: ObservableObject {
         }
     }
 
+    private var lastMicStatus: AVAuthorizationStatus?
+
+    /// Notices when you change the microphone permission (in the prompt or in
+    /// System Settings) and clears the warnings that no longer apply.
+    private func followMicrophonePermission() {
+        let status = AVCaptureDevice.authorizationStatus(for: .audio)
+        guard status != lastMicStatus else { return }
+        let before = lastMicStatus
+        lastMicStatus = status
+        objectWillChange.send()
+        guard status == .authorized, before != nil else { return }
+        micSilenced = false
+        if protectionNotice.contains("mic") || protectionNotice.contains("Microphone") { protectionNotice = "" }
+        if audioCheck.contains("silence") || audioCheck.contains("didn't start") { audioCheck = "" }
+        if audioStatus.contains("Microphone access is off") { audioStatus = "Microphone allowed. Turn on input monitoring (the I) to hear yourself." }
+        notice("Microphone allowed. If the mic meter stays still, quit VE22 Studio (⌘Q) and open it again — macOS sometimes only passes the mic to an app after a restart.")
+    }
+
     func tick() {
+        followMicrophonePermission()
         followPresetChain()
         guard device.loop == .recording else { return }
         device.tick(now: Date().timeIntervalSinceReferenceDate)
@@ -288,7 +307,7 @@ final class Studio: ObservableObject {
     @Published var running = false
     @Published var checks = 0
     @Published var replies = 0
-    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.17"
+    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.18"
     let updateURL = "https://github.com/josephbrooks7/ve22-studio/releases/latest/download/manifest.json"
     @Published var updateStatus = "No release feed configured"
     private var connectionMonitor: AnyCancellable?
@@ -1384,9 +1403,11 @@ final class Studio: ObservableObject {
         if silentChecks == 6 && !micSilenced {
             micSilenced = true
             notice("The Mac is giving the app silence from the mic. This usually happens after an update: macOS needs the microphone permission renewed. Click Reset microphone permission, then quit and reopen the app and allow the mic.")
-        } else if peak > 0 && micSilenced {
+        } else if peak > 0 && (micSilenced || audioCheck.contains("recorded silence")) {
+            // Sound is coming in: the mic warnings are out of date.
             micSilenced = false
-            if protectionNotice.hasPrefix("The Mac is giving") { protectionNotice = "" }
+            if protectionNotice.hasPrefix("The Mac is giving") || protectionNotice.contains("Microphone") { protectionNotice = "" }
+            if audioCheck.contains("recorded silence") { audioCheck = "" }
         }
         // A few samples at the top is a real clip; a single one is usually a tap or pop.
         micClipping = clipped >= 8
