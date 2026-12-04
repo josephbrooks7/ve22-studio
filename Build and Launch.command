@@ -13,7 +13,7 @@ fi
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp Pedal.jpg "$APP/Contents/Resources/"
 cat > "$APP/Contents/Info.plist" <<'PLIST'
-<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleExecutable</key><string>VE22Studio</string><key>CFBundleIdentifier</key><string>local.ve22studio</string><key>CFBundleName</key><string>VE22 Studio</string><key>CFBundlePackageType</key><string>APPL</string><key>CFBundleVersion</key><string>43</string><key>CFBundleShortVersionString</key><string>0.21.11</string><key>LSMinimumSystemVersion</key><string>12.0</string><key>NSHighResolutionCapable</key><true/><key>NSMicrophoneUsageDescription</key><string>VE-22 Studio uses audio inputs to play your voice through the VE-22 and to measure the pedal.</string></dict></plist>
+<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleExecutable</key><string>VE22Studio</string><key>CFBundleIdentifier</key><string>local.ve22studio</string><key>CFBundleName</key><string>VE22 Studio</string><key>CFBundlePackageType</key><string>APPL</string><key>CFBundleVersion</key><string>44</string><key>CFBundleShortVersionString</key><string>0.21.12</string><key>LSMinimumSystemVersion</key><string>12.0</string><key>NSHighResolutionCapable</key><true/><key>NSMicrophoneUsageDescription</key><string>VE-22 Studio uses audio inputs to play your voice through the VE-22 and to measure the pedal.</string></dict></plist>
 PLIST
 OBJ="$BUILD_DIR/MIDI.o"
 xcrun clang -c MIDI.c -o "$OBJ" -target "$ARCH-apple-macos12.0"

@@ -27,7 +27,9 @@ jobs:
           ditto "$RUNNER_TEMP/arm/VE22 Studio.app" "$APP"
           lipo -create "$RUNNER_TEMP/intel/VE22 Studio.app/Contents/MacOS/VE22Studio" "$RUNNER_TEMP/arm/VE22 Studio.app/Contents/MacOS/VE22Studio" -output "$APP/Contents/MacOS/VE22Studio"
           lipo "$APP/Contents/MacOS/VE22Studio" -verify_arch x86_64 arm64
-          codesign --force --sign - "$APP"
+          # Ad-hoc signature with a fixed requirement (the bundle ID), so macOS keeps
+          # the microphone permission across updates instead of silencing the mic.
+          codesign --force --sign - --identifier local.ve22studio -r='designated => identifier "local.ve22studio"' "$APP"
           codesign --verify --strict "$APP"
       - name: Make disk image
         run: |

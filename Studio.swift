@@ -288,7 +288,7 @@ final class Studio: ObservableObject {
     @Published var running = false
     @Published var checks = 0
     @Published var replies = 0
-    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.11"
+    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.12"
     let updateURL = "https://github.com/josephbrooks7/ve22-studio/releases/latest/download/manifest.json"
     @Published var updateStatus = "No release feed configured"
     private var connectionMonitor: AnyCancellable?
@@ -706,6 +706,24 @@ final class Studio: ObservableObject {
     private var overloadStreak = 0
     private var lastClip = Date.distantPast
     private var lastVolumeChange = Date.distantPast
+    private var silentChecks = 0
+    @Published var micSilenced = false
+
+    /// Clears macOS's microphone decision for this app, so it asks again on the next launch.
+    func resetMicrophonePermission() {
+        stopAudio()
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+        task.arguments = ["reset", "Microphone", Bundle.main.bundleIdentifier ?? "local.ve22studio"]
+        try? task.run()
+        task.waitUntilExit()
+        notice("Microphone permission reset. Quit VE-22 Studio (⌘Q), open it again and click Allow when it asks for the microphone.")
+        micSilenced = false
+    }
+
+    func openMicrophoneSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") { NSWorkspace.shared.open(url) }
+    }
     /// The app never turns the Mac's input level below this by itself, so the mic can't go silent.
     static let lowestAutoVolume: Float = 0.35
 
@@ -1283,6 +1301,16 @@ final class Studio: ObservableObject {
         }
         // Mic gain: clipping happens before the app, so turn the input down.
         let (peak, clipped) = router.inputWatch.take()
+        // Digital silence for 3 seconds: macOS is withholding the microphone,
+        // which happens after an update until the permission is renewed.
+        if audioRunning && peak == 0 { silentChecks += 1 } else { silentChecks = 0 }
+        if silentChecks == 6 && !micSilenced {
+            micSilenced = true
+            notice("The Mac is giving the app silence from the mic. This usually happens after an update: macOS needs the microphone permission renewed. Click Reset microphone permission, then quit and reopen the app and allow the mic.")
+        } else if peak > 0 && micSilenced {
+            micSilenced = false
+            if protectionNotice.hasPrefix("The Mac is giving") { protectionNotice = "" }
+        }
         // A few samples at the top is a real clip; a single one is usually a tap or pop.
         micClipping = clipped >= 8
         if micClipping { lastClip = Date() }
@@ -1623,7 +1651,9 @@ final class Studio: ObservableObject {
                     try? JSONEncoder().encode(audioChecks).write(to: folder.appendingPathComponent("latency-checks.json"), options: .atomic)
                     uploadResults("latency")
                 } else if recording.isEmpty || heard < 0.0005 {
-                    audioCheck = "Click test: the mic recorded silence. Check the mic's input level in System Settings › Sound and that the app is allowed to use the microphone (System Settings › Privacy & Security › Microphone)."
+                    audioCheck = "Click test: the mic recorded silence — macOS isn't passing the mic to the app. After an update the microphone permission often needs renewing: use Reset microphone permission (it appears above), then quit and reopen the app and allow the mic."
+                    micSilenced = true
+                    notice("The Mac is giving the app silence from the mic. Click Reset microphone permission, then quit and reopen the app and allow the mic.")
                 } else {
                     audioCheck = String(format: "Click test: the mic heard sound (peak %.0f dB) but not the beep. Turn the speakers up and keep the room quiet (headphones won't reach the mic), or connect the output to the input with a cable.",
                                         20 * log10(Double(heard)))
@@ -2957,6 +2987,11 @@ struct ProtectionBanner: View {
                     Spacer(minLength: 4)
                     if m.feedbackMuted {
                         Button("Unmute") { m.unmuteFeedback() }
+                    } else if m.micSilenced || m.protectionNotice.hasPrefix("Microphone permission reset") {
+                        VStack(alignment: .trailing, spacing: 4) {
+                            Button("Reset microphone permission") { m.resetMicrophonePermission() }
+                            Button("Open Microphone settings") { m.openMicrophoneSettings() }.buttonStyle(.link)
+                        }
                     } else {
                         Button(action: { m.protectionNotice = "" }) { Image(systemName: "xmark") }.buttonStyle(.borderless)
                     }
