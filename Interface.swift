@@ -1159,6 +1159,11 @@ struct RackCell: View {
                 HStack {
                     Text(item.plugin.format.rawValue).font(.system(size: 9, weight: .heavy)).foregroundColor(.white.opacity(0.6))
                     SlotActivityDot(level: m.slotActivity[item.id], running: m.audioRunning)
+                    if let ms = m.slotDelays[item.id], ms >= 0.5 {
+                        Text(String(format: "+%.1f ms", ms)).font(.system(size: 9, weight: .bold).monospacedDigit())
+                            .foregroundColor(ms > 10 ? .orange : .white.opacity(0.6))
+                            .help("This plug-in delays your voice by \(String(format: "%.1f", ms)) ms (measured when it loaded). The app compensates automatically, so switching it on or off never jumps in time.")
+                    }
                     Spacer()
                     Button(action: { m.setBypass(item.id, !item.bypassed) }) {
                         Image(systemName: "power").font(.caption.bold()).foregroundColor(item.bypassed ? .gray : Theme.glow)

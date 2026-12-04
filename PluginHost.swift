@@ -172,6 +172,44 @@ final class PluginChain {
         deinit {
             queueL.deallocate()
             queueR.deallocate()
+            dryL.deallocate()
+            dryR.deallocate()
+        }
+
+        /// Main thread, before the slot goes live: a click through the plug-in finds its real delay
+        /// (the first strong arrival). Not for delays and reverbs, whose echo isn't delay.
+        func measureDelay(sampleRate: Double) {
+            let name = (item.plugin.name + " " + item.plugin.category).lowercased()
+            guard !["delay", "echo", "reverb", "verb", "tap", "chamber", "room", "plate", "hall", "space"].contains(where: name.contains) else { return }
+            guard let outChannels = output.floatChannelData else { return }
+            let block = 512, total = 8192
+            var y = [Float](repeating: 0, count: total)
+            var clickL = [Float](repeating: 0, count: block), clickR = clickL
+            var sampleTime = 0.0
+            for b in stride(from: 0, to: total, by: block) {
+                for i in 0..<block { clickL[i] = b == 0 && i == 0 ? 0.5 : 0; clickR[i] = clickL[i] }
+                clickL.withUnsafeBufferPointer { l in clickR.withUnsafeBufferPointer { r in enqueue(l.baseAddress!, r.baseAddress!, block) } }
+                input.frameLength = AVAudioFrameCount(block)
+                output.frameLength = AVAudioFrameCount(block)
+                let list = UnsafeMutableAudioBufferListPointer(output.mutableAudioBufferList)
+                for i in 0..<min(list.count, 2) {
+                    list[i].mData = UnsafeMutableRawPointer(outChannels[i])
+                    list[i].mDataByteSize = UInt32(block * 4)
+                    memset(outChannels[i], 0, block * 4)
+                }
+                var flags = AudioUnitRenderActionFlags(rawValue: 0)
+                var time = AudioTimeStamp()
+                time.mSampleTime = sampleTime
+                time.mFlags = .sampleTimeValid
+                guard render(&flags, &time, AUAudioFrameCount(block), 0, output.mutableAudioBufferList, pull) == noErr,
+                      let out = list[0].mData?.assumingMemoryBound(to: Float.self) else { break }
+                for i in 0..<block { y[b + i] = out[i] }
+                sampleTime += Double(block)
+            }
+            let peak = y.map { abs($0) }.max() ?? 0
+            if peak > 1e-4, let first = y.firstIndex(where: { abs($0) > peak * 0.3 }) { measuredFrames = first - paddedFrames }
+            unit.reset()
+            clearInput()
         }
 
         /// Audio thread: the next block of input, for the plug-in to take.
@@ -183,6 +221,41 @@ final class PluginChain {
             }
             queued += n
             if queued - taken > Slot.queueSize { taken = queued - Slot.queueSize }
+        }
+
+        /// Audio waiting in the queue for the plug-in to take (a growing backlog is added delay).
+        var backlog: Int { queued - taken }
+
+        // MARK: Delay (latency) and its compensation
+
+        /// The delay measured with a click when the plug-in loaded (frames; -1: not measured).
+        var measuredFrames = -1
+        /// The plug-in's delay in frames: what it reports or what was measured, whichever is
+        /// longer (some report none), plus silence it got at the start for reading ahead.
+        func delayFrames(sampleRate: Double) -> Int {
+            max(Int((max(0, unit.latency) * sampleRate).rounded()), measuredFrames) + paddedFrames
+        }
+        /// The dry signal, delayed to line up with the plug-in's output: bypassing or crossfading
+        /// a plug-in with delay then neither jumps in time nor doubles the sound.
+        private static let dryCapacity = 16384
+        private let dryL = UnsafeMutablePointer<Float>.allocate(capacity: Slot.dryCapacity)
+        private let dryR = UnsafeMutablePointer<Float>.allocate(capacity: Slot.dryCapacity)
+        private var dryPos = 0
+        /// Frames the dry signal is held back (set by the chain; 0 for a plug-in with no delay).
+        var dryDelay = 0
+
+        /// Audio thread: stores this block's input and gives back the input from `dryDelay` frames ago.
+        func delayDry(_ left: UnsafeMutablePointer<Float>, _ right: UnsafeMutablePointer<Float>, _ n: Int,
+                      into outL: UnsafeMutablePointer<Float>, _ outR: UnsafeMutablePointer<Float>) {
+            let mask = Slot.dryCapacity - 1
+            let d = min(dryDelay, Slot.dryCapacity - 4096)
+            for i in 0..<n {
+                let w = (dryPos + i) & mask
+                dryL[w] = left[i]; dryR[w] = right[i]
+                let r = (dryPos + i - d + Slot.dryCapacity) & mask
+                outL[i] = dryL[r]; outR[i] = dryR[r]
+            }
+            dryPos = (dryPos + n) & mask
         }
 
         /// Forgets queued input (when the plug-in is skipped or reset).
@@ -200,11 +273,22 @@ final class PluginChain {
     let sampleRate: Double
     private(set) var slots: [Slot]
     private var sampleTime: Double = 0
+    private let dryL = UnsafeMutablePointer<Float>.allocate(capacity: 4096)
+    private let dryR = UnsafeMutablePointer<Float>.allocate(capacity: 4096)
+    /// Automatic delay compensation: each slot's dry signal is held back by the plug-in's delay
+    /// (measured when it loaded), so bypassing or crossfading it never jumps in time or doubles
+    /// the sound. Low Latency Mode's bypasses keep none (they're there to cut delay).
+    func updateCompensation() {
+        for slot in slots { slot.dryDelay = slot.bypassReason?.contains("Low Latency") == true ? 0 : slot.delayFrames(sampleRate: sampleRate) }
+    }
 
     private init(sampleRate: Double, slots: [Slot]) {
         self.sampleRate = sampleRate
         self.slots = slots
+        updateCompensation()
     }
+
+    deinit { dryL.deallocate(); dryR.deallocate() }
 
     /// Loads the plug-ins in order. Calls back on the main thread with the
     /// chain and a message for each plug-in that couldn't load.
@@ -257,7 +341,9 @@ final class PluginChain {
                             } catch { lastError = error }
                         }
                         if let e = lastError { throw e }
-                        loaded[index] = Slot(item: item, unit: unit, format: format, outputFormat: outFormat)
+                        let slot = Slot(item: item, unit: unit, format: format, outputFormat: outFormat)
+                        slot.measureDelay(sampleRate: sampleRate)
+                        loaded[index] = slot
                     } catch {
                         problems.append("\(item.plugin.name) needs a different audio format: \(error.localizedDescription)")
                     }
@@ -276,7 +362,17 @@ final class PluginChain {
         for slot in slots {
             let target: Float = slot.bypassed ? 0 : 1
             if slot.mix < 0 { slot.mix = target }
-            if slot.mix == 0 && target == 0 { slot.clearInput(); continue }
+            // Compensated: the dry signal lines up with the plug-in's output (bypassed, it keeps the
+            // plug-in's delay, so switching it never jumps in time).
+            let compensate = slot.dryDelay > 0
+            if compensate {
+                slot.delayDry(left, right, n, into: dryL, dryR)
+            }
+            if slot.mix == 0 && target == 0 {
+                slot.clearInput()
+                if compensate { memcpy(left, dryL, n * 4); memcpy(right, dryR, n * 4) }
+                continue
+            }
             let began = mach_absolute_time()
             defer {
                 let used = Double(mach_absolute_time() &- began) * PluginChain.nanosPerTick / 1e9
@@ -314,13 +410,14 @@ final class PluginChain {
                 memcpy(left, lw, n * 4)
                 memcpy(right, rw, n * 4)
             } else {
-                // Crossfade between the dry input (still in left/right) and the plug-in.
+                // Crossfade between the dry input (delayed to match when compensating) and the plug-in.
                 let step = Float(1 / (0.01 * sampleRate))
                 var m = slot.mix
                 for i in 0..<n {
                     m = target > m ? min(target, m + step) : max(target, m - step)
-                    left[i] += (lw[i] - left[i]) * m
-                    right[i] += (rw[i] - right[i]) * m
+                    let dl = compensate ? dryL[i] : left[i], dr = compensate ? dryR[i] : right[i]
+                    left[i] = dl + (lw[i] - dl) * m
+                    right[i] = dr + (rw[i] - dr) * m
                 }
                 slot.mix = m
             }
@@ -343,7 +440,10 @@ final class PluginChain {
     func slot(for id: UUID) -> Slot? { slots.first { $0.item.id == id } }
 
     /// Delay the plug-ins add (look-ahead), in seconds, not counting bypassed ones.
-    var latency: Double { slots.filter { !$0.bypassed }.reduce(0) { $0 + max(0, $1.unit.latency) + Double($1.paddedFrames) / sampleRate } }
+    var latency: Double {
+        slots.filter { !$0.bypassed || $0.dryDelay > 0 }
+            .reduce(0) { $0 + Double($1.delayFrames(sampleRate: sampleRate)) / sampleRate }
+    }
 
     func shutdown() {
         for slot in slots { slot.unit.deallocateRenderResources() }

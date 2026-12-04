@@ -6,6 +6,7 @@ import CryptoKit
 import Darwin
 import AVFoundation
 import CoreAudio
+import Accelerate
 
 final class Studio: ObservableObject {
     static let shared = Studio()
@@ -716,6 +717,8 @@ final class Studio: ObservableObject {
     var noiseStore = NoiseStore.load()
     var noiseInputUID = ""
     @Published var slotActivity: [UUID: Float] = [:]
+    /// Each plug-in's delay in ms (measured or reported, whichever is longer), for its tile.
+    @Published var slotDelays: [UUID: Double] = [:]
     @Published var slotNotes: [UUID: String] = [:]
     @Published var chainLive = ""
     private var lastRenders: [UUID: Int] = [:]
@@ -743,7 +746,14 @@ final class Studio: ObservableObject {
         let hostable = chain.filter { AUScanner.description($0.plugin) != nil }
         for item in hostable where !slots.contains(where: { $0.item.id == item.id }) { notes[item.id] = "Didn't load — not in the audio path" }
         let processing = slots.filter { !$0.bypassed && $0.lastStatus == noErr && (activity[$0.item.id] ?? 0) > 0 }.count
-        let live = hostable.isEmpty ? "" : processing == 0 ? "Chain: not in audio path" : "Chain: \(processing) plug-in\(processing == 1 ? "" : "s") processing"
+        var delays: [UUID: Double] = [:]
+        for c in [router.before, router.after].compactMap({ $0 }) {
+            for s in c.slots { delays[s.item.id] = Double(s.delayFrames(sampleRate: c.sampleRate)) / c.sampleRate * 1000 }
+        }
+        if delays != slotDelays { slotDelays = delays }
+        let total = ((router.before?.latency ?? 0) + (router.after?.latency ?? 0)) * 1000
+        var live = hostable.isEmpty ? "" : processing == 0 ? "Chain: not in audio path" : "Chain: \(processing) plug-in\(processing == 1 ? "" : "s") processing"
+        if !live.isEmpty && total >= 0.5 { live += String(format: " · +%.1f ms delay, compensated", total) }
         if activity != slotActivity { slotActivity = activity }
         if notes != slotNotes { slotNotes = notes }
         if live != chainLive { chainLive = live }
@@ -755,8 +765,10 @@ final class Studio: ObservableObject {
         }
         var line = "[chain] path \(router.path) mode \(audioMode.rawValue) before \(describe(router.before)) after \(describe(router.after))"
         for s in slots {
-            line += String(format: " | %@ bypassed %@ renders %d in %.1f dB", s.item.plugin.name, s.bypassed ? "yes" : "no", s.renders,
-                           20 * log10(max(activity[s.item.id] ?? 0, 1e-9)))
+            let rate = router.before?.slots.contains { $0 === s } == true ? router.before!.sampleRate : router.after?.sampleRate ?? 44100
+            line += String(format: " | %@ bypassed %@ renders %d in %.1f dB backlog %d delay %.1f ms (reports %.1f, measured %@)", s.item.plugin.name, s.bypassed ? "yes" : "no", s.renders,
+                           20 * log10(max(activity[s.item.id] ?? 0, 1e-9)), s.backlog, Double(s.delayFrames(sampleRate: rate)) / rate * 1000, s.unit.latency * 1000,
+                           s.measuredFrames < 0 ? "–" : String(format: "%.1f", Double(s.measuredFrames) / rate * 1000))
             if let note = notes[s.item.id] { line += " (\(note))" }
         }
         print(line + " | " + (live.isEmpty ? "no plug-ins in the chain" : live))
@@ -1179,6 +1191,47 @@ final class Studio: ObservableObject {
     }
 
     var stereoActive: Bool { stereoInput && inputIsMultichannel }
+
+    // MARK: Mono, stereo and dual mono (docs/audio/mono-vs-stereo.md)
+
+    /// Two input channels that are unrelated (a vocal on 1, a bass on 2): each side keeps its own gain.
+    @Published var dualMonoInput = UserDefaults.standard.bool(forKey: "VE22DualMono")
+    /// The right input's own gain in dual mono (dB, against the left).
+    @Published var rightInputTrimDB = UserDefaults.standard.double(forKey: "VE22RightTrim")
+    /// Mono-sum check: both ears get L+R, to hear the stereo effects as a mono PA plays them.
+    @Published var monoCheck = false
+    /// Output levels, left and right (a linked pair), and how wide the output is (side vs mid, dB).
+    @Published var outLeftLevel: Float = 0
+    @Published var outRightLevel: Float = 0
+    @Published var outWidthDB: Float = -120
+
+    func setDualMono(_ on: Bool) {
+        dualMonoInput = on
+        UserDefaults.standard.set(on, forKey: "VE22DualMono")
+        applyRightTrim()
+    }
+    func setRightInputTrim(_ db: Double) {
+        rightInputTrimDB = max(-24, min(12, db))
+        UserDefaults.standard.set(rightInputTrimDB, forKey: "VE22RightTrim")
+        applyRightTrim()
+    }
+    /// Linked stereo: both sides move together (trim 0 dB). Dual mono: the right side's own gain.
+    func applyRightTrim() {
+        router.rightInputTrim = stereoActive && dualMonoInput ? Float(pow(10, rightInputTrimDB / 20)) : 1
+    }
+    func setMonoCheck(_ on: Bool) {
+        monoCheck = on
+        router.finish.monoSum = on
+    }
+
+    /// The input as a path label: Mono, Stereo (linked) or Dual mono (independent).
+    var inputPathLabel: String { !stereoActive ? "Mono" : dualMonoInput ? "Dual mono (independent)" : "Stereo (linked)" }
+    /// The output as a path label: a single channel or the mono check is mono (L+R summed).
+    var outputPathLabel: String {
+        if monoCheck { return "Mono check (L+R)" }
+        if let o = audioDevice(monitorUID), o.outputChannels < monitorPair * 2 + 2 { return "Mono (L+R summed)" }
+        return "Stereo (linked)"
+    }
 
     /// Mono input: the library, picker, chain and tests use the mono versions of plug-ins
     /// (PluginLicenses.channelReason); plug-ins already in the chain switch to the version that fits.
@@ -1693,6 +1746,7 @@ final class Studio: ObservableObject {
         func judge(_ out: ([Float], [Float], Double)?, _ chain: PluginChain) -> (String, [String], [String: Any]) {
             guard let (l, r, seconds) = out else { return ("fail", ["stopped responding while processing (over 20 s)"], [:]) }
             var problems: [String] = [], warnings: [String] = []
+            var details: [String: Any] = [:]
             let finite = !l.contains { !$0.isFinite } && !r.contains { !$0.isFinite }
             let peak = Double(max(l.map { abs($0) }.max() ?? 0, r.map { abs($0) }.max() ?? 0))
             let ms = (l.reduce(0.0) { $0 + Double($1 * $1) } + r.reduce(0.0) { $0 + Double($1 * $1) }) / Double(2 * l.count)
@@ -1704,6 +1758,23 @@ final class Studio: ObservableObject {
             if finite && outDB < -90 { warnings.append("silent output (might be a gate, analyzer or need settings)") }
             if finite && peak > 2 && peak <= 8 { warnings.append(String(format: "hot output (peak %+.0f dBFS)", 20 * log10(peak))) }
             if load > 0.5 && load <= 1 { warnings.append(String(format: "heavy (%.0f%% CPU of one core)", load * 100)) }
+            // Real delay: where the output lines up best with the input (first second), against what
+            // the plug-in reports. A plug-in that delays without saying so throws off the timing.
+            if finite {
+                let seg = Int(0.5 * rate), maxLag = 4096
+                let x = Array(inLeft[0..<seg]), y = Array(l[0..<(seg + maxLag)])
+                var corr = [Float](repeating: 0, count: maxLag + 1)
+                vDSP_conv(y, 1, x, 1, &corr, 1, vDSP_Length(maxLag + 1), vDSP_Length(seg))
+                if let best = corr.indices.max(by: { corr[$0] < corr[$1] }), corr[best] > 0 {
+                    let measured = Double(best) / rate * 1000
+                    let reported = chain.latency * 1000
+                    details["measuredDelayMs"] = measured
+                    // Reverbs and delays aren't measured (their echo isn't delay): no warning for them.
+                    if measured > reported + 3, !chain.slots.contains(where: { $0.measuredFrames < 0 }) {
+                        warnings.append(String(format: "delays the audio %.1f ms but reports %.1f ms", measured, reported))
+                    }
+                }
+            }
             // A mono "(m)" plug-in fed the same signal on both sides must give the same on both sides
             // (a side it doesn't fill buzzes or beeps in one ear).
             if finite, PluginLicenses.monoInput, chain.slots.count == 1, chain.slots.first.map({ PluginLicenses.channelVersion($0.item.plugin) == "m" }) == true {
@@ -1738,13 +1809,20 @@ final class Studio: ObservableObject {
             let bl = UnsafeMutablePointer<Float>.allocate(capacity: n), br = UnsafeMutablePointer<Float>.allocate(capacity: n)
             bl.initialize(from: inLeft, count: n); br.initialize(from: inRight, count: n)
             chain.process(left: bl, right: br, frames: n)
-            let bypassOK = Array(UnsafeBufferPointer(start: bl, count: n)) == Array(inLeft[0..<n])
-                && Array(UnsafeBufferPointer(start: br, count: n)) == Array(inRight[0..<n])
+            // Bypassed with delay compensation: the input comes back exactly, held back by the
+            // plug-ins' delay (so switching them never jumps in time).
+            let held = chain.slots.reduce(0) { $0 + $1.dryDelay }
+            details["compensatedFrames"] = held
+            var bypassOK = held < n
+            for i in held..<n where bypassOK {
+                if bl[i] != inLeft[i - held] || br[i] != inRight[i - held] { bypassOK = false }
+            }
             bl.deallocate(); br.deallocate()
             if !bypassOK { problems.append("bypass changes the audio") }
             let status = !problems.isEmpty ? "fail" : !warnings.isEmpty ? "warn" : "pass"
-            return (status, problems + warnings, ["outDB": outDB, "peakDB": peak > 0 ? 20 * log10(peak) : -999,
-                                                  "cpuPercent": load * 100, "bypassOK": bypassOK, "latencyMs": chain.latency * 1000])
+            details.merge(["outDB": outDB, "peakDB": peak > 0 ? 20 * log10(peak) : -999,
+                           "cpuPercent": load * 100, "bypassOK": bypassOK, "latencyMs": chain.latency * 1000]) { a, _ in a }
+            return (status, problems + warnings, details)
         }
 
         var queue = batch
@@ -2469,6 +2547,7 @@ final class Studio: ObservableObject {
             slot.bypassed = bypassed
             slot.bypassReason = nil
         }
+        beforeChain?.updateCompensation(); afterChain?.updateCompensation()
         persistChain()
     }
 
@@ -2529,7 +2608,7 @@ final class Studio: ObservableObject {
     }
 
     /// Loads the chain's plug-ins at the right sample rates, then calls back.
-    func buildChains(sourceRate: Double, afterRate: Double, then: @escaping () -> Void) {
+    func buildChains(sourceRate: Double, afterRate: Double, monitoring: Bool = true, then: @escaping () -> Void) {
         beforeChain?.shutdown(); afterChain?.shutdown()
         beforeChain = nil; afterChain = nil
         let before = chain.filter { $0.position == .before }, after = chain.filter { $0.position == .after }
@@ -2538,17 +2617,45 @@ final class Studio: ObservableObject {
                 self.beforeChain = first
                 self.afterChain = second
                 var problems = problems1 + problems2
-                if self.lowLatencyMode {
+                // A plug-in that holds the voice back more than 10 ms (look-ahead) makes singing along
+                // impossible: Low Latency Mode turns on by itself for monitoring. Only the live copy is
+                // bypassed; the chain keeps it on for playback and mixing.
+                let slow = [first, second].compactMap { $0 }.flatMap { c in
+                    c.slots.filter { !$0.bypassed && Double($0.delayFrames(sampleRate: c.sampleRate)) / c.sampleRate > 0.010 }.map { ($0, c.sampleRate) }
+                }
+                var turnedOn = false
+                if monitoring, !self.lowLatencyMode, let (worst, rate) = slow.max(by: { $0.0.delayFrames(sampleRate: $0.1) < $1.0.delayFrames(sampleRate: $1.1) }) {
+                    self.lowLatencyMode = true
+                    UserDefaults.standard.set(true, forKey: "VE22LowLatency")
+                    turnedOn = true
+                    let ms = Double(worst.delayFrames(sampleRate: rate)) / rate * 1000
+                    self.record(String(format: "Low Latency Mode turned on automatically: %@ adds %.0f ms", worst.item.plugin.name, ms))
+                    problems.append(String(format: "Low Latency Mode turned on by itself: %@ holds your voice back %.0f ms", worst.item.plugin.name, ms))
+                }
+                if monitoring && self.lowLatencyMode {
                     var skipped: [String] = []
-                    for slot in (first?.slots ?? []) + (second?.slots ?? []) where !slot.bypassed && slot.unit.latency > 0.003 {
-                        slot.bypassed = true; slot.snap()
-                        slot.bypassReason = String(format: "Bypassed by Low Latency Mode (adds %.0f ms)", slot.unit.latency * 1000)
-                        skipped.append(String(format: "%@ (%.0f ms)", slot.item.plugin.name, slot.unit.latency * 1000))
+                    for chain in [first, second].compactMap({ $0 }) {
+                        for slot in chain.slots where !slot.bypassed {
+                            let ms = Double(slot.delayFrames(sampleRate: chain.sampleRate)) / chain.sampleRate * 1000
+                            guard ms > 3 else { continue }
+                            slot.bypassed = true; slot.snap()
+                            slot.bypassReason = ms > 10
+                                ? String(format: "Off while you monitor: it holds your voice back %.0f ms (look-ahead). Still on in your chain for playback and mixing.", ms)
+                                : String(format: "Bypassed by Low Latency Mode (adds %.0f ms)", ms)
+                            skipped.append(String(format: "%@ (%.0f ms)", slot.item.plugin.name, ms))
+                        }
+                        // Bypassed by Low Latency Mode: no delay kept for them.
+                        chain.updateCompensation()
                     }
                     if !skipped.isEmpty { problems.append("Low Latency Mode is bypassing " + skipped.joined(separator: ", ")) }
                 }
                 if !problems.isEmpty { self.chainStatus = problems.joined(separator: " • ") }
                 then()
+                // Low Latency Mode's other parts (48 kHz, no voice processing) need a restart; once
+                // (it's on now, so this doesn't happen again).
+                if turnedOn {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { if self.audioRunning { self.restartAudioIfRunning() } }
+                }
             }
         }
     }
@@ -2602,6 +2709,7 @@ final class Studio: ObservableObject {
                     if inputTrimDB < -6 { setInputTrim(0) }
                 }
                 router.inputGain = Float(pow(10, inputTrimDB / 20))
+                applyRightTrim()
                 router.feedbackProtection = feedbackProtection
                 router.notchFeedback = speakerModeActive
                 router.noiseSettings = noise
@@ -2656,8 +2764,11 @@ final class Studio: ObservableObject {
         let (source, back) = router.levels()
         sourceLevel = max(source, sourceLevel * 0.7)
         returnLevel = max(back, returnLevel * 0.7)
+        outLeftLevel = max(router.finish.left.take(), outLeftLevel * 0.7)
+        outRightLevel = max(router.finish.right.take(), outRightLevel * 0.7)
         healthTicks += 1
         if healthTicks % 5 == 0 {
+            outWidthDB = router.finish.takeWidth()
             audioHealth = router.currentHealth()
             protect()
         }
@@ -4178,6 +4289,7 @@ struct AudioView: View {
             MicPermissionRow(m: m)
             routing.card()
             VStack(alignment: .leading, spacing: 22) {
+                PathLabelRow(m: m).card()
                 MicModeCard(m: m).card()
                 NoiseCard(m: m).card()
             }
@@ -4805,6 +4917,7 @@ struct InputChannelPicker: View {
                 Toggle("Stereo input", isOn: Binding(get: { m.stereoInput }, set: { m.setStereoInput($0) }))
                     .help("Keeps two input channels as left and right through the plug-in chain (for example the VE-22's stereo output into an interface). Uses more CPU. The virtual VE-22 itself works in mono.")
             }
+            if m.stereoActive { DualMonoRow(m: m) }
         }
     }
 }
@@ -5055,5 +5168,50 @@ struct NoiseQuickToggle: View {
         }
         .buttonStyle(.plain)
         .help(m.noise.level == .off ? "Noise removal is off. Click to turn it on (\(m.noise.lastOn.rawValue))." : "Noise removal: \(m.noise.level.rawValue). Click to turn it off. Settings on the Audio page.")
+    }
+}
+
+
+/// With two input channels: linked stereo (one source, both sides together) or dual mono
+/// (two unrelated sources, each with its own gain).
+struct DualMonoRow: View {
+    @ObservedObject var m: Studio
+
+    var body: some View {
+        HStack {
+            Picker("Channels are", selection: Binding(get: { m.dualMonoInput }, set: { m.setDualMono($0) })) {
+                Text("Stereo (linked)").tag(false)
+                Text("Dual mono (independent)").tag(true)
+            }
+            .pickerStyle(.segmented).frame(width: 330)
+            if m.dualMonoInput {
+                Text("Right gain")
+                Slider(value: Binding(get: { m.rightInputTrimDB }, set: { m.setRightInputTrim(($0 * 2).rounded() / 2) }), in: -24...12).frame(width: 140)
+                Text(String(format: "%+.1f dB", m.rightInputTrimDB)).monospacedDigit().frame(width: 64)
+            }
+        }
+        .help("Stereo (linked): one stereo source, like the VE-22's output — both sides share one gain. Dual mono: two unrelated sources (a vocal on one channel, an instrument on the other) — each side has its own gain.")
+    }
+}
+
+/// The audio path as Mono / Stereo (linked) / Dual mono (independent), in and out, with the mono-sum check.
+struct PathLabelRow: View {
+    @ObservedObject var m: Studio
+
+    private var widthText: String {
+        guard m.audioRunning else { return "" }
+        if m.outWidthDB < -60 { return "centered (same on both sides)" }
+        return String(format: "stereo width: side %.0f dB under the middle", -m.outWidthDB)
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Text("In: \(m.inputPathLabel)").font(.caption.bold())
+            Text("→ Out: \(m.outputPathLabel)").font(.caption.bold())
+            Text(widthText).font(.caption).foregroundColor(.secondary)
+            Spacer()
+            Toggle("Mono check (L+R)", isOn: Binding(get: { m.monoCheck }, set: { m.setMonoCheck($0) }))
+                .help("Plays L+R in both ears so you hear the pedal's stereo effects the way a mono PA plays them. Effects that thin out or vanish here will on a mono PA too. Not saved: it turns off when you leave.")
+        }
     }
 }

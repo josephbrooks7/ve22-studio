@@ -51,6 +51,8 @@ low-latency input monitoring, and automatic result sharing.
 - Older-Swift check (must pass; CI runs it): `python3 scripts/check-viewbuilder.py Studio.swift Interface.swift PlayUI.swift`
   — no more than 10 views in one SwiftUI builder block; no Swift 5.8-only APIs; macOS 12 target.
 
+For mono, stereo and dual-mono audio questions, read docs/audio/mono-vs-stereo.md.
+
 ## Where the app keeps its data
 
 `~/Documents/VE22 Studio/`: `mic-report.json` (written when the mic goes silent),

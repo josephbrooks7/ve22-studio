@@ -446,6 +446,11 @@ final class AudioPlayback {
             for i in 0..<n { p[i] = 0.5 * (left[i] + right[i]) }
             return noErr
         }
+        // A pair whose right side isn't there (the last channel of an odd count): L+R on purpose.
+        if l < list.count, r >= list.count, let p = list[l].mData?.assumingMemoryBound(to: Float.self) {
+            for i in 0..<n { p[i] = 0.5 * (left[i] + right[i]) }
+            return noErr
+        }
         if l < list.count, let p = list[l].mData { memcpy(p, left, n * 4) }
         if r < list.count, let p = list[r].mData { memcpy(p, right, n * 4) }
         return noErr
@@ -512,6 +517,11 @@ final class DuplexIO {
             for i in 0..<n { p[i] = 0.5 * (left[i] + right[i]) }
             return noErr
         }
+        // A pair whose right side isn't there (the last channel of an odd count): L+R on purpose.
+        if l < list.count, r >= list.count, let p = list[l].mData?.assumingMemoryBound(to: Float.self) {
+            for i in 0..<n { p[i] = 0.5 * (left[i] + right[i]) }
+            return noErr
+        }
         if l < list.count, let p = list[l].mData { memcpy(p, left, n * 4) }
         if r < list.count, let p = list[r].mData { memcpy(p, right, n * 4) }
         return noErr
@@ -523,6 +533,34 @@ final class DuplexIO {
         free(inBuffers.unsafeMutablePointer)
         left.deallocate()
         right.deallocate()
+    }
+}
+
+/// The last step before the output: the mono-sum check (L+R on both sides, to hear how the
+/// stereo effects sound on a mono PA) and the left/right output meters, read as a linked pair.
+final class OutputFinish {
+    /// On: both sides get (L+R)/2.
+    var monoSum = false
+    let left = PeakMeter(), right = PeakMeter()
+    /// How much of the stereo width would be lost summed to mono (side vs mid, dB), for the check.
+    private var mid: Float = 0, side: Float = 0
+    func process(_ l: UnsafeMutablePointer<Float>, _ r: UnsafeMutablePointer<Float>, _ n: Int) {
+        var m: Float = 0, s: Float = 0
+        for i in 0..<n {
+            let a = l[i], b = r[i]
+            m += (a + b) * (a + b); s += (a - b) * (a - b)
+        }
+        mid += m; side += s
+        if monoSum {
+            for i in 0..<n { let v = 0.5 * (l[i] + r[i]); l[i] = v; r[i] = v }
+        }
+        left.note(l, n); right.note(r, n)
+    }
+    /// Side level against mid since the last call (dB; -120: identical sides, a centered mono signal).
+    func takeWidth() -> Float {
+        defer { mid = 0; side = 0 }
+        guard mid > 1e-12 else { return -120 }
+        return 10 * log10(max(side, 1e-12) / mid)
     }
 }
 
@@ -1465,6 +1503,8 @@ final class AudioRouter {
     private var returnRing: AudioRing?
     private var sourceMeter = PeakMeter()
     private var returnMeter = PeakMeter()
+    /// The end of every path: mono-sum check and the left/right output meters.
+    let finish = OutputFinish()
     private var scratch: [UnsafeMutablePointer<Float>] = []
     private(set) var running = false
     private(set) var inputSampleRate: Double = 48000
@@ -1498,17 +1538,23 @@ final class AudioRouter {
         n.use(noiseProfile)
     }
     /// The app's own input gain, applied right after the mic (1 = 0 dB).
-    private let gainBox = UnsafeMutablePointer<Float>.allocate(capacity: 1)
+    private let gainBox = UnsafeMutablePointer<Float>.allocate(capacity: 2)
     var inputGain: Float {
         get { gainBox.pointee }
         set { gainBox.pointee = max(0, min(4, newValue)) }
+    }
+    /// Dual mono (two independent inputs): the right input's own gain against the left's (1 = same).
+    /// Linked stereo keeps it at 1, so both sides always move together.
+    var rightInputTrim: Float {
+        get { gainBox[1] }
+        set { gainBox[1] = max(0, min(4, newValue)) }
     }
     /// Envelopes for measuring delay from the sound: mic in, pedal return, output.
     private(set) var inLog: EnvelopeLog?
     private(set) var backLog: EnvelopeLog?
     private(set) var outLog: EnvelopeLog?
 
-    init() { gainBox.initialize(to: 1) }
+    init() { gainBox.initialize(repeating: 1, count: 2) }
 
     /// The input device's sample rate, needed before starting the virtual pedal.
     static func sampleRate(of device: AudioDevice) -> Double { device.sampleRate > 0 ? device.sampleRate : 48000 }
@@ -1529,9 +1575,10 @@ final class AudioRouter {
     }
 
     /// Copies an input channel pair into left and right with the app's input gain.
-    private static func copyStereo(_ a: UnsafePointer<Float>, _ b: UnsafePointer<Float>, _ gain: Float,
+    private static func copyStereo(_ a: UnsafePointer<Float>, _ b: UnsafePointer<Float>, _ gain: Float, _ rightTrim: Float,
                                    _ l: UnsafeMutablePointer<Float>, _ r: UnsafeMutablePointer<Float>, _ n: Int) {
-        for i in 0..<n { l[i] = a[i] * gain; r[i] = b[i] * gain }
+        let gr = gain * rightTrim
+        for i in 0..<n { l[i] = a[i] * gain; r[i] = b[i] * gr }
     }
 
     /// Runs a block of audio through the plug-ins and the virtual pedal in
@@ -1614,7 +1661,9 @@ final class AudioRouter {
                 AudioRouter.run(l, r, mono, n, before: before, processor: processor, after: after)
                 loop.recordProcessed(l, n)
             }
+            let finish = self.finish
             io.output = { l, r, n, host in
+                finish.process(l, r, n)
                 guardian.process(l, r, n, sampleRate: rate)
                 loop.play(l, r, n, host: host)
                 outLog.add(l, frames: n, hostTime: host)
@@ -1653,7 +1702,7 @@ final class AudioRouter {
                 if partner >= 0, let q = buffers[partner].mData?.assumingMemoryBound(to: Float.self) {
                     meter.note(q, n)
                     watch.note(q, n)
-                    AudioRouter.copyStereo(p, q, gain.pointee, l, r, n)
+                    AudioRouter.copyStereo(p, q, gain.pointee, gain[1], l, r, n)
                 } else {
                     AudioRouter.copy(p, gain.pointee, l, r, n)
                 }
@@ -1661,6 +1710,7 @@ final class AudioRouter {
                 noise.process(l, r, n)
                 AudioRouter.run(l, r, mono, n, before: before, processor: processor, after: after)
                 loop.recordProcessed(l, n)
+                finish.process(l, r, n)
                 guardian.process(l, r, n, sampleRate: duplexRate)
                 loop.play(l, r, n, host: host)
                 outMeter.note(l, n)
@@ -1708,7 +1758,7 @@ final class AudioRouter {
                 if partner >= 0, let q = buffers[partner].mData?.assumingMemoryBound(to: Float.self) {
                     watch.note(q, n)
                     meter.note(q, n)
-                    AudioRouter.copyStereo(p, q, gain.pointee, left, right, n)
+                    AudioRouter.copyStereo(p, q, gain.pointee, gain[1], left, right, n)
                 } else {
                     AudioRouter.copy(p, gain.pointee, left, right, n)
                 }
@@ -1719,8 +1769,10 @@ final class AudioRouter {
                 ring.write(left: left, right: right, frames: n)
                 loadMeter.note(start: began, frames: n, sampleRate: captureRate)
             }
+            let finish = self.finish
             monitor.source = { l, r, n, host in
                 ring.read(left: l, right: r, frames: n)
+                finish.process(l, r, n)
                 guardian.process(l, r, n, sampleRate: monitorRate)
                 loop.play(l, r, n, host: host)
                 outLog.add(l, frames: n, hostTime: host)
@@ -1769,8 +1821,10 @@ final class AudioRouter {
                 backRing.write(left: backL, right: backR, frames: n)
                 loadMeter.note(start: began, frames: n, sampleRate: backRate)
             }
+            let finish = self.finish
             monitor.source = { l, r, n, host in
                 backRing.read(left: l, right: r, frames: n)
+                finish.process(l, r, n)
                 guardian.process(l, r, n, sampleRate: monitorRate)
                 loop.play(l, r, n, host: host)
                 outLog.add(l, frames: n, hostTime: host)

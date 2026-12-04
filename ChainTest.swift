@@ -347,7 +347,7 @@ extension Studio {
     /// Rebuilds the chains from the current rack (after moveCell, clearCell…).
     func chainTestRebuild(rate: Double, params: [UUID: [AUParameterAddress: AUValue]] = [:], timeout: Double = 10, done: @escaping (Bool) -> Void) {
         var finished = false
-        buildChains(sourceRate: rate, afterRate: rate) { [self] in
+        buildChains(sourceRate: rate, afterRate: rate, monitoring: false) { [self] in
             guard !finished else { return }
             finished = true
             chainTestSetParams(params)

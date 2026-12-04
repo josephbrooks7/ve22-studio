@@ -1338,7 +1338,7 @@ struct FaceOutput: View {
             FaceHeader(title: "Output")
             HStack(alignment: .top, spacing: 10) {
                 LevelMeter(level: m.sourceLevel, label: "IN").frame(height: 140)
-                LevelMeter(level: m.returnLevel, label: "OUT").frame(height: 140)
+                OutPairMeter(m: m)
                 Spacer(minLength: 0)
                 VStack(spacing: 10) {
                     FaceGainKnob(m: m)
@@ -1727,5 +1727,28 @@ struct InputMonitorButton: View {
         .buttonStyle(.plain)
         .help(m.audioRunning ? "Input monitoring is on — \(m.audioStatus). Click to turn it off."
                              : "Input monitoring: click to hear your mic through the \(m.appMode == .software ? "virtual VE-22 and your plug-ins" : "VE-22").")
+    }
+}
+
+
+/// The output as a linked stereo pair (L and R move together, one bracket), with the mono-sum check.
+struct OutPairMeter: View {
+    @ObservedObject var m: Studio
+
+    var body: some View {
+        VStack(spacing: 4) {
+            HStack(spacing: 3) {
+                LevelMeter(level: m.outLeftLevel, label: "L").frame(height: 140)
+                LevelMeter(level: m.outRightLevel, label: "R").frame(height: 140)
+            }
+            Rectangle().fill(Color.secondary.opacity(0.5)).frame(width: 34, height: 1)
+            Button(action: { m.setMonoCheck(!m.monoCheck) }) {
+                Text(m.monoCheck ? "OUT · L+R" : "OUT").font(.caption2.bold())
+                    .foregroundColor(m.monoCheck ? .orange : .secondary)
+            }
+            .buttonStyle(.plain)
+            .help(m.monoCheck ? "Mono check is on: both ears get L+R, as a mono PA plays it. Click to go back to stereo."
+                              : "Output, left and right as a linked pair. Click for the mono check (L+R in both ears).")
+        }
     }
 }
