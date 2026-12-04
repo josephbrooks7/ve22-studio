@@ -1044,6 +1044,63 @@ final class FeedbackGuard {
     }
 }
 
+extension FeedbackGuard {
+    /// Runs a guard over a made-up signal; returns it and the last block's level.
+    private static func simulate(notch: Bool, seconds: Double, mic: Float, signal: (Int) -> Float) -> (FeedbackGuard, Float) {
+        let rate = 44100.0, n = 256
+        let g = FeedbackGuard()
+        g.notchMode = notch
+        let l = UnsafeMutablePointer<Float>.allocate(capacity: n), r = UnsafeMutablePointer<Float>.allocate(capacity: n)
+        defer { l.deallocate(); r.deallocate() }
+        var k = 0
+        var last: Float = 0
+        let total = Int(seconds * rate)
+        while k < total {
+            for i in 0..<n { let v = signal(k + i); l[i] = v; r[i] = v }
+            g.micLevel = mic
+            g.process(l, r, n, sampleRate: rate)
+            var sum: Float = 0
+            for i in 0..<n { sum += l[i] * l[i] }
+            last = (sum / Float(n)).squareRoot()
+            k += n
+        }
+        return (g, last)
+    }
+
+    private static func sine(_ hz: Float, _ k: Int, _ amp: Float = 0.8) -> Float {
+        let phase: Float = 2 * Float.pi * hz * Float(k) / 44100
+        return amp * sin(phase)
+    }
+
+    private static func report(_ name: String, _ ok: Bool, _ detail: String) {
+        let line: [String: Any] = ["check": name, "pass": ok, "detail": detail]
+        if let data = try? JSONSerialization.data(withJSONObject: line, options: [.sortedKeys]), let text = String(data: data, encoding: .utf8) { print(text) }
+    }
+
+    /// `--feedbacktest`: speaker mode notches ringing the mic hears, normal mode mutes it, and
+    /// tails or steady sounds with the mic quiet are left alone.
+    static func selfTest() {
+        let (a, aOut) = simulate(notch: true, seconds: 3, mic: 0.3) { sine(2100, $0) }
+        report("speaker mode: ringing heard by the mic is notched, not muted", a.notchCount >= 1 && !a.muted && aOut < 0.1,
+               String(format: "%d notch(es), first at %.0f Hz, muted %@, ringing now %.1f dB", a.notchCount, a.notchFrequencies[0], a.muted ? "yes" : "no", 20 * log10(max(aOut, 1e-9))))
+        let (b, _) = simulate(notch: false, seconds: 3, mic: 0.3) { sine(2100, $0) }
+        report("normal mode: ringing mutes the output", b.muted, "muted \(b.muted)")
+        // A long reverb tail on a held note: steady pitch fading 30 dB a second, the mic quiet.
+        let (c, _) = simulate(notch: true, seconds: 3, mic: 0.005) { k in
+            let fade: Float = pow(10, -1.5 * Float(k) / 44100)
+            return sine(440, k, 0.9 * fade)
+        }
+        report("a reverb tail isn't feedback", c.tripped == 0, "tripped \(c.tripped)")
+        // A steady sound with the mic quiet (a synth pad, a held delay repeat).
+        let (d, _) = simulate(notch: true, seconds: 3, mic: 0.005) { sine(2100, $0) }
+        report("steady sound with the mic quiet isn't feedback", d.tripped == 0, "tripped \(d.tripped)")
+        // Two ringing pitches, one after the other: two notches.
+        let (e, _) = simulate(notch: true, seconds: 5, mic: 0.3) { k in k < 88200 ? sine(2100, k) : sine(3300, k) }
+        report("a second ringing pitch gets its own notch", e.notchCount >= 2 && !e.muted,
+               String(format: "%d notches: %.0f Hz, %.0f Hz; muted %@", e.notchCount, e.notchFrequencies[0], e.notchFrequencies[1], e.muted ? "yes" : "no"))
+    }
+}
+
 /// Apple's voice processing — echo cancellation, noise reduction and automatic
 /// level — on the Mac's default input and output, in one AVAudioEngine. For
 /// talking with the built-in mic and speakers without feedback; it adds a little
@@ -1417,6 +1474,8 @@ final class AudioRouter {
     private(set) var loopTest: LoopTest?
     private(set) var feedback = FeedbackGuard()
     var feedbackProtection = true
+    /// Speaker mode: the feedback guard notches ringing pitches instead of muting.
+    var notchFeedback = false
     /// The app's own input gain, applied right after the mic (1 = 0 dB).
     private let gainBox = UnsafeMutablePointer<Float>.allocate(capacity: 1)
     var inputGain: Float {
@@ -1483,6 +1542,7 @@ final class AudioRouter {
         inputWatch = InputWatch()
         feedback = FeedbackGuard()
         feedback.enabled = feedbackProtection
+        feedback.notchMode = notchFeedback
         let loop = LoopTest(sampleRate: route.mode == .pedal ? route.monitor.sampleRate : AudioRouter.sampleRate(of: route.source))
         loopTest = loop
         let watch = inputWatch, guardian = feedback

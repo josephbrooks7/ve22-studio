@@ -83,6 +83,12 @@ Results are also uploaded to Supabase project `ihtmurlzfwlwzxrmwtqt`, table
   automatic level) and Voice (Apple voice processing). Low Latency Mode turns voice
   processing off and prefers 48 kHz. "Automatically adjust mic level" off = the app never
   changes levels (Input gain slider shows "Auto" while on).
+- Speaker mode (default on): built-in mic + built-in speakers → echo cancellation (voice processing,
+  no automatic level; needs them to be the Mac's defaults) and the feedback guard notches ringing pitches
+  (up to 8) instead of muting; a ringing output only counts while the mic hears it (tails don't).
+  Headphones/another output switch back to Performance within a second. `--feedbacktest` checks the guard.
+- Clipping with the built-in mic: Mac input level down (floor 35%), then the app's Input gain (to −12 dB);
+  never "turn down the gain knob" (that's only for interfaces).
 - Mic samples above 0 dBFS are logged in discovery-history.txt as "Bug: mic samples above 0 dBFS".
 
 ## Plug-in licenses and hardware

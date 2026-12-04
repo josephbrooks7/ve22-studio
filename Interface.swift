@@ -32,7 +32,7 @@ import UniformTypeIdentifiers
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { Studio.shared.runChainTest(parts: parts, names: names, quit: true) }
         }
         // One plug-in or chain per launch, with no window (scripts/plugin-sweep.py runs these).
-        if ["--plugintest-one", "--plugintest-chain", "--plugintest-list", "--hovertest"].contains(where: CommandLine.arguments.contains) {
+        if ["--plugintest-one", "--plugintest-chain", "--plugintest-list", "--hovertest", "--feedbacktest"].contains(where: CommandLine.arguments.contains) {
             NSApplication.shared.setActivationPolicy(.prohibited)
         }
         if CommandLine.arguments.contains("--plugintest-list") {
@@ -46,6 +46,10 @@ import UniformTypeIdentifiers
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { Studio.shared.runPluginSweep(maxPlugins: limit) }
         } else if CommandLine.arguments.contains("--plugintest") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { Studio.shared.runPluginTestOnly() }
+        }
+        // `VE22Studio --feedbacktest`: the feedback guard on made-up signals (silent, no audio devices).
+        if CommandLine.arguments.contains("--feedbacktest") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { FeedbackGuard.selfTest(); fflush(stdout); _exit(0) }
         }
         // `VE22Studio --hovertest`: draws the hover card of a few plug-ins (one that passed, a stereo
         // version, a UAD-2 one) to PNGs in the temporary folder, to check what the card shows.

@@ -719,6 +719,7 @@ final class Studio: ObservableObject {
     /// What the running audio does with the chain, 10 times a second (a timer, so it runs without a window too).
     func watchChain() {
         guard audioRunning else { return }
+        followSpeakerSetup()
         let slots = (router.before?.slots ?? []) + (router.after?.slots ?? [])
         var activity: [UUID: Float] = [:], notes: [UUID: String] = [:]
         for s in slots {
@@ -1184,7 +1185,61 @@ final class Studio: ObservableObject {
     /// Apple's voice processing runs: Voice mode, or echo cancellation in Performance.
     /// Never in Low Latency Mode or with the VE-22 pedal.
     var voiceProcessingActive: Bool {
-        !lowLatencyMode && audioMode != .pedal && (micMode == .voice || echoCancellation)
+        audioMode != .pedal && (speakerEchoCancellation || (!lowLatencyMode && (micMode == .voice || echoCancellation)))
+    }
+
+    // MARK: Speaker mode
+
+    /// Built-in mic with the built-in speakers: the app switches on echo cancellation (Apple's voice
+    /// processing, with what the app plays as its reference, keeping your level) and notches feedback
+    /// pitches instead of muting. Headphones or an interface: Performance, untouched.
+    @Published var speakerMode = UserDefaults.standard.object(forKey: "VE22SpeakerMode") as? Bool ?? true
+    func setSpeakerMode(_ on: Bool) {
+        speakerMode = on
+        UserDefaults.standard.set(on, forKey: "VE22SpeakerMode")
+        restartAudioIfRunning()
+    }
+
+    /// The built-in mic and the built-in speakers (not the headphone jack) are in use.
+    var speakerSetup: Bool {
+        guard let s = audioDevice(sourceUID), audioMode != .pedal else { return false }
+        return AudioDevices.isBuiltIn(s.id) && outputIsBuiltInSpeakers
+    }
+    var speakerModeActive: Bool { speakerMode && speakerSetup }
+    /// Voice processing runs on the Mac's default input and output, so speaker mode's echo
+    /// cancellation needs those to be the built-in mic and speakers too (the notches work regardless).
+    var speakerEchoCancellation: Bool {
+        guard speakerModeActive, let s = audioDevice(sourceUID), let o = audioDevice(monitorUID) else { return false }
+        return AudioDevices.defaultDevice(input: true) == s.id && AudioDevices.defaultDevice(input: false) == o.id
+    }
+
+    /// Once a second while monitoring: headphones plugged in or out, or another output chosen,
+    /// switches speaker mode on or off by itself.
+    private var speakerChecked = Date.distantPast
+    private var notchesSeen = 0
+    private var speakerSwitchTried: (voice: Bool, notch: Bool, at: Date)?
+    func followSpeakerSetup() {
+        guard audioRunning, Date().timeIntervalSince(speakerChecked) >= 1 else { return }
+        speakerChecked = Date()
+        let count = router.feedback.notchCount
+        if count > notchesSeen {
+            let hz = router.feedback.notchFrequencies[count - 1]
+            notice(String(format: "Feedback at %@ was notched out, so the sound carries on (speaker mode, %d notch%@ in use).",
+                          hz >= 1000 ? String(format: "%.1f kHz", hz / 1000) : String(format: "%.0f Hz", hz), count, count == 1 ? "" : "es"))
+        }
+        notchesSeen = count
+        guard !checking, !measuring, !selfTesting, deviceTest == .idle, !chainTesting else { return }
+        let wantVoice = voiceProcessingActive, wantNotch = speakerModeActive
+        guard wantVoice != (router.path == "voice") || wantNotch != router.feedback.notchMode else { return }
+        // One try per change: if voice processing can't start, don't restart the audio every second.
+        if let last = speakerSwitchTried, last.voice == wantVoice, last.notch == wantNotch, Date().timeIntervalSince(last.at) < 30 { return }
+        speakerSwitchTried = (wantVoice, wantNotch, Date())
+        record(wantNotch ? "Speaker mode on: built-in mic and speakers" : "Speaker mode off: headphones or another output")
+        stopAudio()
+        startAudio()
+        notice(wantNotch ? (wantVoice ? "Playing through the speakers: speaker mode is on — echo cancellation and feedback notches. Headphones still sound best."
+                                      : "Playing through the speakers: feedback notches are on. Make the built-in mic and speakers the Mac's defaults for echo cancellation too.")
+                         : "Headphones or another output: Performance mode — your mic untouched, lowest delay.")
     }
 
     func setMicMode(_ mode: MicMode) {
@@ -1208,6 +1263,7 @@ final class Studio: ObservableObject {
             return "Voice: echo cancellation, noise reduction and automatic level, so the built-in mic and speakers work together. It adds a little delay and reshapes your voice — not for singing through the effects. Uses the Mac's default input and output."
         }
         if echoCancellation { return "Performance with echo cancellation: removes the speakers from the mic, without changing your level. It adds a little delay — turn it off only with headphones." }
+        if speakerModeActive { return "Speaker mode: the built-in mic and speakers are in use, so echo cancellation (your level untouched) and feedback notches are on. It adds a little delay; plug in headphones and it switches back to Performance by itself." }
         if outputIsBuiltInSpeakers { return "Use headphones to hear yourself. The mic hears the built-in speakers and can feed back — or switch to Voice for talking." }
         return "Performance: your mic untouched — no echo cancellation, noise reduction or automatic level — with the lowest delay."
     }
@@ -2503,6 +2559,8 @@ final class Studio: ObservableObject {
                 }
                 router.inputGain = Float(pow(10, inputTrimDB / 20))
                 router.feedbackProtection = feedbackProtection
+                router.notchFeedback = speakerModeActive
+                notchesSeen = 0
                 feedbackMuted = false
                 try router.start(route)
                 audioRunning = true
@@ -2517,9 +2575,10 @@ final class Studio: ObservableObject {
                 UserDefaults.standard.set(sourceUID, forKey: "VE22AudioSource")
                 UserDefaults.standard.set(pedalUID, forKey: "VE22AudioPedal")
                 UserDefaults.standard.set(monitorUID, forKey: "VE22AudioMonitor")
-                if voiceProcessingActive { audioStatus += micMode == .voice ? " · Voice" : " · echo cancellation" }
+                if voiceProcessingActive { audioStatus += micMode == .voice ? " · Voice" : speakerModeActive ? " · speaker mode" : " · echo cancellation" }
+                else if speakerModeActive { audioStatus += " · feedback notches" }
                 if stereoActive { audioStatus += " · stereo" }
-                if !voiceProcessingActive && outputIsBuiltInSpeakers {
+                if !voiceProcessingActive && !speakerModeActive && outputIsBuiltInSpeakers {
                     notice("Use headphones to hear yourself. The built-in mic hears the speakers and can feed back — or switch the mic to Voice for talking.")
                 }
             } catch {
@@ -2649,6 +2708,19 @@ final class Studio: ObservableObject {
                 if AudioDevices.setInputVolume(id, wanted) {
                     lastVolumeChange = Date()
                     notice(String(format: "Your mic was clipping, so the Mac's input level went from %.0f%% to %.0f%%. If it still clips, turn down the gain on your mic or interface.", volume * 100, wanted * 100))
+                }
+            } else if autoGain && macLevelAvailable && Date().timeIntervalSince(lastVolumeChange) <= 8 {
+                // Just turned the Mac's level down: give it a moment before saying more.
+            } else if let source = audioDevice(sourceUID), AudioDevices.isBuiltIn(source.id) {
+                // The built-in mic has no gain knob: the Mac's level is the control, then the app's input gain.
+                let volume = AudioDevices.inputVolume(source.id) ?? 0
+                if autoGain && inputTrimDB > -12 {
+                    setInputTrim(max(-12, inputTrimDB - 3))
+                    notice(String(format: "Your mic is still clipping with the Mac's input level at its lowest (%.0f%%), so Input gain went to %+.0f dB. Sing a little further from the Mac for the cleanest sound.", volume * 100, inputTrimDB))
+                } else if autoGain {
+                    notice("Your mic is clipping even at the lowest levels. Sing a little further from the Mac — loud sounds this close can't be turned down any more.")
+                } else {
+                    notice("Your mic is clipping. Turn on \"Automatically adjust mic level\", lower Input gain, or sing a little further from the Mac.")
                 }
             } else if autoGain && !macLevelAvailable && Self.trimFor(peak: peak) < inputTrimDB - 1 {
                 let target = Self.trimFor(peak: peak)
@@ -2821,7 +2893,7 @@ final class Studio: ObservableObject {
     static let silentTests: Bool = {
         let args = CommandLine.arguments
         let testFlags = ["--selftest", "--checklist", "--chaintest", "--plugintest", "--plugintest-all", "--plugintest-one",
-                         "--plugintest-chain", "--plugintest-list", "--freezetest", "--hovertest"]
+                         "--plugintest-chain", "--plugintest-list", "--freezetest", "--hovertest", "--feedbacktest"]
         return testFlags.contains(where: args.contains) && !args.contains("--with-sound")
     }()
 
@@ -4587,7 +4659,7 @@ struct MonitorWarning: View {
                 }
                 .buttonStyle(.plain)
                 .help("The output was muted because the mic was hearing the speakers. Use headphones or switch the mic to Voice, then unmute.")
-            } else if m.micMode == .performance && m.outputIsBuiltInSpeakers {
+            } else if m.micMode == .performance && m.outputIsBuiltInSpeakers && !m.speakerModeActive {
                 Label("Use headphones to hear yourself", systemImage: "headphones")
                     .font(.caption).foregroundColor(.orange)
                     .help("The built-in mic hears the built-in speakers and can feed back. Plug in headphones, or switch the mic to Voice for talking.")
@@ -4609,6 +4681,7 @@ struct MicModeCard: View {
             }
             if m.micMode == .performance {
                 Toggle("Echo cancellation — turn off only with headphones", isOn: Binding(get: { m.echoCancellation }, set: { m.setEchoCancellation($0) }))
+                Toggle("Speaker mode — built-in mic and speakers: echo cancellation and feedback notches, automatically", isOn: Binding(get: { m.speakerMode }, set: { m.setSpeakerMode($0) }))
             }
             LowLatencyRow(m: m)
             Text(m.micModeAdvice).font(.caption)
