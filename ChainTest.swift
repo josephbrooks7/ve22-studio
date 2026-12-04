@@ -908,6 +908,9 @@ extension Studio {
         func finish() {
             if audioRunning { stopAudio() }
             PluginChain.Slot.testDelayMs = [:]
+            // The simulated delay isn't AUPeakLimiter's real one: don't keep it for its tile.
+            knownDelays[limiter.id] = nil
+            UserDefaults.standard.set(knownDelays, forKey: "VE22KnownDelays")
             lowLatencyMode = wasLowLatency
             UserDefaults.standard.set(wasLowLatency, forKey: "VE22LowLatency")
             LoopTest.startSilent = wasSilent

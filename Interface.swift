@@ -1162,11 +1162,7 @@ struct RackCell: View {
                 HStack {
                     Text(item.plugin.format.rawValue).font(.system(size: 9, weight: .heavy)).foregroundColor(.white.opacity(0.6))
                     SlotActivityDot(level: m.slotActivity[item.id], running: m.audioRunning)
-                    if let ms = m.slotDelays[item.id], ms >= 0.5 {
-                        Text(String(format: "+%.1f ms", ms)).font(.system(size: 9, weight: .bold).monospacedDigit())
-                            .foregroundColor(ms > 10 ? .orange : .white.opacity(0.6))
-                            .help("This plug-in delays your voice by \(String(format: "%.1f", ms)) ms (measured when it loaded). The app compensates automatically, so switching it on or off never jumps in time.")
-                    }
+                    SlotDelayLabel(ms: m.slotDelays[item.id] ?? m.knownDelays[item.plugin.id])
                     Spacer()
                     Button(action: { m.setBypass(item.id, !item.bypassed) }) {
                         Image(systemName: "power").font(.caption.bold()).foregroundColor(item.bypassed ? .gray : Theme.glow)
@@ -1407,5 +1403,26 @@ struct ChainCheckRow: View {
                 Text(check.detail).font(.caption2).foregroundColor(.secondary)
             }
         }
+    }
+}
+
+
+/// A plug-in's delay on its tile: "0 ms", "+1.5 ms", or orange over 10 ms (too late to sing along to).
+/// Before it has been measured (it is when monitoring starts): "delay: –".
+struct SlotDelayLabel: View {
+    let ms: Double?
+
+    private var text: String {
+        guard let ms = ms else { return "delay –" }
+        return ms < 0.05 ? "0 ms" : String(format: "+%.1f ms", ms)
+    }
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: 9, weight: .bold).monospacedDigit())
+            .foregroundColor((ms ?? 0) > 10 ? .orange : .white.opacity(0.6))
+            .help(ms == nil ? "How late this plug-in makes your voice. It's measured when monitoring starts."
+                  : (ms ?? 0) > 10 ? String(format: "This plug-in holds your voice back %.1f ms — too late to sing along to. While you monitor, Low Latency Mode bypasses it; it stays on in your chain for playback and mixing.", ms ?? 0)
+                  : String(format: "This plug-in delays your voice by %.1f ms (measured when it loaded). The app lines everything up around it.", ms ?? 0))
     }
 }

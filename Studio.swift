@@ -719,6 +719,9 @@ final class Studio: ObservableObject {
     @Published var slotActivity: [UUID: Float] = [:]
     /// Each plug-in's delay in ms (measured or reported, whichever is longer), for its tile.
     @Published var slotDelays: [UUID: Double] = [:]
+    /// The last delay measured for each plug-in (by plug-in id), kept between runs so the tile
+    /// shows it before monitoring starts.
+    @Published var knownDelays: [String: Double] = (UserDefaults.standard.dictionary(forKey: "VE22KnownDelays") as? [String: Double]) ?? [:]
     @Published var slotNotes: [UUID: String] = [:]
     @Published var chainLive = ""
     private var lastRenders: [UUID: Int] = [:]
@@ -750,7 +753,14 @@ final class Studio: ObservableObject {
         for c in [router.before, router.after].compactMap({ $0 }) {
             for s in c.slots { delays[s.item.id] = Double(s.delayFrames(sampleRate: c.sampleRate)) / c.sampleRate * 1000 }
         }
-        if delays != slotDelays { slotDelays = delays }
+        if delays != slotDelays {
+            slotDelays = delays
+            var known = knownDelays
+            for c in [router.before, router.after].compactMap({ $0 }) {
+                for s in c.slots { known[s.item.plugin.id] = Double(s.delayFrames(sampleRate: c.sampleRate)) / c.sampleRate * 1000 }
+            }
+            if known != knownDelays { knownDelays = known; UserDefaults.standard.set(known, forKey: "VE22KnownDelays") }
+        }
         let total = ((router.before?.latency ?? 0) + (router.after?.latency ?? 0)) * 1000
         var live = hostable.isEmpty ? "" : processing == 0 ? "Chain: not in audio path" : "Chain: \(processing) plug-in\(processing == 1 ? "" : "s") processing"
         if !live.isEmpty && total >= 0.5 { live += String(format: " · +%.1f ms delay, compensated", total) }
