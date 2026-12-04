@@ -1599,22 +1599,7 @@ struct PluginTopBar: View {
         }
     }
 
-    private var listen: some View {
-        Button(action: { m.toggleAudio() }) {
-            HStack(spacing: 6) {
-                // Logic-style input monitoring "I": orange when you can hear yourself.
-                Text("I").font(.system(size: 13, weight: .black))
-                    .frame(width: 20, height: 20)
-                    .background(RoundedRectangle(cornerRadius: 4).fill(m.audioRunning ? Color.orange : Color.white.opacity(0.2)))
-                Text(m.audioRunning ? "Monitoring" : "Input monitoring").font(.headline)
-            }
-                .padding(.horizontal, 12).padding(.vertical, 6)
-                .background(Capsule().fill(m.audioRunning ? Color.orange.opacity(0.35) : Theme.accent))
-                .foregroundColor(.white)
-        }
-        .buttonStyle(.plain)
-        .help(m.audioRunning ? m.audioStatus : "Play your mic through the \(m.appMode == .software ? "virtual VE-22" : "pedal")")
-    }
+    private var listen: some View { InputMonitorButton(m: m, size: 34) }
 
     private func box<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
         HStack(spacing: 10) { content() }
@@ -1667,5 +1652,27 @@ struct BadgeShape: Shape {
         p.addQuadCurve(to: CGPoint(x: r.minX + rr, y: r.minY), control: CGPoint(x: r.minX, y: r.minY))
         p.closeSubpath()
         return p
+    }
+}
+
+
+/// Input monitoring, Logic-style: a single "I" that's orange while you can
+/// hear yourself. Click to turn it on or off.
+struct InputMonitorButton: View {
+    @ObservedObject var m: Studio
+    var size: CGFloat = 28
+
+    var body: some View {
+        Button(action: { m.toggleAudio() }) {
+            Text("I").font(.system(size: size * 0.55, weight: .black))
+                .foregroundColor(m.audioRunning ? .black : .white)
+                .frame(width: size, height: size)
+                .background(RoundedRectangle(cornerRadius: size * 0.22).fill(m.audioRunning ? Color.orange : Color.white.opacity(0.18)))
+                .overlay(RoundedRectangle(cornerRadius: size * 0.22).stroke(Color.orange.opacity(m.audioRunning ? 0 : 0.7), lineWidth: 1.5))
+                .shadow(color: m.audioRunning ? Color.orange.opacity(0.6) : .clear, radius: 6)
+        }
+        .buttonStyle(.plain)
+        .help(m.audioRunning ? "Input monitoring is on — \(m.audioStatus). Click to turn it off."
+                             : "Input monitoring: click to hear your mic through the \(m.appMode == .software ? "virtual VE-22 and your plug-ins" : "VE-22").")
     }
 }

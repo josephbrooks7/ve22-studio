@@ -207,6 +207,7 @@ struct Header: View {
             }
             Text(Navigation.title(of: m.page)).font(.title2.bold())
             Spacer()
+            InputMonitorButton(m: m)
             Picker("Mode", selection: Binding(get: { m.appMode }, set: { m.setAppMode($0) })) {
                 ForEach(AppMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
             }
