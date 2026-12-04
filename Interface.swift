@@ -32,7 +32,7 @@ import UniformTypeIdentifiers
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { Studio.shared.runChainTest(parts: parts, names: names, quit: true) }
         }
         // One plug-in or chain per launch, with no window (scripts/plugin-sweep.py runs these).
-        if ["--plugintest-one", "--plugintest-chain", "--plugintest-list", "--hovertest", "--feedbacktest"].contains(where: CommandLine.arguments.contains) {
+        if ["--plugintest-one", "--plugintest-chain", "--plugintest-list", "--hovertest", "--feedbacktest", "--noisetest"].contains(where: CommandLine.arguments.contains) {
             NSApplication.shared.setActivationPolicy(.prohibited)
         }
         if CommandLine.arguments.contains("--plugintest-list") {
@@ -46,6 +46,10 @@ import UniformTypeIdentifiers
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { Studio.shared.runPluginSweep(maxPlugins: limit) }
         } else if CommandLine.arguments.contains("--plugintest") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { Studio.shared.runPluginTestOnly() }
+        }
+        // `VE22Studio --noisetest`: noise removal on fan noise and a voice, offline (also part of --selftest).
+        if CommandLine.arguments.contains("--noisetest") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { NoiseReducer.selfTest(); fflush(stdout); _exit(0) }
         }
         // `VE22Studio --feedbacktest`: the feedback guard on made-up signals (silent, no audio devices).
         if CommandLine.arguments.contains("--feedbacktest") {
@@ -72,6 +76,18 @@ import UniformTypeIdentifiers
                     let url = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("ve22-hover-\(n).png")
                     try? rep.representation(using: .png, properties: [:])?.write(to: url)
                     print("{\"plugin\": \"\(p.name)\", \"card\": \"\(url.path)\"}")
+                }
+                // The Play page's output panel (meters, mic gain and phones knobs).
+                let face = NSHostingView(rootView: FaceOutput(m: m).frame(width: 210, height: 230).background(Face.section))
+                face.frame = CGRect(x: 0, y: 0, width: 210, height: 230)
+                let w = NSWindow(contentRect: face.frame, styleMask: .borderless, backing: .buffered, defer: false)
+                w.contentView = face
+                face.layoutSubtreeIfNeeded()
+                if let rep = face.bitmapImageRepForCachingDisplay(in: face.bounds) {
+                    face.cacheDisplay(in: face.bounds, to: rep)
+                    let url = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("ve22-face-output.png")
+                    try? rep.representation(using: .png, properties: [:])?.write(to: url)
+                    print("{\"face\": \"\(url.path)\"}")
                 }
                 fflush(stdout)
                 _exit(0)
@@ -352,6 +368,7 @@ struct Header: View {
                 DeviceMenu(m: m)
             }
             MicModeSwitch(m: m, width: 160)
+            NoiseQuickToggle(m: m)
             Picker("Mode", selection: Binding(get: { m.appMode }, set: { m.setAppMode($0) })) {
                 ForEach(AppMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
             }

@@ -87,6 +87,13 @@ Results are also uploaded to Supabase project `ihtmurlzfwlwzxrmwtqt`, table
   no automatic level; needs them to be the Mac's defaults) and the feedback guard notches ringing pitches
   (up to 8) instead of muting; a ringing output only counts while the mic hears it (tails don't).
   Headphones/another output switch back to Performance within a second. `--feedbacktest` checks the guard.
+- Noise removal (NoiseSuppression.swift): right after the mic and input gain, before the chain.
+  384-sample frames, 75% overlap (8.7 ms at 44.1 kHz), Wiener gain with over-subtraction, smoothed
+  over frequency and time; Off/Low (≈9 dB)/Medium (≈15)/High (≈25 + gate between phrases)/Auto (from
+  the noise floor); low cut 40–150 Hz. "Learn noise" keeps a 2 s profile per input device in
+  `noise.json`; settings are saved per input device and with presets (VE22ChainFile.noise).
+  `--noisetest` (also at the start of `--selftest`) runs fan noise + a voice through each level;
+  `--selftest 6 --noise Medium` turns it on live for that run.
 - Clipping with the built-in mic: Mac input level down (floor 35%), then the app's Input gain (to −12 dB);
   never "turn down the gain knob" (that's only for interfaces).
 - Mic samples above 0 dBFS are logged in discovery-history.txt as "Bug: mic samples above 0 dBFS".

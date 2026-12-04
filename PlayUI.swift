@@ -1286,6 +1286,49 @@ struct FaceScreen: View {
     }
 }
 
+/// The mic's input gain as a knob, beside PHONES: drag up or down (−24 to +12 dB), double-click
+/// for 0 dB. Turning it takes over from the automatic mic level; "Auto" hands it back.
+struct FaceGainKnob: View {
+    @ObservedObject var m: Studio
+    @State private var dragStart: Double?
+
+    private static let range = -24.0...12.0
+    private var position: Double { (m.inputTrimDB - Self.range.lowerBound) / (Self.range.upperBound - Self.range.lowerBound) }
+
+    var body: some View {
+        VStack(spacing: 2) {
+            FaceKnobCap(value: position)
+                .frame(width: 46, height: 46)
+                .opacity(m.autoGain ? 0.6 : 1)
+                .contentShape(Circle())
+                .gesture(DragGesture(minimumDistance: 1)
+                    .onChanged { g in
+                        if dragStart == nil {
+                            dragStart = m.inputTrimDB
+                            if m.autoGain { m.setProtection(gain: false) }
+                        }
+                        // 150 points of travel covers the whole range.
+                        let db = (dragStart ?? 0) - Double(g.translation.height) * 36 / 150
+                        m.setInputTrim((min(Self.range.upperBound, max(Self.range.lowerBound, db)) * 2).rounded() / 2)
+                    }
+                    .onEnded { _ in dragStart = nil })
+                .onTapGesture(count: 2) {
+                    if m.autoGain { m.setProtection(gain: false) }
+                    m.setInputTrim(0)
+                }
+                .help("Mic gain: drag up or down, double-click for 0 dB. Turning it switches off the automatic mic level.")
+            Text("mic gain").font(.system(size: 11, weight: .semibold)).foregroundColor(Face.ink)
+            Button(action: { m.setProtection(gain: !m.autoGain) }) {
+                Text(m.autoGain ? "Auto" : String(format: "%+.1f dB", m.inputTrimDB))
+                    .font(.system(size: 10, weight: .bold).monospacedDigit())
+                    .foregroundColor(m.autoGain ? Theme.glow : Face.dim)
+            }
+            .buttonStyle(.plain)
+            .help(m.autoGain ? "The app sets the mic level for you. Click to set it yourself." : "Click to let the app set the mic level automatically.")
+        }
+    }
+}
+
 /// Meters and the PHONES knob.
 struct FaceOutput: View {
     @ObservedObject var m: Studio
@@ -1297,16 +1340,18 @@ struct FaceOutput: View {
                 LevelMeter(level: m.sourceLevel, label: "IN").frame(height: 140)
                 LevelMeter(level: m.returnLevel, label: "OUT").frame(height: 140)
                 Spacer(minLength: 0)
-                VStack(spacing: 4) {
-                    ZStack {
-                        FaceKnobCap(value: Double(m.device.phones) / 100)
-                        KnobHotspot(m: m, knob: .phones, outlined: false)
+                VStack(spacing: 10) {
+                    FaceGainKnob(m: m)
+                    VStack(spacing: 2) {
+                        ZStack {
+                            FaceKnobCap(value: Double(m.device.phones) / 100)
+                            KnobHotspot(m: m, knob: .phones, outlined: false)
+                        }
+                        .frame(width: 46, height: 46)
+                        Text("phones").font(.system(size: 11, weight: .semibold)).foregroundColor(Face.ink)
+                        Text("\(m.device.phones)").font(.system(size: 10, weight: .bold).monospacedDigit()).foregroundColor(Face.dim)
                     }
-                    .frame(width: 54, height: 54)
-                    Text("phones").font(.system(size: 12, weight: .semibold)).foregroundColor(Face.ink)
-                    Text("\(m.device.phones)").font(.system(size: 10, weight: .bold).monospacedDigit()).foregroundColor(Face.dim)
                 }
-                .padding(.top, 30)
             }
             Spacer(minLength: 0)
         }
@@ -1605,6 +1650,7 @@ struct PluginTopBar: View {
             InputMonitorButton(m: m, size: 34)
             DeviceMenu(m: m)
             MicModeSwitch(m: m, width: 150)
+            NoiseQuickToggle(m: m)
         }
     }
 

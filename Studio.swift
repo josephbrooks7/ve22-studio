@@ -314,7 +314,7 @@ final class Studio: ObservableObject {
     @Published var running = false
     @Published var checks = 0
     @Published var replies = 0
-    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.24"
+    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.25"
     let updateURL = "https://github.com/josephbrooks7/ve22-studio/releases/latest/download/manifest.json"
     @Published var updateStatus = "No release feed configured"
     private var connectionMonitor: AnyCancellable?
@@ -707,6 +707,14 @@ final class Studio: ObservableObject {
     /// Audio reaching each chain slot since the last look (input peak; 0: no render), why a slot
     /// isn't processing (a bypass the app made, a load or render failure), and the chain's state
     /// for the status bar ("Chain: 2 plug-ins processing" / "Chain: not in audio path").
+    /// Noise removal for the current input (saved per input device and with presets).
+    @Published var noise = NoiseSettings()
+    @Published var noiseStats = NoiseStats()
+    /// Seconds left while learning the room noise (nil: not learning).
+    @Published var noiseLearnCountdown: Int?
+    @Published var noiseStatus = ""
+    var noiseStore = NoiseStore.load()
+    var noiseInputUID = ""
     @Published var slotActivity: [UUID: Float] = [:]
     @Published var slotNotes: [UUID: String] = [:]
     @Published var chainLive = ""
@@ -720,6 +728,7 @@ final class Studio: ObservableObject {
     func watchChain() {
         guard audioRunning else { return }
         followSpeakerSetup()
+        if let n = router.noise, noise.level != .off || noise.lowCut { noiseStats = n.left.stats }
         let slots = (router.before?.slots ?? []) + (router.after?.slots ?? [])
         var activity: [UUID: Float] = [:], notes: [UUID: String] = [:]
         for s in slots {
@@ -827,6 +836,15 @@ final class Studio: ObservableObject {
         if CommandLine.arguments.contains("--voice") { micMode = .voice }
         if CommandLine.arguments.contains("--performance") { micMode = .performance }
         refreshDevices()
+        // Noise removal, offline first (fan noise and a voice through each level).
+        NoiseReducer.selfTest()
+        // `--noise Low|Medium|High|Auto`: noise removal on for this run only (not saved).
+        if let i = CommandLine.arguments.firstIndex(of: "--noise"), i + 1 < CommandLine.arguments.count,
+           let level = NoiseLevel(rawValue: CommandLine.arguments[i + 1]) {
+            refreshDevices()
+            noise.level = level
+            router.setNoise(noise)
+        }
         print("VE22 Studio \(installedVersion) self-test: \(Int(seconds)) s, mic \(audioDevice(sourceUID)?.name ?? "none") → \(audioDevice(monitorUID)?.name ?? "none"), permission \(microphoneStatus)")
         fflush(stdout)
         // Start chime, then listen once it has died away; done chime when listening stops.
@@ -844,6 +862,15 @@ final class Studio: ObservableObject {
             report["device"] = audioDevice(sourceUID)?.name ?? ""
             report["output"] = audioDevice(monitorUID)?.name ?? ""
             report["silent"] = Self.silentTests
+            if let n = router.noise {
+                let s = n.left.stats
+                report["noiseLevel"] = noise.level.rawValue
+                report["noiseRemovedDB"] = s.removedDB
+                report["noiseFloorBeforeDB"] = s.floorBeforeDB
+                report["noiseFloorAfterDB"] = s.floorAfterDB
+                report["noiseCPU"] = s.cpu
+                report["noiseDelayMs"] = Double(n.latencyFrames) / n.left.sampleRate * 1000
+            }
             report["outputPeakSentDB"] = router.loopTest.map { Double(20 * log10(max($0.sentPeak, 1e-12))) } ?? -240
             if let id = audioDevice(sourceUID)?.id {
                 report["inputVolume"] = AudioDevices.inputVolume(id).map { Double($0) } ?? -1
@@ -1157,6 +1184,7 @@ final class Studio: ObservableObject {
     /// (PluginLicenses.channelReason); plug-ins already in the chain switch to the version that fits.
     func syncInputChannels() {
         PluginLicenses.monoInput = !stereoActive
+        loadNoiseForInput()
         PluginLicenses.noteLibrary(plugins)
         fitChainVersions()
     }
@@ -2106,6 +2134,7 @@ final class Studio: ObservableObject {
         captureChainStates()
         var file = VE22ChainFile(name: device.memories[slot]?.name ?? slot, items: chain)
         file.layout = chainLayout
+        file.noise = noise
         presetChains[slot] = file
         chainSlot = slot
         try? JSONEncoder().encode(presetChains).write(to: folder.appendingPathComponent("preset-chains.json"), options: .atomic)
@@ -2121,6 +2150,7 @@ final class Studio: ObservableObject {
         chainLayout = file.layout ?? []
         fixLayout()
         chainStatus = "Loaded the chain saved with \(file.name)."
+        if let s = file.noise { setNoise(s) }
         chainChanged()
     }
 
@@ -2567,6 +2597,8 @@ final class Studio: ObservableObject {
                 router.inputGain = Float(pow(10, inputTrimDB / 20))
                 router.feedbackProtection = feedbackProtection
                 router.notchFeedback = speakerModeActive
+                router.noiseSettings = noise
+                router.noiseProfile = noiseStore.profiles[sourceUID]
                 notchesSeen = 0
                 feedbackMuted = false
                 try router.start(route)
@@ -2900,7 +2932,7 @@ final class Studio: ObservableObject {
     static let silentTests: Bool = {
         let args = CommandLine.arguments
         let testFlags = ["--selftest", "--checklist", "--chaintest", "--plugintest", "--plugintest-all", "--plugintest-one",
-                         "--plugintest-chain", "--plugintest-list", "--freezetest", "--hovertest", "--feedbacktest"]
+                         "--plugintest-chain", "--plugintest-list", "--freezetest", "--hovertest", "--feedbacktest", "--noisetest"]
         return testFlags.contains(where: args.contains) && !args.contains("--with-sound")
     }()
 
@@ -4138,7 +4170,10 @@ struct AudioView: View {
                 .font(.callout).foregroundColor(.secondary)
             MicPermissionRow(m: m)
             routing.card()
-            MicModeCard(m: m).card()
+            VStack(alignment: .leading, spacing: 22) {
+                MicModeCard(m: m).card()
+                NoiseCard(m: m).card()
+            }
             DeviceTestCard(m: m).card()
             LatencyCard(m: m).card()
             LicenseStatusRow(m: m)
@@ -4841,5 +4876,177 @@ struct LicenseStatusRow: View {
             Button("Check again") { m.checkLicenses() }.buttonStyle(.link)
         }
         .font(.caption).foregroundColor(.secondary)
+    }
+}
+
+
+// MARK: - Noise removal
+
+extension Studio {
+    /// The input changed (or the app started): its own noise settings and profile.
+    func loadNoiseForInput() {
+        guard sourceUID != noiseInputUID else { return }
+        noiseInputUID = sourceUID
+        noise = noiseStore.settings[sourceUID] ?? NoiseSettings()
+        router.setNoise(noise)
+        router.useNoiseProfile(noiseStore.profiles[sourceUID])
+    }
+
+    func setNoise(_ s: NoiseSettings) {
+        var s = s
+        if s.level != .off { s.lastOn = s.level }
+        noise = s
+        noiseStore.settings[sourceUID] = s
+        noiseStore.save()
+        router.setNoise(s)
+        if s.level == .off && !s.lowCut { noiseStats = NoiseStats() }
+    }
+
+    /// The quick toggle next to the "I": off, or back to the last level used.
+    func toggleNoise() {
+        var s = noise
+        s.level = s.level == .off ? s.lastOn : .off
+        setNoise(s)
+    }
+
+    var noiseProfile: NoiseProfile? { noiseStore.profiles[sourceUID] }
+
+    /// Records 2 s of room noise while you stay quiet (chime, countdown, chime) and keeps it for this input.
+    func learnNoise() {
+        guard noiseLearnCountdown == nil else { return }
+        let startedHere = !audioRunning
+        if startedHere { startAudio() }
+        noiseLearnCountdown = 3
+        noiseStatus = "Stay quiet…"
+        let began = Date()
+        func finish(_ text: String) {
+            noiseLearnCountdown = nil
+            noiseStatus = text
+            chime(Self.doneChime)
+            if startedHere && audioRunning { stopAudio() }
+        }
+        func waitForAudio() {
+            if audioRunning, let n = router.noise {
+                chime(Self.startChime) { [self] in learn(n) }
+            } else if Date().timeIntervalSince(began) > 6 {
+                noiseLearnCountdown = nil
+                noiseStatus = "Couldn't start the mic: \(audioStatus)"
+            } else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { waitForAudio() }
+            }
+        }
+        func learn(_ n: NoiseChannels) {
+            n.left.learn(seconds: 2)
+            let learnBegan = Date()
+            func poll() {
+                let left = 2 - Date().timeIntervalSince(learnBegan)
+                noiseLearnCountdown = max(1, Int(left.rounded(.up)))
+                if let p = n.left.takeLearned() {
+                    noiseStore.profiles[sourceUID] = p
+                    noiseStore.save()
+                    router.useNoiseProfile(p)
+                    if noise.level == .off { var s = noise; s.level = s.lastOn; setNoise(s) }
+                    record(String(format: "Noise removal: learned the room noise for %@ (%.0f dBFS)", audioDevice(sourceUID)?.name ?? "the mic", p.floorDB))
+                    finish(String(format: "Learned the room noise (%.0f dBFS). Noise removal is on: %@.", p.floorDB, noise.level.rawValue))
+                } else if left < -2 {
+                    finish("Couldn't learn the noise — is the mic on?")
+                } else {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { poll() }
+                }
+            }
+            poll()
+        }
+        waitForAudio()
+    }
+}
+
+/// Noise removal on the Audio page: level, low cut, learning the room noise and what it's doing.
+struct NoiseCard: View {
+    @ObservedObject var m: Studio
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Background noise").font(.headline)
+                Spacer()
+                Picker("Noise removal", selection: Binding(get: { m.noise.level }, set: { var s = m.noise; s.level = $0; m.setNoise(s) })) {
+                    ForEach(NoiseLevel.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }
+                .pickerStyle(.segmented).labelsHidden().frame(width: 300)
+            }
+            Text("Takes away steady noise like a computer fan, right after the mic and before the effects. Low is gentle (about 9 dB, best for singing); Medium about 15 dB; High about 25 dB and quiets the gaps between phrases; Auto picks from how noisy the room is. Adds 8–9 ms.")
+                .font(.caption).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
+            NoiseLowCutRow(m: m)
+            NoiseLearnRow(m: m)
+            NoiseMeterRow(m: m)
+        }
+    }
+}
+
+struct NoiseLowCutRow: View {
+    @ObservedObject var m: Studio
+
+    var body: some View {
+        HStack {
+            Toggle("Low cut", isOn: Binding(get: { m.noise.lowCut }, set: { var s = m.noise; s.lowCut = $0; m.setNoise(s) }))
+            Slider(value: Binding(get: { m.noise.lowCutHz }, set: { var s = m.noise; s.lowCutHz = $0.rounded(); m.setNoise(s) }), in: 40...150)
+                .frame(width: 200).disabled(!m.noise.lowCut)
+            Text("\(Int(m.noise.lowCutHz)) Hz").monospacedDigit().frame(width: 60, alignment: .leading)
+        }
+        .help("Removes rumble below this frequency (desk bumps, traffic, the low part of fan noise). 80 Hz suits most voices.")
+    }
+}
+
+struct NoiseLearnRow: View {
+    @ObservedObject var m: Studio
+
+    private var profileText: String {
+        guard let p = m.noiseProfile else { return "No noise learned for this mic yet — it follows the quietest moments instead." }
+        return String(format: "Learned %@: room noise %.0f dBFS.", RelativeDateTimeFormatter().localizedString(for: p.learned, relativeTo: Date()), p.floorDB)
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Button(m.noiseLearnCountdown.map { "Stay quiet… \($0)" } ?? "Learn noise") { m.learnNoise() }
+                .disabled(m.noiseLearnCountdown != nil)
+                .help("Records 2 seconds of the room while you stay quiet, and keeps it for this mic. Best for a steady fan or hum.")
+            Text(m.noiseStatus.isEmpty ? profileText : m.noiseStatus).font(.caption).foregroundColor(.secondary)
+            if m.noiseStats.profileOutOfDate {
+                Button("Room changed — learn again") { m.learnNoise() }.foregroundColor(.orange)
+            }
+        }
+    }
+}
+
+struct NoiseMeterRow: View {
+    @ObservedObject var m: Studio
+
+    var body: some View {
+        Group {
+            if m.audioRunning && m.noise.level != .off {
+                let s = m.noiseStats
+                Text(String(format: "Removing %.0f dB · noise floor %.0f → %.0f dBFS · CPU %.1f%%%@", s.removedDB, s.floorBeforeDB, s.floorAfterDB, s.cpu * 100,
+                            m.noise.level == .auto ? " · Auto chose \(s.autoLevel.rawValue)" : ""))
+                    .font(.caption.monospacedDigit()).foregroundColor(.green)
+            }
+        }
+    }
+}
+
+/// Next to the "I": noise removal on or off, with how much it takes away.
+struct NoiseQuickToggle: View {
+    @ObservedObject var m: Studio
+
+    var body: some View {
+        Button(action: { m.toggleNoise() }) {
+            HStack(spacing: 4) {
+                Image(systemName: m.noise.level == .off ? "waveform" : "waveform.path.badge.minus")
+                Text(m.noise.level == .off ? "Noise off" : m.audioRunning ? String(format: "−%.0f dB", m.noiseStats.removedDB) : m.noise.level.rawValue)
+                    .font(.caption.bold().monospacedDigit())
+            }
+            .foregroundColor(m.noise.level == .off ? .secondary : .green)
+        }
+        .buttonStyle(.plain)
+        .help(m.noise.level == .off ? "Noise removal is off. Click to turn it on (\(m.noise.lastOn.rawValue))." : "Noise removal: \(m.noise.level.rawValue). Click to turn it off. Settings on the Audio page.")
     }
 }

@@ -49,6 +49,8 @@ struct VE22ChainFile: Codable {
     var items: [VE22ChainItem]
     /// The rack layout (slots and where the VE-22 sits), when saved by the app.
     var layout: [String]?
+    /// Noise removal saved with a preset.
+    var noise: NoiseSettings?
 }
 
 enum VST3Scanner {
@@ -140,4 +142,33 @@ enum VST3Scanner {
         chars = []
         return try? JSONSerialization.jsonObject(with: Data(out.utf8))
     }
+}
+
+// Noise removal settings (NoiseSuppression.swift does the processing); here so presets can save them.
+
+/// How much noise to take away.
+enum NoiseLevel: String, Codable, CaseIterable {
+    case off = "Off", low = "Low", medium = "Medium", high = "High", auto = "Auto"
+
+    /// The most the reduction turns any frequency down, in dB.
+    var reductionDB: Float {
+        switch self {
+        case .off: return 0
+        case .low: return 9
+        case .medium: return 15
+        case .high, .auto: return 25
+        }
+    }
+
+    /// Auto: the level for a measured noise floor (dBFS).
+    static func forFloor(_ db: Double) -> NoiseLevel { db < -66 ? .low : db < -50 ? .medium : .high }
+}
+
+/// Saved per input device and per preset.
+struct NoiseSettings: Codable, Equatable {
+    var level: NoiseLevel = .off
+    var lowCut = false
+    var lowCutHz: Double = 80
+    /// The level the quick toggle next to the "I" turns back on.
+    var lastOn: NoiseLevel = .low
 }

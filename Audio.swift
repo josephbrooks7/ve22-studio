@@ -1476,6 +1476,27 @@ final class AudioRouter {
     var feedbackProtection = true
     /// Speaker mode: the feedback guard notches ringing pitches instead of muting.
     var notchFeedback = false
+    /// Noise removal for the next start, and the running one (right after the mic and input gain).
+    var noiseSettings = NoiseSettings()
+    var noiseProfile: NoiseProfile?
+    private(set) var noise: NoiseChannels?
+
+    /// Changes the noise removal while audio runs (its delay shows in the delay report).
+    func setNoise(_ s: NoiseSettings) {
+        noiseSettings = s
+        noise?.apply(s)
+    }
+
+    func useNoiseProfile(_ p: NoiseProfile?) {
+        noiseProfile = p
+        noise?.use(p)
+    }
+
+    private func startNoise(_ n: NoiseChannels) {
+        noise = n
+        n.apply(noiseSettings)
+        n.use(noiseProfile)
+    }
     /// The app's own input gain, applied right after the mic (1 = 0 dB).
     private let gainBox = UnsafeMutablePointer<Float>.allocate(capacity: 1)
     var inputGain: Float {
@@ -1545,6 +1566,8 @@ final class AudioRouter {
         feedback.notchMode = notchFeedback
         let loop = LoopTest(sampleRate: route.mode == .pedal ? route.monitor.sampleRate : AudioRouter.sampleRate(of: route.source))
         loopTest = loop
+        // Noise removal at the input's rate (voice processing's own rate in Voice mode, set below).
+        var noise = NoiseChannels(sampleRate: AudioRouter.sampleRate(of: route.source), stereo: route.stereo && route.mode != .pedal)
         let watch = inputWatch, guardian = feedback
         let gain = gainBox
         var h = AudioHealth()
@@ -1570,6 +1593,8 @@ final class AudioRouter {
             // goes out through the same engine, so the echo canceller knows what to remove.
             let io = try VoiceIO(automaticLevel: route.voiceAutoLevel)
             let rate = io.sampleRate
+            noise = NoiseChannels(sampleRate: rate, stereo: false)
+            startNoise(noise)
             let loadMeter = load
             let outMeter = returnMeter
             let inLog = EnvelopeLog(sampleRate: rate)
@@ -1585,6 +1610,7 @@ final class AudioRouter {
                 loop.record(p, n, host: host)
                 AudioRouter.copy(p, gain.pointee, l, r, n)
                 loop.inject(l, r, n, host: host)
+                noise.process(l, r, n)
                 AudioRouter.run(l, r, mono, n, before: before, processor: processor, after: after)
                 loop.recordProcessed(l, n)
             }
@@ -1609,6 +1635,8 @@ final class AudioRouter {
         if route.mode != .pedal && route.source.id == route.monitor.id {
             // Same interface in and out: one callback, no buffer in between.
             let io = try DuplexIO(device: route.source)
+            noise = NoiseChannels(sampleRate: io.sampleRate, stereo: route.stereo)
+            startNoise(noise)
             io.pair = route.monitorPair
             let channel = min(route.sourceChannel, io.inputChannels - 1)
             let partner = route.stereo && channel + 1 < io.inputChannels ? channel + 1 : -1
@@ -1630,6 +1658,7 @@ final class AudioRouter {
                     AudioRouter.copy(p, gain.pointee, l, r, n)
                 }
                 loop.inject(l, r, n, host: host)
+                noise.process(l, r, n)
                 AudioRouter.run(l, r, mono, n, before: before, processor: processor, after: after)
                 loop.recordProcessed(l, n)
                 guardian.process(l, r, n, sampleRate: duplexRate)
@@ -1648,6 +1677,8 @@ final class AudioRouter {
         }
 
         let capture = try AudioCapture(device: route.source)
+        noise = NoiseChannels(sampleRate: capture.sampleRate, stereo: route.stereo && route.mode != .pedal)
+        startNoise(noise)
         let monitor = try AudioPlayback(device: route.monitor)
         monitor.pair = route.monitorPair
         inputSampleRate = capture.sampleRate
@@ -1682,6 +1713,7 @@ final class AudioRouter {
                     AudioRouter.copy(p, gain.pointee, left, right, n)
                 }
                 loop.inject(left, right, n, host: host)
+                noise.process(left, right, n)
                 AudioRouter.run(left, right, mono, n, before: before, processor: processor, after: after)
                 loop.recordProcessed(left, n)
                 ring.write(left: left, right: right, frames: n)
@@ -1718,6 +1750,7 @@ final class AudioRouter {
                 loop.record(p, n, host: host)
                 meter.note(p, n)
                 AudioRouter.copy(p, gain.pointee, left, right, n)
+                noise.process(left, right, n)
                 AudioRouter.run(left, right, mono, n, before: before, processor: nil, after: nil)
                 sendRing.write(left: left, right: right, frames: n)
                 loadMeter.note(start: began, frames: n, sampleRate: captureRate)
@@ -1774,7 +1807,7 @@ final class AudioRouter {
         for p in scratch { p.deallocate() }
         scratch = []
         running = false
-        before = nil; after = nil; path = ""
+        before = nil; after = nil; path = ""; noise = nil
     }
 
     /// What the running audio uses: its path ("voice", "duplex", "ring", "pedal") and plug-in chains.
@@ -1812,6 +1845,11 @@ final class AudioRouter {
     /// Current state, with the buffered delay averaged since the last call.
     func currentHealth() -> AudioHealth {
         var h = health
+        if let noise = noise, noise.latencyFrames > 0 {
+            let seconds = Double(noise.latencyFrames) / noise.left.sampleRate
+            h.plugins += seconds
+            h.pluginDelays.append((name: "Noise removal", seconds: seconds))
+        }
         var buffering = 0.0
         for ring in rings {
             let s = ring.takeStats()
