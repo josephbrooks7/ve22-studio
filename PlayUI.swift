@@ -1601,9 +1601,15 @@ struct PluginTopBar: View {
 
     private var listen: some View {
         Button(action: { m.toggleAudio() }) {
-            Label(m.audioRunning ? "Monitoring on" : "Input monitoring", systemImage: m.audioRunning ? "ear.fill" : "ear")
-                .font(.headline).padding(.horizontal, 14).padding(.vertical, 7)
-                .background(Capsule().fill(m.audioRunning ? Color.green.opacity(0.85) : Theme.accent))
+            HStack(spacing: 6) {
+                // Logic-style input monitoring "I": orange when you can hear yourself.
+                Text("I").font(.system(size: 13, weight: .black))
+                    .frame(width: 20, height: 20)
+                    .background(RoundedRectangle(cornerRadius: 4).fill(m.audioRunning ? Color.orange : Color.white.opacity(0.2)))
+                Text(m.audioRunning ? "Monitoring" : "Input monitoring").font(.headline)
+            }
+                .padding(.horizontal, 12).padding(.vertical, 6)
+                .background(Capsule().fill(m.audioRunning ? Color.orange.opacity(0.35) : Theme.accent))
                 .foregroundColor(.white)
         }
         .buttonStyle(.plain)
