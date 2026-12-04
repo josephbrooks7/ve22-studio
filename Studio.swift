@@ -1373,8 +1373,8 @@ final class Studio: ObservableObject {
         checkReadings = []
         checkStarted = Date()
         checkUnderrunsAtStart = router.currentHealth().underruns
-        audioCheck = "Listening… sing or talk into the mic. This stops by itself once the delay is measured."
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [self] in checkStep() }
+        audioCheck = "Listening… talk, sing or clap into the mic. Finishing by itself in 6 s."
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [self] in checkStep() }
     }
 
     private func checkStep() {
@@ -1386,12 +1386,17 @@ final class Studio: ObservableObject {
         }
         findDelayFromSound()
         let elapsed = Date().timeIntervalSince(checkStarted)
-        let recent = checkReadings.suffix(3)
-        let steady = recent.count == 3 && (recent.max()! - recent.min()!) < 0.003
-        if (steady && elapsed > 4) || elapsed > 15 {
+        let recent = checkReadings.suffix(2)
+        let steady = recent.count == 2 && (recent.max()! - recent.min()!) < 0.004
+        // Done as soon as two readings agree, and never longer than 6 seconds:
+        // the delay estimate and the dropout count don't need your voice at all.
+        if (steady && elapsed > 2) || elapsed >= 6 {
             finishCheck(note: nil)
         } else {
-            if elapsed > 6 && checkReadings.isEmpty { audioCheck = "Listening… make some sound into the mic (talk, sing or clap)." }
+            let left = max(1, Int((6 - elapsed).rounded(.up)))
+            audioCheck = checkReadings.isEmpty
+                ? "Listening… talk, sing or clap into the mic. Finishing by itself in \(left) s."
+                : "Got a reading — confirming… finishing by itself in \(left) s."
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [self] in checkStep() }
         }
     }
