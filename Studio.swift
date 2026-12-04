@@ -288,7 +288,7 @@ final class Studio: ObservableObject {
     @Published var running = false
     @Published var checks = 0
     @Published var replies = 0
-    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.13"
+    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.14"
     let updateURL = "https://github.com/josephbrooks7/ve22-studio/releases/latest/download/manifest.json"
     @Published var updateStatus = "No release feed configured"
     private var connectionMonitor: AnyCancellable?
@@ -739,6 +739,29 @@ final class Studio: ObservableObject {
         return path.hasPrefix("/Volumes/") || path.contains("AppTranslocation")
     }
 
+    private var micProbe: AVAudioEngine?
+
+    /// Opens the microphone briefly so macOS registers the app and shows its prompt.
+    func touchMicrophone() {
+        let engine = AVAudioEngine()
+        let input = engine.inputNode
+        let format = input.outputFormat(forBus: 0)
+        guard format.sampleRate > 0 else { return }
+        input.installTap(onBus: 0, bufferSize: 1024, format: format) { _, _ in }
+        do {
+            try engine.start()
+            micProbe = engine
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                self?.micProbe?.inputNode.removeTap(onBus: 0)
+                self?.micProbe?.stop()
+                self?.micProbe = nil
+                self?.objectWillChange.send()
+            }
+        } catch {
+            input.removeTap(onBus: 0)
+        }
+    }
+
     /// Asks macOS for the microphone. This is what puts VE22 Studio in
     /// Privacy & Security › Microphone, with the Allow prompt.
     func requestMicrophoneAccess() {
@@ -751,8 +774,14 @@ final class Studio: ObservableObject {
             AVCaptureDevice.requestAccess(for: .audio) { granted in
                 DispatchQueue.main.async {
                     self.objectWillChange.send()
-                    self.notice(granted ? "Microphone allowed. Turn on input monitoring to hear yourself."
-                                        : "Microphone not allowed. Turn VE22 Studio on in System Settings › Privacy & Security › Microphone.")
+                    if granted {
+                        self.notice("Microphone allowed. Turn on input monitoring to hear yourself.")
+                    } else {
+                        // No prompt appeared: open the mic for a moment, which makes macOS
+                        // ask (and list the app) on systems that ignore the request call.
+                        self.touchMicrophone()
+                        self.notice("Microphone not allowed yet. If macOS asked, click OK; otherwise turn VE22 Studio on in Privacy & Security › Microphone.")
+                    }
                 }
             }
         case .denied, .restricted:
@@ -825,11 +854,16 @@ final class Studio: ObservableObject {
         case .notDetermined:
             AVCaptureDevice.requestAccess(for: .audio) { granted in
                 DispatchQueue.main.async {
-                    if granted { then() } else { self.audioStatus = "Microphone access is off. Turn it on in System Settings → Privacy & Security → Microphone." }
+                    if granted { then() } else {
+                        self.audioStatus = "Microphone access is off. Turn it on in System Settings → Privacy & Security → Microphone."
+                        self.touchMicrophone()
+                    }
                 }
             }
         default:
             audioStatus = "Microphone access is off. Turn it on in System Settings → Privacy & Security → Microphone."
+            micSilenced = true
+            notice("Microphone access is off for VE22 Studio. Click Reset microphone permission so macOS asks again, or turn it on in Privacy & Security › Microphone.")
         }
     }
 
