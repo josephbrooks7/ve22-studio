@@ -288,7 +288,7 @@ final class Studio: ObservableObject {
     @Published var running = false
     @Published var checks = 0
     @Published var replies = 0
-    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.12"
+    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.13"
     let updateURL = "https://github.com/josephbrooks7/ve22-studio/releases/latest/download/manifest.json"
     @Published var updateStatus = "No release feed configured"
     private var connectionMonitor: AnyCancellable?
@@ -717,8 +717,51 @@ final class Studio: ObservableObject {
         task.arguments = ["reset", "Microphone", Bundle.main.bundleIdentifier ?? "local.ve22studio"]
         try? task.run()
         task.waitUntilExit()
-        notice("Microphone permission reset. Quit VE-22 Studio (⌘Q), open it again and click Allow when it asks for the microphone.")
         micSilenced = false
+        requestMicrophoneAccess()
+    }
+
+    /// Where macOS stands on the microphone for this app, in plain words.
+    var microphoneStatus: String {
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized: return "Allowed"
+        case .denied: return "Turned off in System Settings"
+        case .restricted: return "Blocked by a device policy"
+        case .notDetermined: return "Not asked yet"
+        @unknown default: return "Unknown"
+        }
+    }
+
+    /// The app is running from the disk image or a temporary copy, where macOS
+    /// may not list it in Privacy & Security.
+    var runningOutsideApplications: Bool {
+        let path = Bundle.main.bundlePath
+        return path.hasPrefix("/Volumes/") || path.contains("AppTranslocation")
+    }
+
+    /// Asks macOS for the microphone. This is what puts VE22 Studio in
+    /// Privacy & Security › Microphone, with the Allow prompt.
+    func requestMicrophoneAccess() {
+        if runningOutsideApplications {
+            notice("VE22 Studio is running from the disk image. Drag it into your Applications folder and open it from there — macOS only lists apps for the microphone once they're installed.")
+            return
+        }
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .notDetermined:
+            AVCaptureDevice.requestAccess(for: .audio) { granted in
+                DispatchQueue.main.async {
+                    self.objectWillChange.send()
+                    self.notice(granted ? "Microphone allowed. Turn on input monitoring to hear yourself."
+                                        : "Microphone not allowed. Turn VE22 Studio on in System Settings › Privacy & Security › Microphone.")
+                }
+            }
+        case .denied, .restricted:
+            openMicrophoneSettings()
+            notice("Turn VE22 Studio on in Privacy & Security › Microphone, then come back. If it isn't in the list, click Reset microphone permission.")
+        default:
+            notice("The microphone is allowed. If you still hear nothing, click Reset microphone permission and allow it again.")
+        }
+        objectWillChange.send()
     }
 
     func openMicrophoneSettings() {
@@ -2581,6 +2624,7 @@ struct AudioView: View {
                  ? "Choose your mic and where to listen. The virtual VE-22 processes your voice on this Mac."
                  : "Choose your mic and where to listen. Your voice goes through the VE-22 over USB and comes back to this Mac.")
                 .font(.callout).foregroundColor(.secondary)
+            MicPermissionRow(m: m)
             routing.card()
             LatencyCard(m: m).card()
             if m.appMode == .hardware {
@@ -3000,5 +3044,30 @@ struct ProtectionBanner: View {
                 .background(RoundedRectangle(cornerRadius: 10).fill((m.feedbackMuted ? Color.red : Color.orange).opacity(0.15)))
             }
         }
+    }
+}
+
+
+/// Microphone permission at a glance, with the buttons to fix it.
+struct MicPermissionRow: View {
+    @ObservedObject var m: Studio
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: m.microphoneStatus == "Allowed" ? "mic.fill" : "mic.slash.fill")
+                .foregroundColor(m.microphoneStatus == "Allowed" ? .green : .orange)
+            Text("Microphone access: \(m.microphoneStatus)").font(.callout)
+            if m.runningOutsideApplications {
+                Text("— running from the disk image; move it to Applications").font(.caption).foregroundColor(.orange)
+            }
+            Spacer()
+            if m.microphoneStatus != "Allowed" {
+                Button("Ask for microphone access") { m.requestMicrophoneAccess() }
+            }
+            Button("Reset microphone permission") { m.resetMicrophonePermission() }
+            Button("Open settings") { m.openMicrophoneSettings() }.buttonStyle(.link)
+        }
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 10).fill(Color.secondary.opacity(0.08)))
     }
 }

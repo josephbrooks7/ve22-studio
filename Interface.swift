@@ -1,4 +1,5 @@
 import SwiftUI
+import AVFoundation
 import AppKit
 import UniformTypeIdentifiers
 
@@ -90,6 +91,7 @@ struct Dashboard: View {
         .onAppear {
             if m.page == "Memories" { m.page = "Play" }
             m.startConnectionMonitor()
+            if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined { m.requestMicrophoneAccess() }
             m.checkUpdate()
             m.shareOnLaunch()
         }
