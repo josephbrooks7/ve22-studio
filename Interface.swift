@@ -56,7 +56,12 @@ import UniformTypeIdentifiers
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { FeedbackGuard.selfTest(); fflush(stdout); _exit(0) }
         }
         if CommandLine.arguments.contains("--outputtest") {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { OutputFinish.selfTest(); fflush(stdout); _exit(0) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                let ring = AudioRing.selfTest()
+                let line: [String: Any] = ["check": "hand-off buffer: identical sides stay identical while it follows the clocks", "pass": ring.ok, "detail": ring.detail]
+                if let d = try? JSONSerialization.data(withJSONObject: line, options: [.sortedKeys]), let t = String(data: d, encoding: .utf8) { print(t) }
+                OutputFinish.selfTest(); fflush(stdout); _exit(0)
+            }
         }
         // `VE22Studio --hovertest`: draws the hover card of a few plug-ins (one that passed, a stereo
         // version, a UAD-2 one) to PNGs in the temporary folder, to check what the card shows.

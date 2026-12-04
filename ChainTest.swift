@@ -268,6 +268,7 @@ extension Studio {
         if parts.contains(7) { steps.add(status("Part 7: a plug-in with long delay while monitoring…")); steps.add { [self] in chainTestPart7($0) } }
         if parts.contains(8) { steps.add(status("Part 8: timing across a chain…")); steps.add { [self] in chainTestPart8($0) } }
         if parts.contains(9) { steps.add(status("Part 9: versions follow the signal…")); steps.add { [self] in chainTestPart9($0) } }
+        if parts.contains(10) { steps.add(status("Part 10: stop and start again…")); steps.add { [self] in chainTestPart10($0) } }
         steps.run { [self] in
             // Put everything back as it was.
             beforeChain?.shutdown(); afterChain?.shutdown()
@@ -899,6 +900,8 @@ extension Studio {
                             chainCheck(6, group, "the first plug-in keeps running untouched", same && first.renders > rendersBefore,
                                        "same slot: \(same), \(first.renders - rendersBefore) render calls meanwhile")
                             let diff = router.finish.takeDiff()
+                    let afterChain = router.afterChainCheck.takeDiff(), afterRing = router.outputCheck.takeDiff()
+                    func db(_ x: Float) -> String { x > 1e-7 ? String(format: "%.0f dB", 20 * log10(x)) : "=" }
                             chainCheck(6, group, "left and right stay identical (mono mic)", diff < 1e-5,
                                        diff < 1e-5 ? "L = R at the output" : String(format: "L/R differ %.0f dB", 20 * log10(diff)))
                             removeFirst(first, s2)
@@ -1131,6 +1134,70 @@ extension Studio {
             for item in [reverb, delay, eq, comp, pitch] { PluginEditors.forget(item.id) }
             done()
         }
+    }
+
+    // MARK: - Part 10: monitoring stopped and started again in the same app
+
+    /// Every garbled output (one side spiking to +11 dB, or 263 dB apart) came after the audio restarted
+    /// inside a running app, never on a first start. Starts, stops and starts again at other buffer
+    /// sizes with a chain, checking that left and right stay identical (mono mic) every time.
+    func chainTestPart10(_ done: @escaping () -> Void) {
+        let group = "Stop and start again"
+        if audioDevices.isEmpty { refreshDevices() }
+        guard audioDevice(monitorUID) != nil, audioDevice(sourceUID) != nil else {
+            chainCheck(10, group, "restart", false, "choose an input and an output first"); done(); return
+        }
+        if audioMode != .direct { audioMode = .direct }
+        micMode = .performance
+        echoCancellation = false
+        let wasSilent = LoopTest.startSilent, wasBuffer = bufferChoice
+        LoopTest.startSilent = true
+        let names = ProcessInfo.processInfo.environment["VE22_RESTART_PLUGINS"]?.components(separatedBy: ",") ?? []
+        var items = names.compactMap { n in plugins.first { $0.name == n } }.map { VE22ChainItem(plugin: $0, position: .before) }
+        if items.isEmpty {
+            items = [VE22ChainItem(plugin: Self.applePlugin("AUPeakLimiter", "lmtr"), position: .before),
+                     VE22ChainItem(plugin: Self.applePlugin("AUDelay", "dely"), position: .before)]
+        }
+        chain = items
+        chainLayout = []
+        fixLayout()
+        let sizes = [64, 128, 256, 64]
+        var round = 0
+        func finish() {
+            if audioRunning { stopAudio() }
+            bufferChoice = wasBuffer
+            UserDefaults.standard.set(wasBuffer, forKey: "VE22BufferFrames")
+            UserDefaults.standard.set(wasBuffer, forKey: "VE22Buffer:" + audioSetupKey)
+            LoopTest.startSilent = wasSilent
+            done()
+        }
+        func next() {
+            guard round < sizes.count else { finish(); return }
+            let size = sizes[round]
+            bufferChoice = size
+            UserDefaults.standard.set(size, forKey: "VE22Buffer:" + audioSetupKey)
+            startAudio()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [self] in
+                _ = router.finish.takeDiff(); _ = router.afterChainCheck.takeBlocks(); _ = router.outputCheck.takeBlocks()
+                _ = router.afterChainCheck.takeDiff(); _ = router.outputCheck.takeDiff()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [self] in
+                    let diff = router.finish.takeDiff()
+                    let afterChain = router.afterChainCheck.takeDiff(), afterRing = router.outputCheck.takeDiff()
+                    func db(_ x: Float) -> String { x > 1e-7 ? String(format: "%.0f dB", 20 * log10(x)) : "=" }
+                    let badChain = router.afterChainCheck.takeBlocks(), badOut = router.outputCheck.takeBlocks()
+                    let bad = badChain + badOut
+                    let ringStats = router.ringStats()
+                    let slots = (router.before?.slots ?? []).map { "\($0.item.plugin.name) L/R \($0.sideDiff > 1e-7 ? String(format: "%.0f dB", 20 * log10($0.sideDiff)) : "=")" }
+                    chainCheck(10, group, "start \(round + 1) (buffer \(size)): left and right identical at the output", audioRunning && diff < 1e-5 && bad == 0,
+                               (audioRunning ? "" : "audio not running: \(audioStatus); ") +
+                               (diff < 1e-5 ? "L = R" : String(format: "L/R differ %.0f dB", 20 * log10(diff))) + ", impossible blocks: \(badChain) after the chain, \(badOut) after the hand-off; \(ringStats); L/R after the chain \(db(afterChain)), after the hand-off \(db(afterRing)); path \(router.path); " + slots.joined(separator: ", "))
+                    stopAudio()
+                    round += 1
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { next() }
+                }
+            }
+        }
+        next()
     }
 
     // MARK: - Part 9: channel versions follow the signal (no plug-ins loaded)

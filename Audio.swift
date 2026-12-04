@@ -543,15 +543,20 @@ final class DuplexIO {
 final class BadAudioCheck {
     private(set) var blocks = 0
     private(set) var worst: Float = 0
+    /// Largest left/right difference seen here since the last takeDiff (where a one-sided problem starts).
+    private var sideDiff: Float = 0
+    func takeDiff() -> Float { defer { sideDiff = 0 }; return sideDiff }
     func takeBlocks() -> Int { defer { blocks = 0 }; return blocks }
     /// Returns true when the block was bad (and silenced).
     @discardableResult
     func clean(_ l: UnsafeMutablePointer<Float>, _ r: UnsafeMutablePointer<Float>, _ n: Int) -> Bool {
-        var bad = false, w: Float = 0
+        var bad = false, w: Float = 0, d = sideDiff
         for i in 0..<n {
             let a = l[i], b = r[i]
+            d = max(d, abs(a - b))
             if !a.isFinite || !b.isFinite || abs(a) > 16 || abs(b) > 16 { bad = true; if a.isFinite && b.isFinite { w = max(w, abs(a), abs(b)) } }
         }
+        sideDiff = d
         guard bad else { return false }
         memset(l, 0, n * 4); memset(r, 0, n * 4)
         blocks += 1; worst = max(worst, w)
@@ -669,6 +674,10 @@ final class AudioRing {
         let rate = step * (1 + 0.002 * error)
         var produced = 0
         var blockPeak: Float = 0
+        // Only the previous block's last sample is kept, so the read position never starts before it.
+        // (Following the clock, it could land between −2 and −1: index −1 then read the memory before
+        // the buffer — garbage, different on each side: the one-sided noise heard as feedback, Dec 4.)
+        if position < -1 { position = -1 }
         while position + 1 <= Double(frames - 1), produced < maxFrames * 8 {
             let i = Int(position.rounded(.down))
             let frac = Float(position - Double(i))
@@ -1118,6 +1127,42 @@ final class FeedbackGuard {
             l[i] = max(-1, min(1, l[i] * gain))
             r[i] = max(-1, min(1, r[i] * gain))
         }
+    }
+}
+
+extension AudioRing {
+    /// `--outputtest`: the hand-off buffer between two devices, with clocks that wander (fill level going
+    /// up and down so it keeps adjusting its speed): identical sides in → identical, finite sides out.
+    static func selfTest() -> (ok: Bool, detail: String) {
+        for (inRate, outRate) in [(44100.0, 44100.0), (48000.0, 44100.0), (44100.0, 48000.0)] {
+            let ring = AudioRing(inputRate: inRate, outputRate: outRate, targetFrames: 128, minFrames: 64)
+            let n = 64
+            let l = UnsafeMutablePointer<Float>.allocate(capacity: n), r = UnsafeMutablePointer<Float>.allocate(capacity: n)
+            let ol = UnsafeMutablePointer<Float>.allocate(capacity: 4096), or = UnsafeMutablePointer<Float>.allocate(capacity: 4096)
+            defer { l.deallocate(); r.deallocate(); ol.deallocate(); or.deallocate() }
+            var k = 0, worst: Float = 0, peak: Float = 0
+            var seed: UInt64 = 7
+            for block in 0..<6000 {
+                for i in 0..<n { let v = 0.5 * Float(sin(2 * Double.pi * 330 * Double(k + i) / inRate)); l[i] = v; r[i] = v }
+                k += n
+                ring.write(left: l, right: r, frames: n)
+                // Reads of uneven size, sometimes two, sometimes none: the fill level keeps moving.
+                seed = seed &* 6364136223846793005 &+ 1442695040888963407
+                let reads = Int(seed >> 61) % 3
+                for _ in 0..<reads {
+                    let m = 32 + Int((seed >> 40) % 64)
+                    ring.read(left: ol, right: or, frames: m)
+                    for i in 0..<m {
+                        if !ol[i].isFinite || !or[i].isFinite { return (false, "not a number at block \(block)") }
+                        worst = max(worst, abs(ol[i] - or[i])); peak = max(peak, abs(ol[i]), abs(or[i]))
+                    }
+                }
+            }
+            if worst > 1e-6 || peak > 0.51 {
+                return (false, String(format: "%.0f → %.0f Hz: sides differ by %.3g, peak %.3g (input 0.5)", inRate, outRate, worst, peak))
+            }
+        }
+        return (true, "44.1/44.1, 48→44.1 and 44.1→48 kHz with wandering clocks: sides identical, peak never above the input")
     }
 }
 
@@ -1965,6 +2010,17 @@ final class AudioRouter {
             (unit as? DuplexIO)?.stop()
             (unit as? VoiceIO)?.stop()
         }
+        // Nothing of a stopped path is freed until its last in-flight audio block has certainly
+        // finished: a mic block finishing after stop wrote into freed buffers that the next start had
+        // reused for the hand-off buffer — one side came out as garbage (+8…+311 dB) after restarts.
+        let graveyard: [AnyObject] = units + rings
+        let freed = scratch
+        if !graveyard.isEmpty || !freed.isEmpty {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                withExtendedLifetime(graveyard) {}
+                for p in freed { p.deallocate() }
+            }
+        }
         units = []
         rings = []
         sourceRing = nil
@@ -1972,7 +2028,6 @@ final class AudioRouter {
         inLog = nil
         backLog = nil
         outLog = nil
-        for p in scratch { p.deallocate() }
         scratch = []
         running = false
         before = nil; after = nil; path = ""; noise = nil; chainBox = nil
@@ -1985,6 +2040,13 @@ final class AudioRouter {
     private var chainBox: ChainBox?
     /// Chains swapped out stay alive a moment, so a block that started with them finishes safely.
     private var retired: [PluginChain] = []
+
+    /// The hand-off buffer's state, for tests: dropouts, skips, target size.
+    func ringStats() -> String {
+        guard let r = sourceRing else { return "no ring" }
+        let st = r.takeStats()
+        return "ring: \(st.underruns) dropouts, \(st.drops) skips, target \(st.target)"
+    }
 
     /// Puts new chains into the running audio, at the next block. Returns false when no audio runs.
     @discardableResult

@@ -44,6 +44,7 @@ low-latency input monitoring, and automatic result sharing.
   plug-ins out of automatic tests until the panics are explained, and don't run the full sweep unless asked.
   Headless runs don't spawn /usr/bin/sample for freezes (466 freeze files piled up during sweeps).
 - `--outputtest`: mono-sum check, centered mono voice, width reading, out-of-phase cancel (offline).
+- Chain test part 10 (stop/start at other buffer sizes, `VE22_RESTART_PLUGINS="A,B"` to use real plug-ins).
 - Chain test part 7: a plug-in pretending to hold the voice 25 ms (`Slot.testDelayMs`) while monitoring —
   it keeps processing, its delay is compensated and shown, the status warns, Low Latency stays as it was.
 - Plug-in sweep, one app launch per plug-in (macOS can't unload plug-in code; ~150 in one process
@@ -154,6 +155,12 @@ Results are also uploaded to Supabase project `ihtmurlzfwlwzxrmwtqt`, table
 - Channel versions follow the signal in chain order (`fittedChain`, run on every rack change): mono versions
   until a plug-in makes the voice stereo (`PluginLicenses.makesStereo`: "(m->s)", reverbs, delays, doublers,
   chorus, wideners), stereo "(s)" versions after it; after the VE-22 it's stereo. Chain test part 9.
+- The "feedback"/one-ear buzz after restarts, buffer or rate changes was the hand-off buffer (`AudioRing.write`):
+  following the clocks, its read position could start between −2 and −1 and read `inLeft[-1]` (memory before
+  the buffer) — different garbage per side, up to +11 dB and worse. Fixed by clamping to −1; `--outputtest`
+  checks the ring with wandering clocks (fails without the fix), chain test part 10 stops and starts at
+  64/128/256 samples. A stopped path's units and buffers are now freed 2 s later, not at once.
+  Never run live chain tests while the user's app is open: they change the shared device's buffer size.
 - Impossible audio (NaN or above +24 dBFS) is silenced per block right after the plug-ins and at the output
   (`BadAudioCheck`, ring path) and logged as "IMPOSSIBLE AUDIO" — Auto-Tune → GW VoiceCentric (m) live gave
   L/R differing by 263 dB at the output (Dec 4) while each slot's output was clean; not reproduced headless.
