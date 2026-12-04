@@ -287,7 +287,7 @@ final class Studio: ObservableObject {
     @Published var running = false
     @Published var checks = 0
     @Published var replies = 0
-    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.8"
+    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.9"
     let updateURL = "https://github.com/josephbrooks7/ve22-studio/releases/latest/download/manifest.json"
     @Published var updateStatus = "No release feed configured"
     private var connectionMonitor: AnyCancellable?
@@ -722,7 +722,8 @@ final class Studio: ObservableObject {
         let saved = (UserDefaults.standard.dictionary(forKey: "VE22OriginalInputVolume") as? [String: Double])?[sourceUID]
         let back = Float(max(0.5, saved ?? 0.5))
         if AudioDevices.setInputVolume(id, back) {
-            notice(String(format: "Your Mac's mic input level was almost off (%.0f%%) — an earlier version of this app turned it down too far. It's back at %.0f%%.", volume * 100, back * 100))
+            if inputTrimDB < -6 { setInputTrim(0) }
+            notice(String(format: "Your Mac's mic input level was almost off (%.0f%%) — an earlier version of this app turned it down too far. It's back at %.0f%%, and Input gain is back at 0 dB.", volume * 100, back * 100))
         }
     }
     private var lastNotice = Date.distantPast
@@ -1163,8 +1164,8 @@ final class Studio: ObservableObject {
             do {
                 repairInputVolume()
                 // 0.21.2 could push the input gain far down by itself; undo that once.
-                if !UserDefaults.standard.bool(forKey: "VE22TrimReset1") {
-                    UserDefaults.standard.set(true, forKey: "VE22TrimReset1")
+                if !UserDefaults.standard.bool(forKey: "VE22TrimReset2") {
+                    UserDefaults.standard.set(true, forKey: "VE22TrimReset2")
                     if inputTrimDB < -6 { setInputTrim(0) }
                 }
                 router.inputGain = Float(pow(10, inputTrimDB / 20))
@@ -1295,7 +1296,7 @@ final class Studio: ObservableObject {
                     lastVolumeChange = Date()
                     notice(String(format: "Your mic was clipping, so the Mac's input level went from %.0f%% to %.0f%%. If it still clips, turn down the gain on your mic or interface.", volume * 100, wanted * 100))
                 }
-            } else if autoGain && Self.trimFor(peak: peak) < inputTrimDB - 1 {
+            } else if autoGain && !macLevelAvailable && Self.trimFor(peak: peak) < inputTrimDB - 1 {
                 let target = Self.trimFor(peak: peak)
                 // The device has no level the Mac can set: move the app's input gain so the
                 // loudest peaks sit around −12 dB going into the effects. Worked out from the
@@ -1312,6 +1313,12 @@ final class Studio: ObservableObject {
             feedbackMuted = true
             notice("Feedback detected — the output is muted to protect your ears and speakers. Use headphones or turn the speakers down, then unmute.")
         }
+    }
+
+    /// Whether the Mac can change this mic's level itself (then the app's own gain stays put).
+    var macLevelAvailable: Bool {
+        guard let id = audioDevice(sourceUID)?.id else { return false }
+        return AudioDevices.inputVolume(id) != nil
     }
 
     /// Input gain that puts a raw peak at about −12 dB, in half-dB steps, never above 0 dB.
@@ -1446,7 +1453,7 @@ final class Studio: ObservableObject {
         let peak = Double(router.inputWatch.sessionPeak)
         guard peak > 0.003 else { return "Didn't hear enough from the mic to set its level — make some sound during the check." }
         let peakDB = 20 * log10(peak)
-        let change = -12 - peakDB
+        let change = -9 - peakDB
         guard abs(change) >= 3 || (AudioDevices.inputVolume(audioDevice(sourceUID)?.id ?? 0) == nil && abs(change - inputTrimDB) >= 3) else {
             return String(format: "Mic level is good: peaks at %.0f dB.", peakDB)
         }
@@ -1454,11 +1461,16 @@ final class Studio: ObservableObject {
             let wanted = Float(max(Double(Self.lowestAutoVolume), min(1, Double(volume) * pow(10, change / 20))))
             rememberInputVolume(id, volume)
             if abs(wanted - volume) > 0.01, AudioDevices.setInputVolume(id, wanted) {
-                let note = String(format: "Mic peaked at %.0f dB, so the Mac's input level went %@ to %.0f%% (aiming for about −12 dB).",
+                let note = String(format: "Mic peaked at %.0f dB, so the Mac's input level went %@ to %.0f%% (aiming for about −9 dB).",
                                   peakDB, wanted < volume ? "down" : "up", wanted * 100)
                 if change > 0 && wanted >= 0.999 { return note + " It's at the maximum — turn up the gain on the mic or interface for more." }
                 return note
             }
+        }
+        if macLevelAvailable {
+            return peakDB > -1
+                ? String(format: "Mic peaked at %.0f dB and the Mac's level is already as low as the app will set it (35%%). Turn it down in System Settings › Sound if it still clips.", peakDB)
+                : String(format: "Mic level is good: peaks at %.0f dB.", peakDB)
         }
         // No level the Mac can set: use the app's own gain (it can make quiet mics louder,
         // and give the effects headroom, but can't undo a clip in the mic or interface).
