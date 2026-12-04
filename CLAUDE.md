@@ -17,6 +17,11 @@ low-latency input monitoring, and automatic result sharing.
   `open -n -W --stdout /tmp/st.out ~/Applications/"VE22 Studio.app" --args --selftest 6`
   Add `--voice` or `--performance` to pick the mic mode for that run only.
   A "Tink" chime means it's listening (talk now), "Glass" means it's done.
+- Command-line test modes are silent (`Studio.silentTests`): no chimes, and everything sent to the
+  output is silence (`outputPeakSentDB` in the self-test report proves it). The click test and the
+  chain test's live part put the click into the input inside the callback and record it on its way
+  to the output ("internal loop"); the device delay is what macOS reports. `--with-sound` plays sound
+  again (the real speakers → mic click test); ask the user before using it.
 - Headless checklist (audio check, click test, speaker test, mic test, plug-in scan,
   plug-in window with audio off), one JSON line per step:
   `open -n -W --stdout /tmp/cl.out ~/Applications/"VE22 Studio.app" --args --checklist`
@@ -87,6 +92,10 @@ Results are also uploaded to Supabase project `ihtmurlzfwlwzxrmwtqt`, table
   "eLicenser": Plugin Alliance's own licenser class contains that word). Protected plug-ins are
   tested last. Loading out-of-process doesn't work on this Mac (macOS 12 Intel: v2 AUs fail).
 - This Mac: iLok service running (no USB key), no eLicenser, no UAD hardware.
+- Channel versions ("(m)", "(s)", "(m->s)", "(5->5)"…): with a mono input (the built-in mic, or one
+  channel of an interface) only mono-input versions are offered, tested or kept in the chain
+  (`PluginLicenses.channelReason` / `fittingVersion`; a "(s)" in the chain switches to "(m->s)" or "(m)").
+  Surround versions are never used. Stereo versions come back with Stereo input on an interface.
 - Hosting notes: Audio Units load with their input bus disabled (enable both buses); some read
   ahead (Apple's time/pitch takes 512 samples per 256), so each slot has an input queue; Waves
   "(m)"/"(m->s)" need mono input (tried after stereo); bypass crossfades over 10 ms.

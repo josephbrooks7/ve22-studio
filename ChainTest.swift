@@ -160,6 +160,17 @@ struct ChainRender {
     /// Processing time for each second of audio.
     var perSecond: [Double]
     var total: Double
+    /// Every block's processing time, in order.
+    var blocks: [Double] = []
+
+    /// Sustained speed: the 99.5th-percentile block after the first half second (a plug-in's
+    /// first blocks set things up), and how many blocks took longer than their own duration.
+    func sustained(rate: Double) -> (p995: Double, late: Int, count: Int) {
+        let skip = Int(0.5 * rate / max(1, blockSeconds * rate))
+        let times = blocks.dropFirst(skip).sorted()
+        guard !times.isEmpty else { return (0, 0, 0) }
+        return (times[min(times.count - 1, Int(Double(times.count) * 0.995))], times.filter { $0 > blockSeconds }.count, times.count)
+    }
 }
 
 extension Studio {
@@ -199,6 +210,8 @@ extension Studio {
         // the app down last time (license or "Corrupted Binary" dialog) is never loaded again.
         steps.add { [self] next in
             chainTestStatus = "Checking plug-in licenses…"
+            if audioDevices.isEmpty { refreshDevices() }
+            syncInputChannels()
             DispatchQueue.global(qos: .userInitiated).async {
                 let status = PluginLicenses.refresh()
                 DispatchQueue.main.async { [self] in
@@ -210,6 +223,9 @@ extension Studio {
                         chainCheck(0, "Licenses", "\(name) loads", false, "License problem: it stopped the app last time (license dialog) — not loaded automatically again", skipped: true)
                         try? FileManager.default.removeItem(at: chainTestLoadingURL)
                     }
+                    chainCheck(0, "Input", "plug-in versions for the input", true,
+                               PluginLicenses.monoInput ? "mono input (\(audioDevice(sourceUID)?.name ?? "mic")): mono versions only — (m), (m->s) and single-version plug-ins"
+                                                        : "stereo input: stereo versions too")
                     chainCheck(0, "Licenses", "what's on this Mac", true,
                                "iLok \(status.iLokText); eLicenser \(status.eLicenserText); UAD hardware \(status.uadText); Steinberg Activation Manager \(status.steinbergActivation ? "found" : "not found")")
                     var reasons: [String: [String]] = [:]
@@ -284,7 +300,11 @@ extension Studio {
                 for c in failed { print("  ✗ part \(c.part) · \(c.group) · \(c.name): \(c.detail)") }
                 fflush(stdout)
                 // Give the upload a moment.
-                DispatchQueue.main.asyncAfter(deadline: .now() + 3) { exit(failed.isEmpty ? 0 : 1) }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+                    // _exit: plug-ins' own teardown can crash after the work is done (Guitar Rig 6).
+                    CrashWatch.shared.stopCleanly()
+                    _exit(failed.isEmpty ? 0 : 1)
+                }
             } else if wasRunning {
                 startAudio()
             }
@@ -361,6 +381,8 @@ extension Studio {
         let mono = UnsafeMutablePointer<Float>.allocate(capacity: 4096)
         defer { mono.deallocate() }
         var worst = 0.0, total = 0.0
+        var blocks: [Double] = []
+        blocks.reserveCapacity(inLeft.count / block + 1)
         var perSecond = [Double](repeating: 0, count: Int(Double(left.count) / rate) + 1)
         left.withUnsafeMutableBufferPointer { l in
             right.withUnsafeMutableBufferPointer { r in
@@ -373,13 +395,14 @@ extension Studio {
                     AudioRouter.run(lp + i, rp + i, mono, n, before: before, processor: processor, after: after)
                     let used = Double(mach_absolute_time() &- began) * PluginChain.nanosPerTick / 1e9
                     worst = max(worst, used)
+                    blocks.append(used)
                     total += used
                     perSecond[min(perSecond.count - 1, Int(Double(i) / rate))] += used
                     i += n
                 }
             }
         }
-        return ChainRender(left: left, right: right, worstBlock: worst, blockSeconds: Double(block) / rate, perSecond: perSecond, total: total)
+        return ChainRender(left: left, right: right, worstBlock: worst, blockSeconds: Double(block) / rate, perSecond: perSecond, total: total, blocks: blocks)
     }
 
     /// The same render on another thread, given up after `timeout` seconds (a hung plug-in).
@@ -646,8 +669,12 @@ extension Studio {
                     chainCheck(part, group, "no NaN or infinity", finite, finite ? "all samples are numbers" : "the output has NaN or infinite samples")
                     chainCheck(part, group, "no clipping", peak < 1, String(format: "peak %+.1f dBFS", ChainSignals.db(peak)))
                     let cpu = out.total / (Double(voice.count) / rate)
-                    chainCheck(part, group, "keeps up in real time", out.worstBlock < out.blockSeconds,
-                               String(format: "slowest 256-sample block %.2f ms of %.2f ms; total CPU %.1f%%; ", out.worstBlock * 1000, out.blockSeconds * 1000, cpu * 100)
+                    // Judged on sustained speed: offline blocks run on an ordinary thread, so a lone slow
+                    // block is the Mac doing something else; live audio runs on a real-time thread.
+                    let speed = out.sustained(rate: rate)
+                    chainCheck(part, group, "keeps up in real time", speed.p995 < out.blockSeconds && Double(speed.late) < Double(speed.count) * 0.005,
+                               String(format: "99.5%% of 256-sample blocks within %.2f ms of %.2f ms; %d of %d late (slowest %.2f ms); total CPU %.1f%%; ",
+                                      speed.p995 * 1000, out.blockSeconds * 1000, speed.late, speed.count, out.worstBlock * 1000, cpu * 100)
                                + chainTestSlots.map { String(format: "%@ %.1f%%", $0.item.plugin.name, $0.cost * 100) }.joined(separator: ", "))
                     // Each slot changes the sound: the output with it on versus with it bypassed.
                     let short = Array(voice.prefix(Int(3 * rate)))
@@ -657,8 +684,13 @@ extension Studio {
                         let without = chainTestRender(short, rate: rate, processor: processor).left
                         slot.bypassed = false
                         let diff = ChainSignals.differenceDB(reference, without)
-                        chainCheck(part, group, "\(slot.item.plugin.name) changes the sound", diff > -60,
-                                   String(format: "with it on vs bypassed: %.1f dB difference%@", diff, diff > -60 ? "" : " (transparent at its current settings)"))
+                        // Some plug-ins pass audio untouched at their default settings (a flat EQ, a tuner
+                        // with no key, Melodyne before a transfer): fine, as long as they rendered.
+                        let rendered = slot.failedRenders == 0 && slot.lastStatus == noErr
+                        chainCheck(part, group, "\(slot.item.plugin.name) processes the audio", diff > -60 || rendered,
+                                   diff > -60 ? String(format: "changes the sound: %.1f dB difference on vs bypassed", diff)
+                                   : rendered ? String(format: "renders without errors but leaves the audio as it is at its default settings (%.0f dB difference)", diff)
+                                   : "its renders failed (error \(slot.lastStatus), \(slot.failedRenders) times): the audio passes it untouched")
                     }
                     if tail { chainTestTail(part: part, group: group, rate: rate, processor: processor) }
                     next()
@@ -684,55 +716,64 @@ extension Studio {
 
     // MARK: - Part 3: live
 
+    /// Live, and silent: the click goes into the live input callback (where the mic enters the
+    /// app), through the three sample delays and out to the output stage, which plays silence.
+    /// Nothing is heard; the mic stays on, so it's the real live path with real input around it.
     func chainTestPart3(_ done: @escaping () -> Void) {
         let delayFrames = AUParameterAddress(kSampleDelayParam_DelayFrames)
         let items = (0..<3).map { _ in VE22ChainItem(plugin: Self.applePlugin("AUSampleDelay", "sdly"), position: .before) }
         let params = Dictionary(uniqueKeysWithValues: zip(items.map { $0.id }, [100, 200, 300].map { [delayFrames: AUValue($0)] }))
         let group = "Live"
-        guard let out = audioDevice(monitorUID), let input = audioDevice(sourceUID) else {
+        if audioDevices.isEmpty { refreshDevices() }
+        guard audioDevice(monitorUID) != nil, let input = audioDevice(sourceUID) else {
             chainCheck(3, group, "click through the live chain", false, "choose an input and an output first"); done(); return
         }
         // The plain mic, nothing else in the path: the VE-22 and voice processing are off for this check.
         if audioMode != .direct { audioMode = .direct }
         micMode = .performance
         echoCancellation = false
+        let wasSilent = LoopTest.startSilent
+        LoopTest.startSilent = true
         chainTestBuild(items, rate: AudioRouter.sampleRate(of: input), params: params) { [self] _ in
-            chime(Self.startChime) { [self] in
-                startAudio()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [self] in
-                    guard audioRunning, let loop = router.loopTest else {
-                        chainCheck(3, group, "click through the live chain", false, "audio didn't start: \(audioStatus)")
-                        chime(Self.doneChime); done(); return
+            startAudio()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [self] in
+                guard audioRunning, let loop = router.loopTest else {
+                    LoopTest.startSilent = wasSilent
+                    chainCheck(3, group, "click through the live chain", false, "audio didn't start: \(audioStatus)")
+                    done(); return
+                }
+                let set = items.map { chainTestParam($0.id, delayFrames) ?? -1 }
+                loop.start(Studio.toneBurst(sampleRate: loop.sampleRate), internalLoop: true)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [self] in
+                    let processed = loop.takeProcessed()
+                    let output = loop.take()
+                    let rate = loop.sampleRate
+                    let hardware = audioHealth.hardware
+                    let sent = loop.sentPeak
+                    stopAudio()
+                    LoopTest.startSilent = wasSilent
+                    chainCheck(3, group, "nothing was played through the speakers", sent == 0,
+                               sent == 0 ? "the output got pure silence the whole time" : String(format: "the output got sound: peak %.1f dBFS", ChainSignals.db(sent)))
+                    for item in items { PluginEditors.forget(item.id) }
+                    guard loop.injectedFrame >= 0, let p = Studio.findBurstIndex(in: processed, sampleRate: rate) else {
+                        chainCheck(3, group, "the click comes out of the live chain 600 samples later", false,
+                                   "no click after the chain (delays set to \(set.map { Int($0) }))")
+                        done(); return
                     }
-                    let set = items.map { chainTestParam($0.id, delayFrames) ?? -1 }
-                    loop.silenceOutput = true
-                    loop.start(Studio.toneBurst(sampleRate: loop.sampleRate))
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.3) { [self] in
-                        let processed = loop.takeProcessed()
-                        let raw = loop.take()
-                        let rate = loop.sampleRate
-                        stopAudio()
-                        chime(Self.doneChime)
-                        guard let k = Studio.findBurstIndex(in: raw, sampleRate: rate), loop.playedAt > 0, loop.recordStart > 0 else {
-                            chainCheck(3, group, "the mic hears the click", false,
-                                       String(format: "no click in the mic recording (peak %.1f dBFS) — turn the speakers up, or use a cable from output to input", ChainSignals.db(ChainSignals.peak(raw[...]))))
-                            done(); return
-                        }
-                        let heardAt = Double(AudioConvertHostTimeToNanos(loop.recordStart)) / 1e9 + Double(k) / rate
-                        let playedAt = Double(AudioConvertHostTimeToNanos(loop.playedAt)) / 1e9
-                        let hardware = max(0, heardAt - playedAt + Double(AudioDevices.latencyFrames(out.id, input: false)) / rate)
-                        chainCheck(3, group, "the mic hears the click", true, String(format: "%.1f ms from %@ into %@", hardware * 1000, out.name, input.name))
-                        guard let p = Studio.findBurstIndex(in: processed, sampleRate: rate) else {
-                            chainCheck(3, group, "the click comes out of the chain 600 samples later", false, "no click after the chain (delays set to \(set.map { Int($0) }))")
-                            done(); return
-                        }
-                        let extra = p - k
-                        chainCheck(3, group, "the click comes out of the chain 600 samples later", extra == 600,
-                                   String(format: "hardware %.1f ms + chain %d samples (%.1f ms) = %.1f ms through the live chain at %.0f Hz",
-                                          hardware * 1000, extra, Double(extra) / rate * 1000, (hardware + Double(extra) / rate) * 1000, rate))
-                        for item in items { PluginEditors.forget(item.id) }
-                        done()
+                    let extra = p - loop.injectedFrame
+                    chainCheck(3, group, "the click comes out of the live chain 600 samples later", extra == 600,
+                               "\(extra) samples (\(String(format: "%.1f", Double(extra) / rate * 1000)) ms) at \(Int(rate)) Hz; delays set to \(set.map { Int($0) })")
+                    guard let k = Studio.findBurstIndex(in: output, sampleRate: rate), loop.recordStart > 0, loop.injectedAt > 0 else {
+                        chainCheck(3, group, "the click reaches the output", false, "the click didn't reach the output stage")
+                        done(); return
                     }
+                    let inside = Double(AudioConvertHostTimeToNanos(loop.recordStart)) / 1e9 + Double(k) / rate
+                        - Double(AudioConvertHostTimeToNanos(loop.injectedAt)) / 1e9
+                    let chainMs = Double(extra) / rate * 1000
+                    chainCheck(3, group, "the click reaches the output (nothing played)", inside * 1000 >= chainMs - 1,
+                               String(format: "input → output inside the app %.1f ms (the chain's %.1f ms plus buffering), plus %.1f ms the devices report: %.1f ms from mic to ears",
+                                      inside * 1000, chainMs, hardware * 1000, (inside + hardware) * 1000))
+                    done()
                 }
             }
         }

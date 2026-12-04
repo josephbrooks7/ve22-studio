@@ -137,7 +137,9 @@ def main():
     if a.chains <= 0:
         return
     data = load()
-    passed = [pid for pid, r in data.get("plugins", {}).items() if r.get("status") == "pass"]
+    # Only versions that fit the input (with a mono mic: no stereo or surround versions).
+    fits = set(listing.get("fits", [])) or None
+    passed = [pid for pid, r in data.get("plugins", {}).items() if r.get("status") == "pass" and (fits is None or pid in fits)]
     if len(passed) < 2:
         return
     rng = random.Random(2026)

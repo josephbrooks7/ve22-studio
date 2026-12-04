@@ -11,6 +11,8 @@ import UniformTypeIdentifiers
     init() {
         // Crash and freeze reporting (CrashWatch.swift), before anything else can go wrong.
         let headless = ["--plugintest-one", "--plugintest-chain", "--plugintest-list"].contains(where: CommandLine.arguments.contains)
+        // Automated test runs make no sound (Studio.silentTests): everything sent to the output is silence.
+        LoopTest.startSilent = Studio.silentTests
         CrashWatch.shared.start(version: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "", headless: headless)
         if !headless && CommandLine.arguments.count > 1 {
             for r in CrashWatch.shared.found { print("{\"previousProblem\": \"\(r.summary.replacingOccurrences(of: "\"", with: "'"))\"}") }
@@ -198,7 +200,7 @@ struct Dashboard: View {
             m.startConnectionMonitor()
             if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined { m.requestMicrophoneAccess() }
             m.resumeAfterMicRestart()
-            m.checkLicenses()
+            m.checkLicenses(); m.syncInputChannels()
             m.checkUpdate()
             m.shareOnLaunch()
         }
@@ -713,7 +715,9 @@ struct ChainView: View {
     private var vendors: [String] { Array(Set(m.usablePlugins.map { $0.vendor.isEmpty ? "Unknown" : $0.vendor })).sorted { $0.lowercased() < $1.lowercased() } }
 
     private var visible: [VE22Plugin] {
+        // Only the channel versions that fit the input: with a mono mic, no "(s)" or surround versions.
         m.usablePlugins.filter { p in
+            PluginLicenses.channelReason(p) == nil &&
             (format == "All" || p.format.rawValue == format) &&
             (vendor == "All" || (p.vendor.isEmpty ? "Unknown" : p.vendor) == vendor) &&
             (query.isEmpty || [p.name, p.vendor, p.category].contains { $0.localizedCaseInsensitiveContains(query) })
@@ -767,7 +771,8 @@ struct ChainView: View {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 240), spacing: 6)], spacing: 6) {
                         ForEach(visible) { p in row(p) }
                     }
-                    Text("Double-click to add. ⌘-click or ⇧-click to pick several, then drag them into the chain together.")
+                    Text("Double-click to add. ⌘-click or ⇧-click to pick several, then drag them into the chain together."
+                         + (PluginLicenses.monoInput ? " The mic is mono, so stereo and surround versions are hidden; turn on Stereo input with an interface to see them." : ""))
                         .font(.caption2).foregroundColor(.secondary)
                 }
             }

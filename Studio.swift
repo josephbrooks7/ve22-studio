@@ -794,6 +794,8 @@ final class Studio: ObservableObject {
             report["audioStatus"] = audioStatus
             report["device"] = audioDevice(sourceUID)?.name ?? ""
             report["output"] = audioDevice(monitorUID)?.name ?? ""
+            report["silent"] = Self.silentTests
+            report["outputPeakSentDB"] = router.loopTest.map { Double(20 * log10(max($0.sentPeak, 1e-12))) } ?? -240
             if let id = audioDevice(sourceUID)?.id {
                 report["inputVolume"] = AudioDevices.inputVolume(id).map { Double($0) } ?? -1
                 report["inputMuted"] = AudioDevices.inputMuted(id).map { $0 ? "yes" : "no" } ?? "unknown"
@@ -1073,6 +1075,7 @@ final class Studio: ObservableObject {
     func setStereoInput(_ on: Bool) {
         stereoInput = on
         UserDefaults.standard.set(on, forKey: "VE22StereoInput")
+        syncInputChannels()
         if on { sourceChannel = sourceChannel / 2 * 2 }
         restartAudioIfRunning()
     }
@@ -1082,6 +1085,7 @@ final class Studio: ObservableObject {
         guard uid != sourceUID else { return }
         sourceUID = uid
         sourceChannel = 0
+        syncInputChannels()
         restartAudioIfRunning()
     }
 
@@ -1099,6 +1103,34 @@ final class Studio: ObservableObject {
     }
 
     var stereoActive: Bool { stereoInput && inputIsMultichannel }
+
+    /// Mono input: the library, picker, chain and tests use the mono versions of plug-ins
+    /// (PluginLicenses.channelReason); plug-ins already in the chain switch to the version that fits.
+    func syncInputChannels() {
+        PluginLicenses.monoInput = !stereoActive
+        fitChainVersions()
+    }
+
+    /// Swaps chain plug-ins whose channel version doesn't fit the input ("SSLEQ (s)" with a mono
+    /// mic → "SSLEQ (m)"). Settings, bypass and place in the chain are kept.
+    func fitChainVersions() {
+        guard !plugins.isEmpty else { return }
+        var swapped: [String] = []
+        var updated = chain
+        for i in updated.indices {
+            let p = updated[i].plugin
+            guard PluginLicenses.channelReason(p) != nil, let fit = PluginLicenses.fittingVersion(p, in: plugins), fit.id != p.id else { continue }
+            swapped.append("\(p.name) → \(fit.name)")
+            PluginEditors.forget(updated[i].id)
+            updated[i].plugin = fit
+        }
+        guard !swapped.isEmpty else { return }
+        chain = updated
+        saveChainFile()
+        let note = (PluginLicenses.monoInput ? "The mic is mono, so the chain uses mono versions: " : "Switched to the versions that fit the input: ") + swapped.joined(separator: ", ")
+        chainStatus = note
+        record(note)
+    }
 
     /// Apple's voice processing runs: Voice mode, or echo cancellation in Performance.
     /// Never in Low Latency Mode or with the VE-22 pedal.
@@ -1395,7 +1427,10 @@ final class Studio: ObservableObject {
             if let data = try? JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys]), let text = String(data: data, encoding: .utf8) { print(text) }
             fflush(stdout)
         }
-        // What this Mac has for protected plug-ins (iLok, eLicenser, UA hardware), checked before each run.
+        // What this Mac has for protected plug-ins (iLok, eLicenser, UA hardware), checked before each
+        // run, and the input: with a mono mic only the mono versions of plug-ins are tested.
+        if audioDevices.isEmpty { refreshDevices() }
+        syncInputChannels()
         let licenses = PluginLicenses.refresh()
         file["licenses"] = ["iLok": licenses.iLokText, "eLicenser": licenses.eLicenserText, "uadHardware": licenses.uadText,
                             "steinbergActivationManager": licenses.steinbergActivation]
@@ -1455,7 +1490,8 @@ final class Studio: ObservableObject {
             let passed = effects.filter { (results[$0.id]?["status"] as? String) == "pass" }
             var reasons: [String: Int] = [:]
             for p in skipped { reasons[PluginLicenses.skipReason(p) ?? "", default: 0] += 1 }
-            emit(["effects": effects.count, "skipped": reasons, "licenses": file["licenses"] ?? [:],
+            emit(["effects": effects.count, "skipped": reasons, "licenses": file["licenses"] ?? [:], "monoInput": PluginLicenses.monoInput,
+                  "fits": effects.filter { PluginLicenses.skipReason($0) == nil }.map { $0.id },
                   "todo": todo.map { ["id": $0.id, "name": $0.name, "vendor": $0.vendor, "protection": PluginLicenses.protection($0)] },
                   "passed": passed.map { $0.id }])
             exit(0)
@@ -1550,7 +1586,9 @@ final class Studio: ObservableObject {
         var queue = batch
         func nextPlugin() {
             guard !queue.isEmpty else {
-                if only != nil { fflush(stdout); exit(0) }
+                // _exit: skips plug-ins' own teardown, which can crash after the test is done
+                // (Guitar Rig 6's Qt cleanup does).
+                if only != nil { fflush(stdout); _exit(0) }
                 combinations(); return
             }
             let plugin = queue.removeFirst()
@@ -1597,7 +1635,7 @@ final class Studio: ObservableObject {
             if let ids = chainIDs {
                 chains = [ids.compactMap { id in effects.first { $0.id == id } }]
                 if chains[0].count != ids.count {
-                    emit(["chain": ids.joined(separator: " → "), "status": "fail", "problems": ["not every plug-in is in the library"]]); exit(0)
+                    emit(["chain": ids.joined(separator: " → "), "status": "fail", "problems": ["not every plug-in is in the library"]]); _exit(0)
                 }
             } else {
                 let good = effects.filter { (results[$0.id]?["status"] as? String) == "pass" }
@@ -1617,7 +1655,7 @@ final class Studio: ObservableObject {
             func nextChain() {
                 guard !pending.isEmpty else {
                     file["chains"] = done; save()
-                    if chainIDs != nil { fflush(stdout); exit(0) }
+                    if chainIDs != nil { fflush(stdout); _exit(0) }
                     summary(); return
                 }
                 let list = pending.removeFirst()
@@ -1891,6 +1929,7 @@ final class Studio: ObservableObject {
             let fallback = AudioDevices.defaultDevice(input: false)
             monitorUID = (outputs.first(where: { $0.id == fallback && !$0.isVE22 }) ?? outputs.first(where: { !$0.isVE22 }))?.uid ?? ""
         }
+        syncInputChannels()
     }
 
     /// Asks for microphone access, which macOS requires for any audio input.
@@ -2019,7 +2058,8 @@ final class Studio: ObservableObject {
     /// Puts plug-ins into the rack at a slot: an empty slot is filled, otherwise they go in front of it.
     func dropPlugins(_ ids: [String], at index: Int) {
         warnAboutUAD(ids)
-        let found = ids.compactMap { id in plugins.first { $0.id == id } }
+        // The version that fits the input (a stereo version dropped with a mono mic goes in as mono).
+        let found = ids.compactMap { id in plugins.first { $0.id == id } }.map { PluginLicenses.fittingVersion($0, in: plugins) ?? $0 }
         guard !found.isEmpty else { return }
         var cells = chainLayout
         var i = min(max(0, index), cells.count)
@@ -2191,11 +2231,16 @@ final class Studio: ObservableObject {
 
     /// Shows and shares what went wrong last time (crash, freeze, force-quit), and freezes from now on.
     func reportCrashes() {
+        // Crashes of test runs (one launch per plug-in) are logged and shared, but the banner is
+        // for this app's own problems.
         let found = CrashWatch.shared.found
-        if let last = found.last {
-            crashNotice = last.summary + (found.count > 1 ? " — and \(found.count - 1) more since last time" : "")
+        if !found.isEmpty {
             for r in found { record("Problem: " + r.summary + (r.frames.isEmpty ? "" : " at " + r.frames.prefix(3).joined(separator: " ← "))) }
             uploadResults("crash")
+        }
+        let own = found.filter { !$0.activity.hasPrefix("a test or another copy") }
+        if let last = own.last {
+            crashNotice = last.summary + (own.count > 1 ? " — and \(own.count - 1) more since last time" : "")
         }
         NotificationCenter.default.addObserver(forName: CrashWatch.problem, object: nil, queue: .main) { [weak self] note in
             guard let self = self, let r = note.object as? CrashRecord else { return }
@@ -2695,7 +2740,20 @@ final class Studio: ObservableObject {
 
     /// Plays a system sound straight to the Mac's output (so it's heard even with
     /// input monitoring off) and calls `then` once it has died away.
+    /// Automated runs from the command line make no sound at all (no chimes, monitored output,
+    /// ringtone or playback; the click goes round inside the app). `--with-sound` opts back in.
+    static let silentTests: Bool = {
+        let args = CommandLine.arguments
+        let testFlags = ["--selftest", "--checklist", "--chaintest", "--plugintest", "--plugintest-all", "--plugintest-one",
+                         "--plugintest-chain", "--plugintest-list", "--freezetest"]
+        return testFlags.contains(where: args.contains) && !args.contains("--with-sound")
+    }()
+
     func chime(_ name: String, then: (() -> Void)? = nil) {
+        if Self.silentTests {
+            if let then = then { DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { then() } }
+            return
+        }
         let sound = NSSound(named: NSSound.Name(name))
         chimeSound = sound
         sound?.play()
@@ -2929,6 +2987,29 @@ final class Studio: ObservableObject {
                 measuring = false
                 audioCheck = "Click test: audio didn't start — \(audioStatus)"
                 chime(Self.doneChime)
+                return
+            }
+            if Self.silentTests {
+                // Silent: the beep goes round inside the app (input → plug-ins → output), and the
+                // hardware part is what macOS reports for the devices.
+                loop.start(Studio.toneBurst(sampleRate: loop.sampleRate), internalLoop: true)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [self] in
+                    let recording = loop.take()
+                    measuring = false
+                    lastClickWave = Studio.envelope(recording, points: 240)
+                    let rate = loop.sampleRate
+                    if let k = Studio.findBurstIndex(in: recording, sampleRate: rate), loop.injectedAt > 0, loop.recordStart > 0 {
+                        lastClickMarker = Double(k) / Double(max(1, recording.count))
+                        let inside = Double(AudioConvertHostTimeToNanos(loop.recordStart)) / 1e9 + Double(k) / rate
+                            - Double(AudioConvertHostTimeToNanos(loop.injectedAt)) / 1e9
+                        let hardware = audioHealth.hardware
+                        audioCheck = String(format: "Click test (silent, inside the app): %.1f ms from the input through the plug-ins to the output, plus %.1f ms the devices report — %.1f ms in all.",
+                                            max(0, inside) * 1000, hardware * 1000, (max(0, inside) + hardware) * 1000)
+                    } else {
+                        audioCheck = "Click test (silent): the beep didn't come round inside the app — the audio path isn't passing it."
+                    }
+                    if startedHere { stopAudio() }
+                }
                 return
             }
             loop.start(Studio.toneBurst(sampleRate: loop.sampleRate))

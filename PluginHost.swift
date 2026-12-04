@@ -727,8 +727,53 @@ enum PluginLicenses {
         try? JSONEncoder().encode(all).write(to: problemsURL, options: .atomic)
     }
 
+    // MARK: Channel versions (Waves and others ship "(m)", "(s)", "(m->s)", "(5->5)"…)
+
+    /// The input is mono (the built-in mic, or one channel of an interface): only mono-input
+    /// versions are used. Kept in step with Studio.stereoActive.
+    static var monoInput = true
+
+    /// The channel version in a plug-in's name: "m", "s", "m->s", "5->5"… (nil: one version for all).
+    static func channelVersion(_ p: VE22Plugin) -> String? {
+        guard p.name.hasSuffix(")"), let open = p.name.lastIndex(of: "(") else { return nil }
+        let v = p.name[p.name.index(after: open)..<p.name.index(before: p.name.endIndex)].lowercased()
+        return ["m", "s", "mono", "stereo"].contains(v) || v.contains("->") ? v : nil
+    }
+
+    /// The name without its channel version: "SSLEQ (s)" → "SSLEQ".
+    static func baseName(_ p: VE22Plugin) -> String {
+        guard channelVersion(p) != nil, let open = p.name.lastIndex(of: "(") else { return p.name }
+        return p.name[..<open].trimmingCharacters(in: .whitespaces)
+    }
+
+    /// The version of `p` that fits the input: itself when it fits, otherwise the same plug-in's
+    /// mono version, "(m->s)" first when `p` gives stereo out (keeps a reverb's width), then "(m)".
+    static func fittingVersion(_ p: VE22Plugin, in library: [VE22Plugin]) -> VE22Plugin? {
+        guard channelReason(p) != nil else { return p }
+        let base = baseName(p)
+        let siblings = library.filter { $0.id != p.id && $0.vendor == p.vendor && $0.format == p.format && baseName($0) == base && channelReason($0) == nil }
+        let stereoOut = channelVersion(p).map { $0 == "s" || $0 == "stereo" || $0.hasSuffix("->s") } ?? false
+        let order = stereoOut ? ["m->s", "m", "mono"] : ["m", "mono", "m->s"]
+        for v in order { if let match = siblings.first(where: { channelVersion($0) == v }) { return match } }
+        return siblings.first
+    }
+
+    /// Why a channel version doesn't fit the input: surround always, stereo-input with a mono mic.
+    static func channelReason(_ p: VE22Plugin) -> String? {
+        guard let v = channelVersion(p) else { return nil }
+        if v.contains("->") {
+            let parts = v.components(separatedBy: "->")
+            if parts.contains(where: { ["5", "6", "7", "8"].contains($0) }) { return "Surround version" }
+            if monoInput && parts.first == "s" { return "Stereo version — the mic is mono" }
+            return nil
+        }
+        if monoInput && (v == "s" || v == "stereo") { return "Stereo version — the mic is mono" }
+        return nil
+    }
+
     /// Why automatic tests and the picker leave a plug-in out (nil: it can run here).
     static func skipReason(_ p: VE22Plugin) -> String? {
+        if let reason = channelReason(p) { return reason }
         if PluginInfo.needsUADHardware(p) && status.uadDevice == nil { return "Needs UAD hardware" }
         if licenseProblems[PluginInfo.testKey(p)] != nil || licenseProblems[p.id] != nil { return "License problem" }
         switch protection(p) {

@@ -1137,6 +1137,8 @@ final class SamplePlayer {
                 self.position += 1
             }
             self.meter.note(l, frames)
+            // Silent tests: the meter and timing run as usual, the output gets silence.
+            if LoopTest.startSilent { memset(l, 0, frames * 4); memset(r, 0, frames * 4) }
         }
     }
 
@@ -1165,8 +1167,27 @@ final class LoopTest {
     /// The same input after the plug-ins (chain test), recorded alongside the raw mic.
     private var processed: UnsafeMutablePointer<Float>
     private var processedCount = 0
-    /// Silences the monitored audio while recording, so it can't feed back (chain test).
-    var silenceOutput = false
+    /// Silences everything sent to the output: automated tests (`Studio.silentTests`) never make
+    /// a sound. `startSilent` sets it from the moment audio starts.
+    var silenceOutput = LoopTest.startSilent
+    static var startSilent = false
+    /// Internal loop (silent tests): the test sound goes into the input, right where the mic
+    /// enters the app, and `recording` is taken where audio leaves for the output. It measures
+    /// the app's own path, sample-exact, without a sound in the room.
+    private(set) var internalLoop = false
+    private var injectIndex = -1
+    /// When the sound went in (input host time), and where it sits in the processed recording.
+    private(set) var injectedAt: UInt64 = 0
+    private(set) var injectedFrame = -1
+    /// The loudest sample handed to the output device since audio started: a silent test proves
+    /// it made no sound when this stays 0.
+    private(set) var sentPeak: Float = 0
+
+    private func notePeak(_ l: UnsafeMutablePointer<Float>, _ r: UnsafeMutablePointer<Float>, _ n: Int) {
+        var p = sentPeak
+        for i in 0..<n { p = max(p, abs(l[i]), abs(r[i])) }
+        sentPeak = p
+    }
     let sampleRate: Double
 
     init(sampleRate: Double) {
@@ -1184,11 +1205,16 @@ final class LoopTest {
         lock.deinitialize(count: 1); lock.deallocate()
     }
 
-    /// Main thread: starts recording now and plays `sound` on the next output cycle.
-    func start(_ sound: [Float]) {
+    /// Main thread: starts recording now and plays `sound` on the next output cycle, or with
+    /// `internalLoop` puts it into the next input block instead (nothing is heard).
+    func start(_ sound: [Float], internalLoop: Bool = false) {
         os_unfair_lock_lock(lock)
         tone = sound
-        playIndex = 0
+        self.internalLoop = internalLoop
+        playIndex = internalLoop ? -1 : 0
+        injectIndex = internalLoop ? 0 : -1
+        injectedAt = 0
+        injectedFrame = -1
         playedAt = 0
         recorded = 0
         processedCount = 0
@@ -1199,9 +1225,19 @@ final class LoopTest {
 
     /// Audio thread, output side: mixes the test sound in.
     func play(_ l: UnsafeMutablePointer<Float>, _ r: UnsafeMutablePointer<Float>, _ n: Int, host: UInt64) {
-        guard os_unfair_lock_trylock(lock) else { return }
-        defer { os_unfair_lock_unlock(lock) }
-        if silenceOutput && armed { memset(l, 0, n * 4); memset(r, 0, n * 4) }
+        // Silence first, even when the lock is busy: a silent test must never leak sound.
+        guard os_unfair_lock_trylock(lock) else {
+            if silenceOutput { memset(l, 0, n * 4); memset(r, 0, n * 4) }
+            return
+        }
+        defer { notePeak(l, r, n); os_unfair_lock_unlock(lock) }
+        // Internal loop: record what would have been played, before silencing it.
+        if internalLoop && armed {
+            if recorded == 0 { recordStart = host }
+            let count = min(n, capacity - recorded)
+            if count > 0 { memcpy(recording + recorded, l, count * 4); recorded += count }
+        }
+        if silenceOutput { memset(l, 0, n * 4); memset(r, 0, n * 4) }
         guard playIndex >= 0 else { return }
         if playIndex == 0 { playedAt = host }
         var i = 0
@@ -1214,11 +1250,29 @@ final class LoopTest {
         if playIndex >= tone.count { playIndex = -1 }
     }
 
-    /// Audio thread, input side: records the raw mic.
+    /// Audio thread, input side, after the mic is copied in and before the plug-ins: the internal
+    /// loop's test sound goes in here.
+    func inject(_ l: UnsafeMutablePointer<Float>, _ r: UnsafeMutablePointer<Float>, _ n: Int, host: UInt64) {
+        guard os_unfair_lock_trylock(lock) else { return }
+        defer { os_unfair_lock_unlock(lock) }
+        guard armed, internalLoop, injectIndex >= 0 else { return }
+        if injectIndex == 0 { injectedAt = host; injectedFrame = processedCount }
+        var i = 0
+        while i < n && injectIndex < tone.count {
+            l[i] += tone[injectIndex]
+            r[i] += tone[injectIndex]
+            i += 1
+            injectIndex += 1
+        }
+        if injectIndex >= tone.count { injectIndex = -1 }
+    }
+
+    /// Audio thread, input side: records the raw mic (not in the internal loop: there `recording`
+    /// is the output side).
     func record(_ p: UnsafePointer<Float>, _ n: Int, host: UInt64) {
         guard os_unfair_lock_trylock(lock) else { return }
         defer { os_unfair_lock_unlock(lock) }
-        guard armed else { return }
+        guard armed, !internalLoop else { return }
         if recorded == 0 { recordStart = host }
         let count = min(n, capacity - recorded)
         if count > 0 { memcpy(recording + recorded, p, count * 4); recorded += count }
@@ -1244,7 +1298,7 @@ final class LoopTest {
     /// Main thread: what was recorded so far.
     func take() -> [Float] {
         os_unfair_lock_lock(lock)
-        defer { armed = false; silenceOutput = false; os_unfair_lock_unlock(lock) }
+        defer { armed = false; silenceOutput = LoopTest.startSilent; os_unfair_lock_unlock(lock) }
         return Array(UnsafeBufferPointer(start: recording, count: recorded))
     }
 }
@@ -1393,6 +1447,7 @@ final class AudioRouter {
                 watch.note(p, n)
                 loop.record(p, n, host: host)
                 AudioRouter.copy(p, gain.pointee, l, r, n)
+                loop.inject(l, r, n, host: host)
                 AudioRouter.run(l, r, mono, n, before: before, processor: processor, after: after)
                 loop.recordProcessed(l, n)
             }
@@ -1437,6 +1492,7 @@ final class AudioRouter {
                 } else {
                     AudioRouter.copy(p, gain.pointee, l, r, n)
                 }
+                loop.inject(l, r, n, host: host)
                 AudioRouter.run(l, r, mono, n, before: before, processor: processor, after: after)
                 loop.recordProcessed(l, n)
                 guardian.process(l, r, n, sampleRate: duplexRate)
@@ -1488,6 +1544,7 @@ final class AudioRouter {
                 } else {
                     AudioRouter.copy(p, gain.pointee, left, right, n)
                 }
+                loop.inject(left, right, n, host: host)
                 AudioRouter.run(left, right, mono, n, before: before, processor: processor, after: after)
                 loop.recordProcessed(left, n)
                 ring.write(left: left, right: right, frames: n)
