@@ -27,6 +27,47 @@ enum AUScanner {
         return result.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
     }
 
+    /// Instruments and generators installed as Audio Units, by name (cleaned for matching).
+    static func instrumentNames() -> [String] {
+        var names: [String] = []
+        for type in [kAudioUnitType_MusicDevice, kAudioUnitType_Generator] {
+            let any = AudioComponentDescription(componentType: type, componentSubType: 0, componentManufacturer: 0,
+                                                componentFlags: 0, componentFlagsMask: 0)
+            // Both "One" and "FabFilter One": VST3 names often include the maker.
+            for c in AVAudioUnitComponentManager.shared().components(matching: any) {
+                names.append(matchName(c.name))
+                names.append(matchName(c.manufacturerName + c.name))
+            }
+        }
+        return names.filter { !$0.isEmpty }
+    }
+
+    /// A plug-in name reduced for matching across formats: letters and digits only,
+    /// without Universal Audio's "uaudio"/"uadx"/"uad" prefixes.
+    static func matchName(_ s: String) -> String {
+        var n = s.lowercased().filter { $0.isLetter || $0.isNumber }
+        for prefix in ["uaudio", "uadx", "uad"] where n.hasPrefix(prefix) && n.count > prefix.count + 3 { n = String(n.dropFirst(prefix.count)); break }
+        return n
+    }
+
+    /// Leaves out instruments: they make sound from MIDI and can't process a voice.
+    /// Audio Units are only scanned as effects; a VST3 is an instrument when its
+    /// category says so or it matches an installed Audio Unit instrument by name.
+    static func withoutInstruments(_ list: [VE22Plugin], instruments: [String] = instrumentNames()) -> (kept: [VE22Plugin], dropped: [VE22Plugin]) {
+        func isInstrument(_ p: VE22Plugin) -> Bool {
+            if p.format == .au { return ![kAudioUnitType_Effect, kAudioUnitType_MusicEffect].contains(p.auType ?? kAudioUnitType_Effect) }
+            if p.category.localizedCaseInsensitiveContains("instrument") { return true }
+            // A VST3 that runs as an Audio Unit effect isn't an instrument.
+            if p.auType != nil { return false }
+            let n = matchName(p.name)
+            guard n.count >= 4 else { return false }
+            return instruments.contains { $0 == n || $0.contains(n) || ($0.count >= 4 && n.contains($0)) }
+        }
+        var kept: [VE22Plugin] = [], dropped: [VE22Plugin] = []
+        for p in list { if isInstrument(p) { dropped.append(p) } else { kept.append(p) } }
+        return (kept, dropped)
+    }
+
     /// Most VST3 plug-ins on a Mac also install an Audio Unit of the same
     /// plug-in. Links each VST3 to that Audio Unit so it can run in the chain.
     static func linkTwins(_ list: [VE22Plugin]) -> [VE22Plugin] {
@@ -71,6 +112,9 @@ final class PluginChain {
         var bypassed: Bool
         /// Average share of real time this plug-in takes (1 = all of it).
         var cost = 0.0
+        /// Result of the last render, and how many renders failed (audio passes through untouched then).
+        var lastStatus: OSStatus = noErr
+        var failedRenders = 0
 
         init(item: VE22ChainItem, unit: AUAudioUnit, format: AVAudioFormat) {
             self.item = item
@@ -133,6 +177,10 @@ final class PluginChain {
                         if unit.renderResourcesAllocated { unit.deallocateRenderResources() }
                         if unit.inputBusses.count > 0 { try unit.inputBusses[0].setFormat(format) }
                         if unit.outputBusses.count > 0 { try unit.outputBusses[0].setFormat(format) }
+                        // Audio Units load with their input switched off: without this they never
+                        // ask for the audio, every render fails, and the voice passes untouched.
+                        if unit.inputBusses.count > 0 { unit.inputBusses[0].isEnabled = true }
+                        if unit.outputBusses.count > 0 { unit.outputBusses[0].isEnabled = true }
                         unit.maximumFramesToRender = 4096
                         try unit.allocateRenderResources()
                         loaded[index] = Slot(item: item, unit: unit, format: format)
@@ -158,6 +206,9 @@ final class PluginChain {
                 slot.cost = slot.cost * 0.95 + used / (Double(n) / sampleRate) * 0.05
             }
             guard let inChannels = slot.input.floatChannelData, let outChannels = slot.output.floatChannelData else { continue }
+            // The buffers must say how much audio they hold, or the render is refused.
+            slot.input.frameLength = AVAudioFrameCount(n)
+            slot.output.frameLength = AVAudioFrameCount(n)
             memcpy(inChannels[0], left, n * 4)
             memcpy(inChannels[1], right, n * 4)
             let list = UnsafeMutableAudioBufferListPointer(slot.output.mutableAudioBufferList)
@@ -170,7 +221,8 @@ final class PluginChain {
             time.mSampleTime = sampleTime
             time.mFlags = .sampleTimeValid
             let status = slot.render(&flags, &time, AUAudioFrameCount(n), 0, slot.output.mutableAudioBufferList, slot.pull)
-            guard status == noErr else { continue }
+            slot.lastStatus = status
+            guard status == noErr else { slot.failedRenders += 1; continue }
             if list.count > 0, let l = list[0].mData { memcpy(left, l, n * 4) }
             if list.count > 1, let r = list[1].mData { memcpy(right, r, n * 4) } else if list.count > 0, let l = list[0].mData { memcpy(right, l, n * 4) }
         }
@@ -317,5 +369,155 @@ enum PluginWindows {
     static func closeAll() {
         for window in open.values { window.close() }
         open = [:]
+    }
+}
+
+
+/// What the hover card shows about a plug-in: its icon and a few facts.
+enum PluginInfo {
+    private static var icons: [String: NSImage] = [:]
+    private static var components: [String: AVAudioUnitComponent] = [:]
+
+    private static func component(_ p: VE22Plugin) -> AVAudioUnitComponent? {
+        if let c = components[p.id] { return c }
+        guard let d = AUScanner.description(p) else { return nil }
+        let c = AVAudioUnitComponentManager.shared().components(matching: d).first
+        components[p.id] = c
+        return c
+    }
+
+    /// The plug-in's own icon: the Audio Unit's, else its bundle's.
+    static func icon(_ p: VE22Plugin) -> NSImage? {
+        if let icon = icons[p.id] { return icon }
+        var icon = component(p)?.icon
+        if icon == nil, let path = p.path ?? component(p)?.componentURL?.path {
+            icon = NSWorkspace.shared.icon(forFile: path)
+        }
+        if let icon = icon { icons[p.id] = icon }
+        return icon
+    }
+
+    /// UAD-2 plug-ins run on Universal Audio's DSP hardware; without it each one shows a
+    /// "no device" dialog when it loads. (UADx plug-ins run on the Mac and aren't these.)
+    static func needsUADHardware(_ p: VE22Plugin) -> Bool {
+        let vendor = p.vendor.lowercased()
+        guard (vendor == "universal audio" || vendor == "uaudio"), !p.name.lowercased().hasPrefix("uadx") else { return false }
+        return p.name.hasPrefix("UAD ") || p.name == "Console Recall" || vendor == "uaudio"
+    }
+
+    /// Checked once per run: plugging in an Apollo means restarting the app anyway.
+    static let uadHardwareConnected = AudioDevices.hasUADHardware()
+
+    static func kind(_ p: VE22Plugin) -> String {
+        switch p.auType {
+        case kAudioUnitType_MusicEffect?: return "Music effect"
+        case kAudioUnitType_Effect?: return "Effect"
+        default: return p.format == .vst3 ? "VST3 plug-in" : "Audio Unit"
+        }
+    }
+
+    /// Sweep results are kept under the Audio Unit a plug-in runs as.
+    static func testKey(_ p: VE22Plugin) -> String {
+        guard p.format == .vst3, let t = p.auType, let s = p.auSubtype, let m = p.auManufacturer else { return p.id }
+        return "AU:\(t)-\(s)-\(m)"
+    }
+}
+
+/// The card beside a plug-in while the mouse rests on it.
+struct PluginHoverCard: View {
+    let plugin: VE22Plugin
+    @ObservedObject var m: Studio
+
+    private var facts: String {
+        [plugin.format.rawValue, PluginInfo.kind(plugin), plugin.category, plugin.version.isEmpty ? "" : "v" + plugin.version]
+            .filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                PluginIcon(plugin: plugin, size: 48)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(plugin.name).font(.headline).lineLimit(2)
+                    Text(plugin.vendor).font(.caption).foregroundColor(.secondary)
+                }
+            }
+            Text(facts).font(.caption).foregroundColor(.secondary)
+            if PluginInfo.needsUADHardware(plugin) && !PluginInfo.uadHardwareConnected {
+                Label("Needs UA hardware (Apollo or UAD-2) — none connected", systemImage: "cpu")
+                    .font(.caption).foregroundColor(.orange)
+            } else {
+                Label(plugin.hostable ? "Runs in the vocal chain" : "Needs its Audio Unit version to run",
+                      systemImage: plugin.hostable ? "checkmark.circle" : "exclamationmark.circle")
+                    .font(.caption).foregroundColor(plugin.hostable ? .green : .orange)
+            }
+            PluginTestLine(result: m.pluginTestResult(plugin))
+        }
+        .padding(12)
+        .frame(width: 270, alignment: .leading)
+    }
+}
+
+/// The plug-in's icon, or a waveform when it has none.
+struct PluginIcon: View {
+    let plugin: VE22Plugin
+    var size: CGFloat = 32
+
+    var body: some View {
+        Group {
+            if let icon = PluginInfo.icon(plugin) {
+                Image(nsImage: icon).resizable().aspectRatio(contentMode: .fit)
+            } else {
+                Image(systemName: "waveform").font(.system(size: size * 0.5)).foregroundColor(.secondary)
+            }
+        }
+        .frame(width: size, height: size)
+    }
+}
+
+/// What the plug-in sweep found, if it has run.
+struct PluginTestLine: View {
+    let result: (status: String, notes: [String])?
+
+    var body: some View {
+        Group {
+            if let r = result {
+                VStack(alignment: .leading, spacing: 2) {
+                    Label(r.status == "pass" ? "Tested: audio passes through properly" : r.status == "warn" ? "Tested: works, with a note"
+                            : r.status == "skipped" ? "Not tested" : "Tested: didn't work",
+                          systemImage: r.status == "pass" ? "checkmark.seal" : r.status == "warn" ? "exclamationmark.triangle" : r.status == "skipped" ? "minus.circle" : "xmark.octagon")
+                        .font(.caption).foregroundColor(r.status == "pass" ? .green : r.status == "warn" ? .yellow : r.status == "skipped" ? .secondary : .red)
+                    if !r.notes.isEmpty { Text(r.notes.joined(separator: "; ")).font(.caption2).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true) }
+                }
+            }
+        }
+    }
+}
+
+/// Shows the hover card beside the view after the mouse rests on it for a moment.
+struct PluginHoverModifier: ViewModifier {
+    let plugin: VE22Plugin
+    let m: Studio
+    var edge: Edge = .trailing
+    @State private var hovering = false
+    @State private var shown = false
+
+    func body(content: Content) -> some View {
+        content
+            .onHover { inside in
+                hovering = inside
+                if inside {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { if hovering { shown = true } }
+                } else {
+                    shown = false
+                }
+            }
+            .popover(isPresented: $shown, arrowEdge: edge) { PluginHoverCard(plugin: plugin, m: m) }
+    }
+}
+
+extension View {
+    func pluginHoverCard(_ plugin: VE22Plugin, _ m: Studio, edge: Edge = .trailing) -> some View {
+        modifier(PluginHoverModifier(plugin: plugin, m: m, edge: edge))
     }
 }

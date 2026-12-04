@@ -241,6 +241,20 @@ enum AudioDevices {
         return String(chars)
     }
 
+    /// A Universal Audio interface with UAD DSP is connected (Apollo, Arrow, Satellite…;
+    /// Volt has no DSP), so UAD-2 plug-ins can run.
+    static func hasUADHardware() -> Bool {
+        var addr = address(kAudioHardwarePropertyDevices)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size) == noErr else { return false }
+        var ids = [AudioDeviceID](repeating: 0, count: Int(size) / MemoryLayout<AudioDeviceID>.size)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &ids) == noErr else { return false }
+        return ids.contains { id in
+            let maker = string(id, kAudioObjectPropertyManufacturer).lowercased(), name = string(id, kAudioObjectPropertyName).lowercased()
+            return (maker.contains("universal audio") || name.contains("apollo") || name.contains("uad-2")) && !name.contains("volt")
+        }
+    }
+
     /// The Mac's own audio (built-in mic, speakers, headphone jack).
     static func isBuiltIn(_ id: AudioDeviceID) -> Bool {
         u32(id, kAudioDevicePropertyTransportType, kAudioObjectPropertyScopeGlobal) == kAudioDeviceTransportTypeBuiltIn

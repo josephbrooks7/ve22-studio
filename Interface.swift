@@ -15,6 +15,12 @@ import UniformTypeIdentifiers
             let seconds = CommandLine.arguments.dropFirst(i + 1).first.flatMap(Double.init) ?? 6
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { Studio.shared.runSelfTest(seconds: seconds) }
         }
+        if let i = CommandLine.arguments.firstIndex(of: "--plugintest-all") {
+            let limit = CommandLine.arguments.dropFirst(i + 1).first.flatMap(Int.init)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { Studio.shared.runPluginSweep(maxPlugins: limit) }
+        } else if CommandLine.arguments.contains("--plugintest") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { Studio.shared.runPluginTestOnly() }
+        }
         // `VE22Studio --checklist`: the testing checklist items that need no clicking.
         if CommandLine.arguments.contains("--checklist") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { Studio.shared.runChecklist() }
@@ -759,6 +765,7 @@ struct ChainView: View {
     private func row(_ p: VE22Plugin) -> some View {
         let on = selected.contains(p.id)
         return HStack(spacing: 8) {
+            PluginIcon(plugin: p, size: 22)
             Text(p.format.rawValue).font(.caption2.bold()).padding(.horizontal, 4).padding(.vertical, 1)
                 .background(p.format == .au ? Color.blue.opacity(0.25) : Color.purple.opacity(0.25)).cornerRadius(3)
             VStack(alignment: .leading, spacing: 1) {
@@ -771,6 +778,7 @@ struct ChainView: View {
         .background(RoundedRectangle(cornerRadius: 8).fill(on ? Color.accentColor : Color.secondary.opacity(0.08)))
         .foregroundColor(on ? .white : .primary)
         .contentShape(Rectangle())
+        .pluginHoverCard(p, m)
         .onTapGesture(count: 2) { m.addPlugins([p.id]) }
         .onTapGesture { click(p) }
         .onDrag {
@@ -908,6 +916,7 @@ struct PluginPicker: View {
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .pluginHoverCard(p, m)
                     }
                 }
             }
@@ -1048,7 +1057,7 @@ struct RackCell: View {
         .contentShape(RoundedRectangle(cornerRadius: 22))
         .onTapGesture { m.openPlugin(item.id) }
         .overlay(removeBadge, alignment: .topLeading)
-        .help("Click to open \(item.plugin.name)")
+        .pluginHoverCard(item.plugin, m)
     }
 }
 
@@ -1129,6 +1138,7 @@ struct ChainSlotRow: View {
                 Text(item.plugin.name).bold().opacity(item.bypassed ? 0.5 : 1)
                 Text("\(item.plugin.vendor) • \(item.plugin.format.rawValue)").font(.caption2).foregroundColor(.secondary)
             }
+            .pluginHoverCard(item.plugin, m)
             Spacer()
             Toggle("On", isOn: Binding(get: { !item.bypassed }, set: { m.setBypass(item.id, !$0) }))
                 .toggleStyle(.switch).labelsHidden()
