@@ -146,6 +146,11 @@ Results are also uploaded to Supabase project `ihtmurlzfwlwzxrmwtqt`, table
   faster plug-ins of the same kind you have (`fasterAlternatives`, from plugin-audio-tests.json); the status
   names the slowest plug-in. Chain test part 8: a 3-plug-in chain's delay is the sum, and bypassing any or
   all of them never moves the sound in time.
+- Test runs never save the rack (`persistChain`/`persistLayout` skip when `Studio.silentTests`): a measurement
+  run emptied the user's chain.json while their app was open (Dec 4).
+- With the built-in mic as input (headphones leak into it too), the feedback guard always notches ringing
+  pitches (from −18 dB, level wobble up to 35 %, pitch within 5 %) instead of muting; a sung note with
+  vibrato is left alone (`--feedbacktest`). `--chainlog` prints the ringing check each second.
 - Feedback guard: ignores the first 1.5 s after audio starts (a sample-rate switch clicked loudly and muted
   the output by mistake); a restart clears a leftover "Feedback detected" message. `--chainlog` shows
   "MUTED by the feedback guard" and "mic to ears N ms".

@@ -274,7 +274,7 @@ extension Studio {
             for item in chain where !userItems.contains(where: { $0.id == item.id }) { PluginEditors.forget(item.id) }
             chain = saved.chain
             chainLayout = saved.layout
-            UserDefaults.standard.set(saved.layout, forKey: "VE22ChainLayout")
+            persistLayout(saved.layout)
             persistChain()
             try? FileManager.default.removeItem(at: chainTestBackupURL)
             lowLatencyMode = saved.low
@@ -320,7 +320,7 @@ extension Studio {
               let file = try? JSONDecoder().decode(VE22ChainFile.self, from: data) else { return }
         chain = file.items
         chainLayout = file.name.isEmpty ? [] : file.name.components(separatedBy: "\n")
-        UserDefaults.standard.set(chainLayout, forKey: "VE22ChainLayout")
+        persistLayout(chainLayout)
         persistChain()
         try? FileManager.default.removeItem(at: chainTestBackupURL)
     }

@@ -861,6 +861,9 @@ final class Studio: ObservableObject {
         let outDiff = router.finish.takeDiff()
         line += outDiff > 1e-7 ? String(format: " | at the output L/R differ %.0f dB", 20 * log10(outDiff)) : " | at the output L = R"
         if router.feedback.muted { line += " | MUTED by the feedback guard" }
+        let fb = router.feedback
+        line += String(format: " | ringing check: out %.0f dB, level wobble %.0f%%, pitch wobble %.0f%%, notches %d%@",
+                       20 * log10(max(fb.lastLevel, 1e-6)), fb.lastLevelSpread * 100, fb.lastPitchSpread * 100, fb.notchCount, fb.notchMode ? "" : " (mute mode)")
         if let t = totalDelayMs { line += String(format: " | mic to ears %.0f ms", t) }
         print(line + " | " + (live.isEmpty ? "no plug-ins in the chain" : live))
         fflush(stdout)
@@ -2380,7 +2383,7 @@ final class Studio: ObservableObject {
         }
         if cells != chainLayout {
             chainLayout = cells
-            UserDefaults.standard.set(cells, forKey: "VE22ChainLayout")
+            persistLayout(cells)
         }
     }
 
@@ -2394,7 +2397,7 @@ final class Studio: ObservableObject {
             items.append(item)
         }
         chainLayout = cells
-        UserDefaults.standard.set(cells, forKey: "VE22ChainLayout")
+        persistLayout(cells)
         // `added`: new items were appended to `chain` already, so comparing can't see them.
         let changed = added || items != chain
         chain = items
@@ -2683,7 +2686,15 @@ final class Studio: ObservableObject {
     }
 
     func persistChain() {
+        // Test runs never save the rack: they run while your app is open and would replace your chain
+        // (a plug-in measurement run emptied chain.json on Dec 4 while monitoring).
+        guard !Self.silentTests else { return }
         try? JSONEncoder().encode(chain).write(to: chainURL, options: .atomic)
+    }
+    /// Saves the rack's layout (not in test runs, like persistChain).
+    func persistLayout(_ cells: [String]) {
+        guard !Self.silentTests else { return }
+        UserDefaults.standard.set(cells, forKey: "VE22ChainLayout")
     }
 
     func saveChainFile() {
@@ -2790,7 +2801,9 @@ final class Studio: ObservableObject {
                 router.inputGain = Float(pow(10, inputTrimDB / 20))
                 applyRightTrim()
                 router.feedbackProtection = feedbackProtection
-                router.notchFeedback = speakerModeActive
+                // The built-in mic hears headphones too (a howl at +6 dB input gain, Dec 4): cut ringing
+                // pitches instead of muting whenever it's the input, whatever the output.
+                router.notchFeedback = speakerModeActive || (audioDevice(sourceUID).map { AudioDevices.isBuiltIn($0.id) } ?? false)
                 router.noiseSettings = noise
                 router.noiseProfile = noiseStore.profiles[sourceUID]
                 notchesSeen = 0

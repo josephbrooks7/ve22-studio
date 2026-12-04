@@ -973,6 +973,10 @@ final class FeedbackGuard {
     /// Pitches notched so far (Hz), in order; read from the main thread for the notice.
     private(set) var notchFrequencies = [Float](repeating: 0, count: FeedbackGuard.maxNotches)
     private(set) var notchCount = 0
+    /// The last ringing check, for the live log: output level (RMS), level and pitch wobble (fractions).
+    private(set) var lastLevel: Float = 0
+    private(set) var lastLevelSpread: Float = 0
+    private(set) var lastPitchSpread: Float = 0
     private var coeffs = [Float](repeating: 0, count: FeedbackGuard.maxNotches * 5)
     private var stateL = [Float](repeating: 0, count: FeedbackGuard.maxNotches * 4)
     private var stateR = [Float](repeating: 0, count: FeedbackGuard.maxNotches * 4)
@@ -1064,7 +1068,11 @@ final class FeedbackGuard {
             }
             // In speaker mode a tail with the mic quiet (−34 dB or less at any point) isn't feedback.
             let micHearsIt = !notchMode || !micQuiet
-            if mean > 0.45 && spread < mean * 0.15 && zMean > 0.002 && zSpread < zMean * 0.05 && micHearsIt {
+            lastLevel = mean; lastLevelSpread = mean > 0 ? spread / mean : 0; lastPitchSpread = zMean > 0 ? zSpread / zMean : 0
+            // Notch mode (built-in mic: headphones leak into it too) catches quieter howl that wobbles in
+            // level (from −18 dB, ±35 %); its pitch must still hold within 5 %, which a sung note doesn't.
+            let loud: Float = notchMode ? 0.12 : 0.45, steady: Float = notchMode ? 0.35 : 0.15
+            if mean > loud && spread < mean * steady && zMean > 0.002 && zSpread < zMean * 0.05 && micHearsIt {
                 stop(pitch: zMean * Float(sampleRate) / 2, sampleRate: sampleRate)
             }
         }
@@ -1148,6 +1156,20 @@ extension FeedbackGuard {
         }
         l.deallocate(); r.deallocate()
         report("a loud start (rate switch) doesn't mute", !g.muted && g.tripped == 0, "muted \(g.muted), tripped \(g.tripped)")
+        // Headphones leaking into the built-in mic: a quieter howl (−14 dB) whose level wobbles ±25 %.
+        let (h, hOut) = simulate(notch: true, seconds: 3, mic: 0.3) { k in
+            sine(1800, k, 0.28 * (1 + 0.25 * sin(2 * Float.pi * 3 * Float(k) / 44100)))
+        }
+        report("headphone leak: a quieter, wobbling howl is notched", h.notchCount >= 1 && !h.muted && hOut < 0.05,
+               String(format: "%d notch(es) at %.0f Hz, muted %@, now %.1f dB", h.notchCount, h.notchFrequencies[0], h.muted ? "yes" : "no", 20 * log10(max(hOut, 1e-9))))
+        // A held sung note: vibrato (5.5 Hz, ±3 % pitch) and a level that breathes — never notched.
+        var phase: Float = 0
+        let (v, _) = simulate(notch: true, seconds: 4, mic: 0.3) { k in
+            let t = Float(k) / 44100
+            phase += 2 * Float.pi * 440 * (1 + 0.03 * sin(2 * Float.pi * 5.5 * t)) / 44100
+            return 0.3 * (1 + 0.2 * sin(2 * Float.pi * 1.3 * t)) * sin(phase)
+        }
+        report("a held sung note with vibrato isn't touched", v.notchCount == 0 && !v.muted, "\(v.notchCount) notches, muted \(v.muted)")
         // A long reverb tail on a held note: steady pitch fading 30 dB a second, the mic quiet.
         let (c, _) = simulate(notch: true, seconds: 3, mic: 0.005) { k in
             let fade: Float = pow(10, -1.5 * Float(k) / 44100)
