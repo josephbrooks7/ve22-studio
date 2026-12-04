@@ -144,7 +144,14 @@ final class Studio: ObservableObject {
         if protectionNotice.contains("mic") || protectionNotice.contains("Microphone") { protectionNotice = "" }
         if audioCheck.contains("silence") || audioCheck.contains("didn't start") { audioCheck = "" }
         if audioStatus.contains("Microphone access is off") { audioStatus = "Microphone allowed. Turn on input monitoring (the I) to hear yourself." }
-        notice("Microphone allowed. If the mic meter stays still, quit VE22 Studio (⌘Q) and open it again — macOS sometimes only passes the mic to an app after a restart.")
+        if inputOpenedBeforeAllowed && !selfTesting {
+            // This run already opened the mic while it wasn't allowed: it would stay silent.
+            notice("Microphone allowed. Restarting VE22 Studio so macOS passes the mic to it…")
+            let resume = audioRunning
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [self] in restartApp(resumeMonitoring: resume) }
+            return
+        }
+        notice("Microphone allowed. Turn on input monitoring (the I) to hear yourself. If the mic stays silent, the app restarts itself once to pick it up.")
     }
 
     func tick() {
@@ -307,7 +314,7 @@ final class Studio: ObservableObject {
     @Published var running = false
     @Published var checks = 0
     @Published var replies = 0
-    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.20"
+    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.21"
     let updateURL = "https://github.com/josephbrooks7/ve22-studio/releases/latest/download/manifest.json"
     @Published var updateStatus = "No release feed configured"
     private var connectionMonitor: AnyCancellable?
@@ -738,6 +745,11 @@ final class Studio: ObservableObject {
         report["appMode"] = appMode.rawValue
         report["audioMode"] = audioMode.rawValue
         report["inputTrimDB"] = inputTrimDB
+        report["micMode"] = micMode.rawValue
+        report["overRangePeakDB"] = overRangePeak > 0 ? 20 * log10(Double(overRangePeak)) : -999
+        report["feedbackMuted"] = router.feedback.muted
+        report["feedbackTrips"] = router.feedback.tripped
+        report["outputBuiltInSpeakers"] = outputIsBuiltInSpeakers
         if let d = audioDevice(sourceUID) {
             report["device"] = d.name
             report["deviceRate"] = d.sampleRate
@@ -761,8 +773,16 @@ final class Studio: ObservableObject {
     /// Headless check for the terminal: turns on input monitoring, waits, then
     /// prints the mic report, the audio health and any problems as JSON, and quits.
     func runSelfTest(seconds: Double) {
+        selfTesting = true
+        // `--voice` / `--performance` pick the mic mode for this run only.
+        if CommandLine.arguments.contains("--voice") { micMode = .voice }
+        if CommandLine.arguments.contains("--performance") { micMode = .performance }
         refreshDevices()
         print("VE22 Studio \(installedVersion) self-test: \(Int(seconds)) s, mic \(audioDevice(sourceUID)?.name ?? "none") → \(audioDevice(monitorUID)?.name ?? "none"), permission \(microphoneStatus)")
+        fflush(stdout)
+        // Start chime, then listen once it has died away; done chime when listening stops.
+        chime(Self.startChime) { [self] in
+        print("Listening — talk or sing now.")
         fflush(stdout)
         startAudio()
         router.inputWatch.resetSession()
@@ -786,6 +806,12 @@ final class Studio: ObservableObject {
             report["dspLoad"] = h.dspLoad
             report["micPeakDB"] = report["rawPeak"].flatMap { $0 as? Double }.map { $0 > 0 ? 20 * log10($0) : -999 } ?? -999
             report["notice"] = protectionNotice
+            report["micMode"] = micMode.rawValue
+            report["voiceProcessing"] = h.voice
+            report["feedbackMuted"] = router.feedback.muted
+            report["feedbackTrips"] = router.feedback.tripped
+            report["outputBuiltInSpeakers"] = outputIsBuiltInSpeakers
+            report["inputTrimDB"] = inputTrimDB
             if JSONSerialization.isValidJSONObject(report),
                let data = try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]),
                let text = String(data: data, encoding: .utf8) {
@@ -793,8 +819,380 @@ final class Studio: ObservableObject {
             }
             fflush(stdout)
             stopAudio()
-            exit(0)
+            chime(Self.doneChime) { exit(0) }
         }
+        }
+    }
+
+    // MARK: Speaker and mic test (like Zoom's)
+
+    @Published var deviceTest: DeviceTestPhase = .idle
+    @Published var deviceTestSecondsLeft = 5
+    /// Live mic level during the mic test (linear peak).
+    @Published var deviceTestLevel: Float = 0
+    @Published var speakerTestResult = ""
+    @Published var micTestResult = ""
+    private var samplePlayer: SamplePlayer?
+    private var micRecorder: MicRecorder?
+    private var micTestUsedVoice = false
+    static let micTestSeconds = 5.0
+
+    /// Plays a ringtone through the chosen output, then asks whether you heard it.
+    func testSpeaker() {
+        guard deviceTest == .idle, !checking, !measuring else { return }
+        guard let out = audioDevice(monitorUID) else { speakerTestResult = "Choose an output first."; return }
+        if audioRunning { stopAudio() }
+        do {
+            let rate = 44100.0
+            let player = try SamplePlayer(device: out, pair: monitorPair, samples: Self.ringtone(sampleRate: rate), sampleRate: rate)
+            try player.start()
+            samplePlayer = player
+            deviceTest = .ringing
+            speakerTestResult = "Playing a ringtone through \(out.name)…"
+            DispatchQueue.main.asyncAfter(deadline: .now() + player.duration + 0.2) { [self] in
+                samplePlayer?.stop()
+                samplePlayer = nil
+                guard deviceTest == .ringing else { return }
+                deviceTest = .askHeard
+                speakerTestResult = "Did you hear the ringtone from \(out.name)?"
+            }
+        } catch {
+            speakerTestResult = "Couldn't play through \(out.name): \(error.localizedDescription)"
+        }
+    }
+
+    func answerSpeakerTest(heard: Bool) {
+        guard deviceTest == .askHeard else { return }
+        deviceTest = .idle
+        let name = audioDevice(monitorUID)?.name ?? "the output"
+        if heard {
+            speakerTestResult = "✓ Speaker works: you heard the ringtone from \(name)."
+        } else {
+            let channels = "\(monitorPair * 2 + 1)–\(monitorPair * 2 + 2)"
+            speakerTestResult = "Nothing heard from \(name). Check that it's the output you're listening to (choose another above if not), "
+                + "turn up the Mac's volume and the volume on the speakers, headphones or interface, and make sure nothing is muted. "
+                + "With an interface, check you're listening to outputs \(channels). Then test again."
+        }
+        saveDeviceTest(["kind": "speaker", "output": name, "outputPair": monitorPair, "heard": heard])
+    }
+
+    /// A short phone-like ring: two bursts of a fast two-note trill.
+    static func ringtone(sampleRate: Double) -> [Float] {
+        var out: [Float] = []
+        var phase = 0.0
+        for _ in 0..<2 {
+            let n = Int(0.9 * sampleRate)
+            for k in 0..<n {
+                let t = Double(k) / sampleRate
+                let frequency = Int(t * 16) % 2 == 0 ? 1046.5 : 1318.5
+                phase += 2 * Double.pi * frequency / sampleRate
+                let envelope = min(1, t / 0.01, (0.9 - t) / 0.03)
+                out.append(Float(0.3 * envelope * sin(phase)))
+            }
+            out += [Float](repeating: 0, count: Int(0.4 * sampleRate))
+        }
+        return out
+    }
+
+    /// Start chime, "Talk now" with a meter and a 5-second countdown, done chime,
+    /// then plays back what the app heard and judges the level.
+    func testMic() {
+        guard deviceTest == .idle, !checking, !measuring else { return }
+        guard let input = audioDevice(sourceUID) else { micTestResult = "Choose an input first."; return }
+        if audioRunning { stopAudio() }
+        // Through the built-in speakers the playback would reach the mic: Voice keeps that clean.
+        let voice = micMode == .voice || outputIsBuiltInSpeakers
+        micTestUsedVoice = voice
+        deviceTest = .getReady
+        micTestResult = "Get ready — talk after the chime."
+        chime(Self.startChime) { [self] in
+            guard deviceTest == .getReady else { return }
+            do {
+                let recorder = try MicRecorder(device: input, channel: sourceChannel, voice: voice, seconds: Self.micTestSeconds)
+                try recorder.start()
+                micRecorder = recorder
+            } catch {
+                deviceTest = .idle
+                micTestResult = "Couldn't record from \(input.name): \(error.localizedDescription)"
+                chime(Self.doneChime)
+                return
+            }
+            deviceTest = .recording
+            deviceTestSecondsLeft = Int(Self.micTestSeconds)
+            micTestResult = "Talk now…"
+            micTestTick(started: Date())
+        }
+    }
+
+    private func micTestTick(started: Date) {
+        guard deviceTest == .recording, let recorder = micRecorder else { return }
+        let level = recorder.meter.take()
+        deviceTestLevel = max(level, deviceTestLevel * 0.7)
+        let elapsed = Date().timeIntervalSince(started)
+        deviceTestSecondsLeft = max(1, Int((Self.micTestSeconds - elapsed).rounded(.up)))
+        if elapsed >= Self.micTestSeconds { finishMicTest(); return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [self] in micTestTick(started: started) }
+    }
+
+    /// Ends the recording (by itself after 5 s, or from Stop), then plays it back.
+    func finishMicTest() {
+        if deviceTest == .getReady { deviceTest = .idle; micTestResult = "Mic test stopped."; return }
+        guard deviceTest == .recording, let recorder = micRecorder else { return }
+        micRecorder = nil
+        let samples = recorder.stop()
+        let rate = recorder.sampleRate
+        let peak = recorder.watch.sessionPeak
+        let clipped = recorder.watch.sessionClipped
+        deviceTestLevel = 0
+        let input = audioDevice(sourceUID)?.name ?? "the mic"
+        let peakDB = peak > 0 ? 20 * log10(Double(peak)) : -999
+        let rms = samples.isEmpty ? 0 : (samples.reduce(0) { $0 + Double($1 * $1) } / Double(samples.count)).squareRoot()
+        let rmsDB = rms > 0 ? 20 * log10(rms) : -999
+        var verdict: String
+        var text: String
+        if peak == 0 {
+            verdict = "silent"
+            text = "The recording is silent — the Mac gave the app no sound from \(input). The mic report was sent."
+        } else {
+            if clipped >= 4 { verdict = "clipping"; text = String(format: "Clipping: your voice peaked at %+.0f dB and hit the top. ", peakDB) }
+            else if peakDB > 0 { verdict = "over range"; text = String(format: "Too hot: peaks at %+.0f dB, above full scale (logged as a bug). ", peakDB) }
+            else if peakDB < -30 { verdict = "too quiet"; text = String(format: "Too quiet: peaks at %.0f dB. Move closer or turn the mic up. ", peakDB) }
+            else { verdict = "good"; text = String(format: "Good level: peaks at %.0f dB. ", peakDB) }
+            if micTestUsedVoice {
+                text += "Recorded with Voice processing (it sets its own level), so the mic level was left alone."
+            } else if let note = setMicLevel(peak: Double(peak)) {
+                text += note
+            }
+        }
+        var entry: [String: Any] = ["kind": "mic", "input": input, "output": audioDevice(monitorUID)?.name ?? "",
+                                     "voiceProcessing": micTestUsedVoice, "sampleRate": rate, "seconds": Double(samples.count) / max(1, rate),
+                                     "peakDB": peakDB, "rmsDB": rmsDB, "clippedSamples": clipped, "verdict": verdict, "result": text]
+        entry["inputVolume"] = audioDevice(sourceUID).flatMap { AudioDevices.inputVolume($0.id) }.map { Double($0) } ?? -1
+        entry["inputTrimDB"] = inputTrimDB
+        saveDeviceTest(entry)
+        if peak == 0 { micGaveSilence() }
+        chime(Self.doneChime) { [self] in
+            guard peak > 0, let out = audioDevice(monitorUID) else { deviceTest = .idle; micTestResult = text; return }
+            // Played back as recorded; only turned down if it would go past full scale.
+            let scale: Float = peak > 0.9 ? 0.9 / peak : 1
+            do {
+                let player = try SamplePlayer(device: out, pair: monitorPair, samples: scale == 1 ? samples : samples.map { $0 * scale }, sampleRate: rate)
+                try player.start()
+                samplePlayer = player
+                deviceTest = .playingBack
+                micTestResult = "Playing back what the app heard…"
+                DispatchQueue.main.asyncAfter(deadline: .now() + player.duration + 0.2) { [self] in
+                    samplePlayer?.stop()
+                    samplePlayer = nil
+                    deviceTest = .idle
+                    micTestResult = text + (scale < 1 ? " (Played back turned down so it wouldn't distort.)" : "")
+                }
+            } catch {
+                deviceTest = .idle
+                micTestResult = text + " Couldn't play it back: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    /// Keeps speaker and mic test results in mic-tests.json and shares them like the audio check.
+    private func saveDeviceTest(_ entry: [String: Any]) {
+        let url = folder.appendingPathComponent("mic-tests.json")
+        var all = (try? Data(contentsOf: url)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [[String: Any]] } ?? []
+        var e = entry
+        e["date"] = ISO8601DateFormatter().string(from: Date())
+        e["version"] = installedVersion
+        all.append(e)
+        if all.count > 200 { all.removeFirst(all.count - 200) }
+        if let data = try? JSONSerialization.data(withJSONObject: all, options: [.prettyPrinted, .sortedKeys]) { try? data.write(to: url, options: .atomic) }
+        record("\((entry["kind"] as? String) == "speaker" ? "Speaker" : "Mic") test: " + ((entry["result"] as? String) ?? ((entry["heard"] as? Bool) == true ? "heard" : "not heard")))
+        uploadResults("mictest")
+    }
+
+    // MARK: Mic mode (Performance / Voice)
+
+    /// Performance: the untouched mic, lowest delay — for singing through the VE-22 and plug-ins.
+    /// Voice: Apple's voice processing, so the built-in mic and speakers work together without feedback.
+    @Published var micMode: MicMode = MicMode(rawValue: UserDefaults.standard.string(forKey: "VE22MicMode") ?? "") ?? .performance
+
+    func setMicMode(_ mode: MicMode) {
+        guard mode != micMode else { return }
+        micMode = mode
+        UserDefaults.standard.set(mode.rawValue, forKey: "VE22MicMode")
+        record("Mic mode: \(mode.rawValue)")
+        if audioRunning { stopAudio(); startAudio() }
+    }
+
+    /// The output plays through the Mac's own speakers, which the built-in mic hears.
+    var outputIsBuiltInSpeakers: Bool { audioDevice(monitorUID).map { AudioDevices.isBuiltInSpeakers($0.id) } ?? false }
+
+    /// A line about the mic mode for the current setup, shown under the switch.
+    var micModeAdvice: String {
+        if micMode == .voice {
+            if audioMode == .pedal { return "Voice mode works with the virtual VE-22 or dry; with the VE-22 pedal the mic stays untouched." }
+            return "Voice: echo cancellation, noise reduction and automatic level, so the built-in mic and speakers work together. It adds a little delay and reshapes your voice — not for singing through the effects. Uses the Mac's default input and output."
+        }
+        if outputIsBuiltInSpeakers { return "Use headphones to hear yourself. The mic hears the built-in speakers and can feed back — or switch to Voice for talking." }
+        return "Performance: your mic untouched — no echo cancellation, noise reduction or automatic level — with the lowest delay."
+    }
+
+    /// `VE22Studio --checklist`: runs the testing checklist items that need no
+    /// clicking — audio check, click test, plug-in scan, a plug-in window with
+    /// audio off — prints one JSON line per step, and quits. Leaves your chain
+    /// and presets alone.
+    func runChecklist() {
+        selfTesting = true
+        if CommandLine.arguments.contains("--voice") { micMode = .voice }
+        if CommandLine.arguments.contains("--performance") { micMode = .performance }
+        refreshDevices()
+        stopAudio()
+        var steps: [() -> Void] = []
+        func next() { if steps.isEmpty { fflush(stdout); exit(0) } else { steps.removeFirst()() } }
+        func report(_ step: String, _ ok: Bool, _ fields: [String: Any]) {
+            var r = fields
+            r["step"] = step
+            r["ok"] = ok
+            if let data = try? JSONSerialization.data(withJSONObject: r, options: [.sortedKeys]), let text = String(data: data, encoding: .utf8) { print(text) }
+            fflush(stdout)
+        }
+        func wait(_ seconds: Double, until done: @escaping () -> Bool, then: @escaping (Double) -> Void) {
+            let start = Date()
+            func poll() {
+                let t = Date().timeIntervalSince(start)
+                if done() || t > seconds { then(t) } else { DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { poll() } }
+            }
+            poll()
+        }
+        print("VE22 Studio \(installedVersion) checklist: mic \(audioDevice(sourceUID)?.name ?? "none") → \(audioDevice(monitorUID)?.name ?? "none"), permission \(microphoneStatus)")
+        steps.append { [self] in
+            let volumeBefore = audioDevice(sourceUID).flatMap { AudioDevices.inputVolume($0.id) }
+            checkAudio()
+            // Two seconds in, picture the app's own window, to see the "Talk now" countdown.
+            var snapshot = ""
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                guard let view = NSApp.windows.first(where: { $0.isVisible && $0.contentView != nil && PluginWindows.open.values.contains($0) == false })?.contentView,
+                      let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return }
+                view.cacheDisplay(in: view.bounds, to: rep)
+                let url = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("ve22-checklist-countdown.png")
+                if (try? rep.representation(using: .png, properties: [:])?.write(to: url)) != nil { snapshot = url.path }
+            }
+            wait(10, until: { !self.checking }) { t in
+                let volume = self.audioDevice(self.sourceUID).flatMap { AudioDevices.inputVolume($0.id) }
+                let ok = !self.checking && t <= 8 && !self.audioRunning
+                report("audio check", ok, ["seconds": t, "stoppedMonitoring": !self.audioRunning, "result": self.audioCheck,
+                                           "inputVolumeBefore": volumeBefore ?? -1, "inputVolumeAfter": volume ?? -1, "inputTrimDB": self.inputTrimDB,
+                                           "countdownSnapshot": snapshot])
+                next()
+            }
+        }
+        steps.append { [self] in
+            clickTest()
+            wait(6, until: { !self.measuring }) { t in
+                let ok = !self.measuring && self.audioCheck.contains(" ms from ")
+                report("click test", ok, ["seconds": t, "result": self.audioCheck, "waveformPoints": self.lastClickWave.count,
+                                          "beepMarked": self.lastClickMarker != nil])
+                if self.audioRunning { self.stopAudio() }
+                next()
+            }
+        }
+        steps.append { [self] in
+            // The ringtone plays; the "did you hear it?" answer is yours, so it isn't saved here.
+            testSpeaker()
+            wait(6, until: { self.deviceTest != .ringing }) { t in
+                let asked = self.deviceTest == .askHeard
+                report("speaker test", asked, ["seconds": t, "result": self.speakerTestResult])
+                self.deviceTest = .idle
+                next()
+            }
+        }
+        steps.append { [self] in
+            print("Mic test: talk after the chime.")
+            fflush(stdout)
+            testMic()
+            wait(20, until: { self.deviceTest == .idle }) { t in
+                report("mic test", self.deviceTest == .idle && !self.micTestResult.isEmpty,
+                       ["seconds": t, "voiceProcessing": self.micTestUsedVoice, "result": self.micTestResult])
+                next()
+            }
+        }
+        steps.append { [self] in
+            scanPlugins()
+            wait(120, until: { !self.scanning }) { t in
+                report("plug-in scan", !self.scanning && !self.plugins.isEmpty, ["seconds": t, "plugins": self.plugins.count, "result": self.chainStatus])
+                next()
+            }
+        }
+        steps.append { [self] in
+            // Apple's AUDelay is on every Mac; open its window without adding it to your chain.
+            guard let plugin = plugins.first(where: { $0.name.contains("AUDelay") }) ?? plugins.first(where: { $0.format == .au }) else {
+                report("plug-in window", false, ["result": "no Audio Unit found"]); next(); return
+            }
+            let item = VE22ChainItem(plugin: plugin, position: .before)
+            var problem: String?
+            PluginWindows.present(item) { problem = $0 }
+            wait(10, until: { PluginWindows.open[item.id] != nil || problem != nil }) { t in
+                let window = PluginWindows.open[item.id]
+                report("plug-in window", window?.isVisible == true && !self.audioRunning,
+                       ["seconds": t, "plugin": plugin.name, "audioRunning": self.audioRunning, "problem": problem ?? ""])
+                window?.close()
+                PluginEditors.forget(item.id)
+                next()
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { next() }
+    }
+
+    /// True while `--selftest` runs: no automatic restarts then.
+    private var selfTesting = false
+
+    /// Set when this run opened the mic before macOS allowed it. CoreAudio then
+    /// gives the app silence for the rest of the run, even after you click Allow.
+    private var inputOpenedBeforeAllowed = false
+
+    /// The mic gave pure digital silence. When macOS says the mic is allowed, the
+    /// cure is a fresh start of the app (resetting the permission can't help), so
+    /// restart by itself — at most once every 10 minutes, so it can never loop.
+    private func micGaveSilence() {
+        micSilenced = true
+        sendMicReport()
+        let allowed = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+        let lastRestart = UserDefaults.standard.double(forKey: "VE22LastMicRestart")
+        if allowed && !selfTesting && Date().timeIntervalSince1970 - lastRestart > 600 {
+            notice("The mic is allowed, but this run of the app opened it before macOS allowed it, so the Mac is giving it silence. Restarting VE22 Studio to get the mic back…")
+            let resume = audioRunning
+            // A moment for the mic report to upload first.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [self] in restartApp(resumeMonitoring: resume) }
+        } else if allowed {
+            notice("The mic is allowed, but the Mac is still giving the app silence. Click Restart VE22 Studio. If it's silent after that too, click Reset microphone permission and allow the mic when it asks.")
+        } else {
+            notice("The Mac is giving the app silence from the mic: the microphone isn't allowed for VE22 Studio. Click Reset microphone permission, then allow the mic when it asks.")
+        }
+    }
+
+    /// Quits and reopens the app — a fresh run is what gets a silent but allowed mic back.
+    /// Input monitoring comes back on by itself when `resumeMonitoring` is set.
+    func restartApp(resumeMonitoring: Bool) {
+        UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: "VE22LastMicRestart")
+        UserDefaults.standard.set(resumeMonitoring ? 2 : 1, forKey: "VE22RestartedForMic")
+        stopAudio()
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.createsNewApplicationInstance = true
+        NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: configuration) { app, _ in
+            DispatchQueue.main.async {
+                if app != nil { NSApplication.shared.terminate(nil) } else {
+                    UserDefaults.standard.set(0, forKey: "VE22RestartedForMic")
+                    self.notice("VE22 Studio couldn't reopen by itself. Quit it (⌘Q) and open it again — the mic comes back in a fresh start.")
+                }
+            }
+        }
+    }
+
+    /// After `restartApp`: says why the app restarted and turns monitoring back on.
+    func resumeAfterMicRestart() {
+        let mode = UserDefaults.standard.integer(forKey: "VE22RestartedForMic")
+        guard mode > 0 else { return }
+        UserDefaults.standard.set(0, forKey: "VE22RestartedForMic")
+        notice("VE22 Studio restarted to get the mic back." + (mode == 2 ? " Input monitoring is on again." : ""))
+        if mode == 2 { startAudio() }
     }
 
     /// Clears macOS's microphone decision for this app, so it asks again on the next launch.
@@ -831,6 +1229,7 @@ final class Studio: ObservableObject {
 
     /// Opens the microphone briefly so macOS registers the app and shows its prompt.
     func touchMicrophone() {
+        if AVCaptureDevice.authorizationStatus(for: .audio) != .authorized { inputOpenedBeforeAllowed = true }
         let engine = AVAudioEngine()
         let input = engine.inputNode
         let format = input.outputFormat(forBus: 0)
@@ -876,7 +1275,8 @@ final class Studio: ObservableObject {
             openMicrophoneSettings()
             notice("Turn VE22 Studio on in Privacy & Security › Microphone, then come back. If it isn't in the list, click Reset microphone permission.")
         default:
-            notice("The microphone is allowed. If you still hear nothing, click Reset microphone permission and allow it again.")
+            notice("The microphone is allowed. If the mic meter stays still, click Restart VE22 Studio — a fresh start is what gets the mic back.")
+            micSilenced = true
         }
         objectWillChange.send()
     }
@@ -1344,7 +1744,8 @@ final class Studio: ObservableObject {
             buildChains(sourceRate: sourceRate, afterRate: afterRate) { [self] in
             let route = AudioRoute(source: source, sourceChannel: sourceChannel, pedal: pedalDevice ?? source,
                                    returnPair: returnPair, monitor: monitor, monitorPair: monitorPair, mode: audioMode, processor: processor,
-                                   before: beforeChain, after: afterChain, bufferFrames: bufferChoice, adaptive: autoLatency)
+                                   before: beforeChain, after: afterChain, bufferFrames: bufferChoice, adaptive: autoLatency,
+                                   voice: micMode == .voice && audioMode != .pedal)
             do {
                 repairInputVolume()
                 if let id = audioDevice(sourceUID)?.id { AudioDevices.unmuteInput(id) }
@@ -1367,6 +1768,10 @@ final class Studio: ObservableObject {
                 UserDefaults.standard.set(sourceUID, forKey: "VE22AudioSource")
                 UserDefaults.standard.set(pedalUID, forKey: "VE22AudioPedal")
                 UserDefaults.standard.set(monitorUID, forKey: "VE22AudioMonitor")
+                if micMode == .voice && audioMode != .pedal { audioStatus += " · Voice" }
+                if micMode == .performance && outputIsBuiltInSpeakers {
+                    notice("Use headphones to hear yourself. The built-in mic hears the speakers and can feed back — or switch the mic to Voice for talking.")
+                }
             } catch {
                 router.stop()
                 audioRunning = false
@@ -1467,21 +1872,19 @@ final class Studio: ObservableObject {
         }
         // Mic gain: clipping happens before the app, so turn the input down.
         let (peak, clipped) = router.inputWatch.take()
-        // Digital silence for 3 seconds: macOS is withholding the microphone,
-        // which happens after an update until the permission is renewed.
+        // Digital silence for 3 seconds: macOS is withholding the microphone.
         if audioRunning && peak == 0 { silentChecks += 1 } else { silentChecks = 0 }
         if silentChecks == 6 && !micSilenced {
-            micSilenced = true
-            sendMicReport()
-            notice("The Mac is giving the app silence from the mic. This usually happens after an update: macOS needs the microphone permission renewed. Click Reset microphone permission, then quit and reopen the app and allow the mic.")
+            micGaveSilence()
         } else if peak > 0 && (micSilenced || audioCheck.contains("recorded silence")) {
             // Sound is coming in: the mic warnings are out of date.
             micSilenced = false
             if protectionNotice.hasPrefix("The Mac is giving") || protectionNotice.contains("Microphone") { protectionNotice = "" }
             if audioCheck.contains("recorded silence") { audioCheck = "" }
         }
-        // A few samples at the top is a real clip; a single one is usually a tap or pop.
-        micClipping = clipped >= 8
+        // A few flat-topped samples is a real clip; a single one is usually a tap or pop.
+        micClipping = clipped >= 4
+        if peak > 1 { noteOverRange(peak) }
         if micClipping { lastClip = Date() }
         else if protectionNotice.hasPrefix("Your mic") && Date().timeIntervalSince(lastClip) > 6 { protectionNotice = "" }
         if micClipping && Date().timeIntervalSince(lastNotice) > 3 {
@@ -1511,6 +1914,24 @@ final class Studio: ObservableObject {
             feedbackMuted = true
             notice("Feedback detected — the output is muted to protect your ears and speakers. Use headphones or turn the speakers down, then unmute.")
         }
+    }
+
+    /// Loudest mic sample above 0 dBFS this run, if any (for the mic report).
+    private(set) var overRangePeak: Float = 0
+    private var overRangeLogged = Date.distantPast
+
+    /// A mic sample above 0 dBFS is never right: logged as a bug with what was
+    /// going on (feedback through the speakers can push floating-point audio there).
+    private func noteOverRange(_ peak: Float) {
+        overRangePeak = max(overRangePeak, peak)
+        guard Date().timeIntervalSince(overRangeLogged) > 10 else { return }
+        overRangeLogged = Date()
+        let out = audioDevice(monitorUID)
+        record(String(format: "Bug: mic samples above 0 dBFS (peak %+.1f dB) from %@, Mac input level %@, input gain %+.1f dB, output %@%@, %@ mode, feedback mute %@.",
+                      20 * log10(Double(peak)), audioDevice(sourceUID)?.name ?? "?",
+                      audioDevice(sourceUID).flatMap { AudioDevices.inputVolume($0.id) }.map { String(format: "%.0f%%", $0 * 100) } ?? "n/a",
+                      inputTrimDB, out?.name ?? "?", outputIsBuiltInSpeakers ? " (built-in speakers: the mic hears them)" : "",
+                      micMode.rawValue, router.feedback.muted ? "on" : "off"))
     }
 
     /// Whether the Mac can change this mic's level itself (then the app's own gain stays put).
@@ -1597,6 +2018,10 @@ final class Studio: ObservableObject {
     private var checkReadings: [Double] = []
     private var checkStarted = Date()
     private var checkStartedAudio = false
+    /// False while the start chime plays, true once the check is listening.
+    @Published var checkListening = false
+    /// Seconds left in the check, for the big countdown.
+    @Published var checkSecondsLeft = 6
     private var checkUnderrunsAtStart = 0
 
     /// Identifies the mic, output and mode, so results are kept per setup.
@@ -1609,15 +2034,41 @@ final class Studio: ObservableObject {
     /// (or 15 seconds pass), then stops by itself, saves and shares the result.
     func checkAudio() {
         guard !checking else { return }
-        checkStartedAudio = !audioRunning
-        if !audioRunning { startAudio() }
         checking = true
-        checkReadings = []
-        checkStarted = Date()
-        checkUnderrunsAtStart = router.currentHealth().underruns
-        router.inputWatch.resetSession()
-        audioCheck = "Listening… talk, sing or clap into the mic. Finishing by itself in 6 s."
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [self] in checkStep() }
+        checkListening = false
+        checkSecondsLeft = 6
+        audioCheck = "Get ready — listening starts after the chime."
+        // The start chime dies away before listening begins, so it's never taken for your voice.
+        chime(Self.startChime) { [self] in
+            guard checking else { return }
+            checkStartedAudio = !audioRunning
+            if !audioRunning { startAudio() }
+            checkReadings = []
+            checkStarted = Date()
+            checkUnderrunsAtStart = router.currentHealth().underruns
+            router.inputWatch.resetSession()
+            checkListening = true
+            audioCheck = "Listening… talk, sing or clap into the mic. Finishing by itself in 6 s."
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [self] in checkStep() }
+        }
+    }
+
+    // MARK: Test chimes
+
+    /// Played when an audio test starts listening ("talk now") and when it stops.
+    static let startChime = "Tink"
+    static let doneChime = "Glass"
+    private var chimeSound: NSSound?
+
+    /// Plays a system sound straight to the Mac's output (so it's heard even with
+    /// input monitoring off) and calls `then` once it has died away.
+    func chime(_ name: String, then: (() -> Void)? = nil) {
+        let sound = NSSound(named: NSSound.Name(name))
+        chimeSound = sound
+        sound?.play()
+        guard let then = then else { return }
+        // The sound's length plus a moment for the room to go quiet again.
+        DispatchQueue.main.asyncAfter(deadline: .now() + (sound?.duration ?? 0) + 0.3) { then() }
     }
 
     private func checkStep() {
@@ -1637,6 +2088,7 @@ final class Studio: ObservableObject {
             finishCheck(note: nil)
         } else {
             let left = max(1, Int((6 - elapsed).rounded(.up)))
+            checkSecondsLeft = left
             audioCheck = checkReadings.isEmpty
                 ? "Listening… talk, sing or clap into the mic. Finishing by itself in \(left) s."
                 : "Got a reading — confirming… finishing by itself in \(left) s."
@@ -1648,27 +2100,39 @@ final class Studio: ObservableObject {
     /// −12 dB — loud enough, with room before clipping. Uses the Mac's input
     /// level when the device has one, otherwise the app's input gain.
     private func setGainFromCheck() -> String? {
-        let peak = Double(router.inputWatch.sessionPeak)
+        setMicLevel(peak: Double(router.inputWatch.sessionPeak))
+    }
+
+    /// Sets the mic level from a measured peak (linear, 1 = 0 dBFS).
+    private func setMicLevel(peak: Double) -> String? {
         guard peak > 0.003 else { return "Didn't hear enough from the mic to set its level — make some sound during the check." }
         let peakDB = 20 * log10(peak)
         let change = -9 - peakDB
-        guard abs(change) >= 3 || (AudioDevices.inputVolume(audioDevice(sourceUID)?.id ?? 0) == nil && abs(change - inputTrimDB) >= 3) else {
-            return String(format: "Mic level is good: peaks at %.0f dB.", peakDB)
+        // An earlier hot reading turned the app's gain down; with peaks under 0 dB the
+        // Mac's level takes over again, or the voice would reach the effects far too quiet.
+        var trimNote = ""
+        if peakDB <= 0 && inputTrimDB < -0.5 && macLevelAvailable {
+            setInputTrim(0)
+            trimNote = " Input gain is back at 0 dB."
         }
+        guard abs(change) >= 3 || (AudioDevices.inputVolume(audioDevice(sourceUID)?.id ?? 0) == nil && abs(change - inputTrimDB) >= 3) else {
+            return String(format: "Mic level is good: peaks at %.0f dB.", peakDB) + trimNote
+        }
+        if peakDB > 0 { noteOverRange(Float(peak)) }
         if let id = audioDevice(sourceUID)?.id, let volume = AudioDevices.inputVolume(id) {
             let wanted = Float(max(Double(Self.lowestAutoVolume), min(1, Double(volume) * pow(10, change / 20))))
             rememberInputVolume(id, volume)
             if abs(wanted - volume) > 0.01, AudioDevices.setInputVolume(id, wanted) {
                 let note = String(format: "Mic peaked at %.0f dB, so the Mac's input level went %@ to %.0f%% (aiming for about −9 dB).",
                                   peakDB, wanted < volume ? "down" : "up", wanted * 100)
-                if change > 0 && wanted >= 0.999 { return note + " It's at the maximum — turn up the gain on the mic or interface for more." }
-                return note
+                if change > 0 && wanted >= 0.999 { return note + trimNote + " It's at the maximum — turn up the gain on the mic or interface for more." }
+                return note + trimNote
             }
         }
         if macLevelAvailable {
             return peakDB > -1
                 ? String(format: "Mic peaked at %.0f dB and the Mac's level is already as low as the app will set it (35%%). Turn it down in System Settings › Sound if it still clips.", peakDB)
-                : String(format: "Mic level is good: peaks at %.0f dB.", peakDB)
+                : String(format: "Mic level is good: peaks at %.0f dB.", peakDB) + trimNote
         }
         // No level the Mac can set: use the app's own gain (it can make quiet mics louder,
         // and give the effects headroom, but can't undo a clip in the mic or interface).
@@ -1684,6 +2148,13 @@ final class Studio: ObservableObject {
     func finishCheck(note: String? = nil) {
         guard checking else { return }
         checking = false
+        guard checkListening else {
+            // Stopped while the start chime played: nothing was recorded.
+            audioCheck = "Check stopped before it started listening."
+            return
+        }
+        checkListening = false
+        defer { chime(Self.doneChime) }
         let h = router.currentHealth()
         audioHealth = h
         let sorted = checkReadings.sorted()
@@ -1794,26 +2265,41 @@ final class Studio: ObservableObject {
     func clickTest() {
         guard !measuring else { return }
         if audioMode == .pedal {
-            measure(.reference, parameter: nil, setting: "latency click test")
-            audioCheck = "Sending a click through the VE-22 — the round trip shows in the results."
+            measuring = true
+            audioCheck = "Get ready — the click goes out after the chime."
+            chime(Self.startChime) { [self] in
+                measuring = false
+                measure(.reference, parameter: nil, setting: "latency click test")
+                audioCheck = "Sending a click through the VE-22 — the round trip shows in the results."
+                chimeWhenDone { !self.measuring }
+            }
             return
         }
         guard let out = audioDevice(monitorUID), let input = audioDevice(sourceUID) else { audioCheck = "Choose an input and an output."; return }
+        if micMode == .voice {
+            audioCheck = "The click test needs the mic in Performance mode — Voice's echo cancellation removes the beep it listens for."
+            return
+        }
+        measuring = true
+        audioCheck = "Get ready — keep the room quiet. The beep plays after the chime."
+        // The start chime dies away before the mic starts listening for the beep.
+        chime(Self.startChime) { [self] in
         // Uses the same live audio path you listen through, so what it measures is what you hear.
         let startedHere = !audioRunning
         if startedHere { startAudio() }
-        measuring = true
         audioCheck = "Playing a short beep from \(out.name) into \(input.name)…"
         DispatchQueue.main.asyncAfter(deadline: .now() + (startedHere ? 1.0 : 0.2)) { [self] in
             guard audioRunning, let loop = router.loopTest else {
                 measuring = false
                 audioCheck = "Click test: audio didn't start — \(audioStatus)"
+                chime(Self.doneChime)
                 return
             }
             loop.start(Studio.toneBurst(sampleRate: loop.sampleRate))
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [self] in
                 let recording = loop.take()
                 measuring = false
+                chime(Self.doneChime)
                 lastClickWave = Studio.envelope(recording, points: 240)
                 lastClickMarker = nil
                 let heard = recording.map { abs($0) }.max() ?? 0
@@ -1837,10 +2323,8 @@ final class Studio: ObservableObject {
                     try? JSONEncoder().encode(audioChecks).write(to: folder.appendingPathComponent("latency-checks.json"), options: .atomic)
                     uploadResults("latency")
                 } else if recording.isEmpty || heard < 0.0005 {
-                    audioCheck = "Click test: the mic recorded silence — macOS isn't passing the mic to the app. After an update the microphone permission often needs renewing: use Reset microphone permission (it appears above), then quit and reopen the app and allow the mic."
-                    micSilenced = true
-                    sendMicReport()
-                    notice("The Mac is giving the app silence from the mic. Click Reset microphone permission, then quit and reopen the app and allow the mic.")
+                    audioCheck = "Click test: the mic recorded silence — macOS isn't passing the mic to the app (see the message above)."
+                    micGaveSilence()
                 } else {
                     audioCheck = String(format: "Click test: the mic heard sound (peak %.0f dB) but not the beep. Turn the speakers up and keep the room quiet (headphones won't reach the mic), or connect the output to the input with a cable.",
                                         20 * log10(Double(heard)))
@@ -1848,6 +2332,13 @@ final class Studio: ObservableObject {
                 if startedHere { stopAudio() }
             }
         }
+        }
+    }
+
+    /// Plays the done chime once `finished` turns true (checked twice a second, for up to a minute).
+    private func chimeWhenDone(_ finished: @escaping () -> Bool, waited: Double = 0) {
+        if finished() || waited > 60 { chime(Self.doneChime); return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [self] in chimeWhenDone(finished, waited: waited + 0.5) }
     }
 
     var latestReference: VE22Measurement? { measurements.last { $0.kind == .reference && !$0.failed } }
@@ -2112,7 +2603,8 @@ final class Studio: ObservableObject {
 
     @Published var shareStatus = ""
     static let resultFiles = ["discovery-history.txt", "probe-ledger.json", "pedal-map.json", "pedal-dump.json", "control-map.json",
-                              "measurements.json", "knowledge-v03.json", "memory-observations.json", "latency-checks.json"]
+                              "measurements.json", "knowledge-v03.json", "memory-observations.json", "latency-checks.json",
+                              "mic-tests.json"]
 
     /// A plain-text summary of everything learned so far.
     func resultsSummary() -> String {
@@ -2221,6 +2713,7 @@ final class Studio: ObservableObject {
         case "measurement": files = ["measurements.json"]
         case "latency": files = ["latency-checks.json"]
         case "mic": files = ["mic-report.json", "discovery-history.txt"]
+        case "mictest": files = ["mic-tests.json"]
         default: files = Self.resultFiles
         }
         var contents: [String: Any] = [:]
@@ -2771,6 +3264,8 @@ struct AudioView: View {
                 .font(.callout).foregroundColor(.secondary)
             MicPermissionRow(m: m)
             routing.card()
+            MicModeCard(m: m).card()
+            DeviceTestCard(m: m).card()
             LatencyCard(m: m).card()
             if m.appMode == .hardware {
                 DisclosureGroup(isExpanded: $showSetup) {
@@ -3183,6 +3678,9 @@ struct ProtectionBanner: View {
                         Button("Unmute") { m.unmuteFeedback() }
                     } else if m.micSilenced || m.protectionNotice.hasPrefix("Microphone permission reset") {
                         VStack(alignment: .trailing, spacing: 4) {
+                            if m.microphoneStatus == "Allowed" {
+                                Button("Restart VE22 Studio") { m.restartApp(resumeMonitoring: m.audioRunning) }
+                            }
                             Button("Reset microphone permission") { m.resetMicrophonePermission() }
                             Button("Open Microphone settings") { m.openMicrophoneSettings() }.buttonStyle(.link)
                         }
@@ -3250,5 +3748,109 @@ struct ClickWave: View {
         .frame(width: 420, height: 48)
         .background(RoundedRectangle(cornerRadius: 6).fill(Color.black.opacity(0.4)))
         .overlay(Text(marker != nil ? "beep found" : "beep not found").font(.caption2).foregroundColor(marker != nil ? .orange : .secondary).padding(4), alignment: .topTrailing)
+    }
+}
+
+
+/// How the mic reaches the effects.
+enum MicMode: String, CaseIterable {
+    /// The untouched mic: lowest delay, nothing added. For singing through the VE-22 and plug-ins.
+    case performance = "Performance"
+    /// Apple's voice processing: echo cancellation, noise reduction and automatic level.
+    case voice = "Voice"
+}
+
+/// Where the speaker and mic test is.
+enum DeviceTestPhase: Equatable {
+    case idle, ringing, askHeard, getReady, recording, playingBack
+}
+
+
+/// Performance / Voice: one switch, used next to the "I" and on the Audio page.
+struct MicModeSwitch: View {
+    @ObservedObject var m: Studio
+    var width: CGFloat = 170
+
+    var body: some View {
+        Picker("Mic", selection: Binding(get: { m.micMode }, set: { m.setMicMode($0) })) {
+            ForEach(MicMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+        }
+        .pickerStyle(.segmented).labelsHidden().frame(width: width)
+        .help("Performance: your mic untouched, lowest delay — for singing. Voice: echo cancellation, noise reduction and automatic level, so the built-in mic and speakers work together (adds a little delay; not for singing through the effects).")
+    }
+}
+
+/// Next to the "I": a red Unmute when the feedback guard muted the output, and the
+/// headphones hint when you'd hear yourself through the built-in speakers.
+struct MonitorWarning: View {
+    @ObservedObject var m: Studio
+
+    var body: some View {
+        Group {
+            if m.feedbackMuted {
+                Button(action: { m.unmuteFeedback() }) {
+                    Label("Feedback — muted. Unmute", systemImage: "speaker.slash.fill")
+                        .font(.caption.bold()).foregroundColor(.white)
+                        .padding(.horizontal, 8).padding(.vertical, 4)
+                        .background(Capsule().fill(Color.red))
+                }
+                .buttonStyle(.plain)
+                .help("The output was muted because the mic was hearing the speakers. Use headphones or switch the mic to Voice, then unmute.")
+            } else if m.micMode == .performance && m.outputIsBuiltInSpeakers {
+                Label("Use headphones to hear yourself", systemImage: "headphones")
+                    .font(.caption).foregroundColor(.orange)
+                    .help("The built-in mic hears the built-in speakers and can feed back. Plug in headphones, or switch the mic to Voice for talking.")
+            }
+        }
+    }
+}
+
+/// The mic mode on the Audio page, with what it means for this setup.
+struct MicModeCard: View {
+    @ObservedObject var m: Studio
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Microphone mode").font(.headline)
+                Spacer()
+                MicModeSwitch(m: m, width: 220)
+            }
+            Text(m.micModeAdvice).font(.caption)
+                .foregroundColor(m.micMode == .performance && m.outputIsBuiltInSpeakers ? .orange : .secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            MonitorWarning(m: m)
+        }
+    }
+}
+
+/// Zoom-style speaker and mic test.
+struct DeviceTestCard: View {
+    @ObservedObject var m: Studio
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Test speaker and mic").font(.headline)
+            HStack(spacing: 10) {
+                Button("Test speaker") { m.testSpeaker() }.disabled(m.deviceTest != .idle || m.checking || m.measuring)
+                Button("Test mic") { m.testMic() }.disabled(m.deviceTest != .idle || m.checking || m.measuring)
+                if m.deviceTest == .askHeard {
+                    Text("Did you hear it?").font(.callout.bold())
+                    Button("Yes") { m.answerSpeakerTest(heard: true) }
+                    Button("No") { m.answerSpeakerTest(heard: false) }
+                }
+                if m.deviceTest == .ringing || m.deviceTest == .playingBack { ProgressView().controlSize(.small) }
+            }
+            if !m.speakerTestResult.isEmpty {
+                Text(m.speakerTestResult).font(.caption).fixedSize(horizontal: false, vertical: true)
+            }
+            if !m.micTestResult.isEmpty {
+                Text(m.micTestResult).font(.caption).fixedSize(horizontal: false, vertical: true)
+            }
+            Text(m.outputIsBuiltInSpeakers
+                 ? "The mic test records 5 seconds and plays it back. With the built-in speakers it records through Voice processing, so the playback doesn't echo."
+                 : "The mic test records 5 seconds and plays it back, so you hear what the app hears.")
+                .font(.caption).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
     }
 }

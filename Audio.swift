@@ -1,6 +1,7 @@
 import Foundation
 import CoreAudio
 import AudioToolbox
+import AVFoundation
 import os
 
 // Audio routing for VE-22 Studio.
@@ -238,6 +239,19 @@ enum AudioDevices {
         guard AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &value) == noErr else { return nil }
         let chars = [24, 16, 8, 0].map { Character(UnicodeScalar(UInt8((value >> UInt32($0)) & 0xFF))) }
         return String(chars)
+    }
+
+    /// True when the output plays through the Mac's own speakers (not headphones),
+    /// where the built-in mic hears it.
+    static func isBuiltInSpeakers(_ id: AudioDeviceID) -> Bool {
+        guard u32(id, kAudioDevicePropertyTransportType, kAudioObjectPropertyScopeGlobal) == kAudioDeviceTransportTypeBuiltIn else { return false }
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyDataSource, mScope: kAudioObjectPropertyScopeOutput, mElement: kAudioObjectPropertyElementMain)
+        var value = UInt32(0)
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        if AudioObjectHasProperty(id, &addr), AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &value) == noErr {
+            return value == 0x6973706B // 'ispk': internal speakers; 'hdpn' is headphones
+        }
+        return string(id, kAudioObjectPropertyName).lowercased().contains("speaker")
     }
 
     /// Bluetooth adds a lot of delay that no setting can remove.
@@ -798,6 +812,9 @@ struct AudioRoute {
     var bufferFrames = 128
     /// Let the buffers between devices grow after a dropout and shrink while clean.
     var adaptive = true
+    /// Voice mode: Apple's voice processing (echo cancellation, noise reduction,
+    /// automatic level) on the Mac's default input and output.
+    var voice = false
 }
 
 /// How the audio is doing: where the delay comes from, dropouts, and what
@@ -828,6 +845,8 @@ struct AudioHealth {
     /// Share of each audio cycle spent processing (1 = all of it).
     var dspLoad = 0.0
     var dspPeak = 0.0
+    /// Apple's voice processing is on (Voice mode).
+    var voice = false
     var total: Double { hardware + buffering + plugins }
 }
 
@@ -839,17 +858,26 @@ final class InputWatch {
     private var clipped = 0
     /// Loudest peak since `resetSession()`, for setting the gain after a check.
     private(set) var sessionPeak: Float = 0
-    func resetSession() { sessionPeak = 0 }
+    /// Clipped samples since `resetSession()`.
+    private(set) var sessionClipped = 0
+    private var last: Float = 0
+    func resetSession() { sessionPeak = 0; sessionClipped = 0 }
     func note(_ p: UnsafePointer<Float>, _ n: Int) {
-        var m: Float = 0, c = 0
+        var m: Float = 0, c = 0, prev = last
         for i in 0..<n {
-            let v = abs(p[i])
+            let s = p[i], v = abs(s)
             if v > m { m = v }
-            if v >= 0.985 { c += 1 }
+            // A clip is a flat top: the same loud value twice in a row. Floating-point
+            // inputs (the built-in mic arrays) can go above 1.0 without any clipping,
+            // so loudness alone doesn't count.
+            if v >= 0.985 && s == prev { c += 1 }
+            prev = s
         }
+        last = prev
         if m > peak { peak = m }
         if m > sessionPeak { sessionPeak = m }
         clipped += c
+        sessionClipped += c
     }
     /// (peak, clipped samples) since the last call.
     func take() -> (Float, Int) { defer { peak = 0; clipped = 0 }; return (peak, clipped) }
@@ -899,13 +927,197 @@ final class FeedbackGuard {
                 tripped += 1
             }
         }
+        // A runaway loop (mic hearing the speakers) keeps growing, so it never looks
+        // steady. Floating-point audio doesn't clip on the way round, so it can climb
+        // far past full scale: a quarter of a second above 0 dBFS is never a voice.
+        let quarter = max(4, min(rms.count, Int(0.25 * sampleRate / Double(n))))
+        if enabled && !muted && filled >= quarter {
+            var over = true
+            for k in 0..<quarter where rms[(index - 1 - k + rms.count) % rms.count] < 1 { over = false; break }
+            if over { muted = true; tripped += 1 }
+        }
         let target: Float = muted ? 0 : 1
         let step: Float = 1 / Float(n)
         for i in 0..<n {
             gain += (target - gain) * step * 4
-            l[i] *= gain
-            r[i] *= gain
+            // Never send more than full scale to the speakers.
+            l[i] = max(-1, min(1, l[i] * gain))
+            r[i] = max(-1, min(1, r[i] * gain))
         }
+    }
+}
+
+/// Apple's voice processing — echo cancellation, noise reduction and automatic
+/// level — on the Mac's default input and output, in one AVAudioEngine. For
+/// talking with the built-in mic and speakers without feedback; it adds a little
+/// delay and reshapes the voice, so it isn't for singing through the effects.
+/// `process` gets the cleaned mic on the audio thread and fills left and right;
+/// `output` sees what goes out just before it plays.
+final class VoiceIO {
+    private let engine = AVAudioEngine()
+    let sampleRate: Double
+    private let ring: AudioRing
+    private let left = UnsafeMutablePointer<Float>.allocate(capacity: maxFrames)
+    private let right = UnsafeMutablePointer<Float>.allocate(capacity: maxFrames)
+    var process: ((UnsafePointer<Float>, UnsafeMutablePointer<Float>, UnsafeMutablePointer<Float>, Int, UInt64) -> Void)?
+    var output: ((UnsafeMutablePointer<Float>, UnsafeMutablePointer<Float>, Int, UInt64) -> Void)?
+    /// Frames held between the cleaned mic and the output (voice processing works in 512-frame blocks).
+    static let bufferedFrames = 1024
+
+    init() throws {
+        let input = engine.inputNode
+        do { try input.setVoiceProcessingEnabled(true) } catch {
+            throw AudioError("Voice mode isn't available on this Mac: \(error.localizedDescription)")
+        }
+        let format = input.outputFormat(forBus: 0)
+        guard format.sampleRate > 0, format.channelCount > 0 else { throw AudioError("Voice mode found no microphone.") }
+        sampleRate = format.sampleRate
+        ring = AudioRing(inputRate: format.sampleRate, outputRate: format.sampleRate, targetFrames: Self.bufferedFrames, minFrames: 600)
+        left.initialize(repeating: 0, count: maxFrames)
+        right.initialize(repeating: 0, count: maxFrames)
+        // The cleaned voice is the first channel (macOS reports extra channels alongside it).
+        let sink = AVAudioSinkNode { [unowned self] time, frames, list in
+            let n = min(Int(frames), maxFrames)
+            let buffers = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: list))
+            guard n > 0, buffers.count > 0, let p = buffers[0].mData?.assumingMemoryBound(to: Float.self) else { return noErr }
+            if let process = self.process {
+                process(p, self.left, self.right, n, time.pointee.mHostTime)
+            } else {
+                memset(self.left, 0, n * 4)
+                memset(self.right, 0, n * 4)
+            }
+            self.ring.write(left: self.left, right: self.right, frames: n)
+            return noErr
+        }
+        engine.attach(sink)
+        engine.connect(input, to: sink, format: format)
+        guard let stereo = AVAudioFormat(standardFormatWithSampleRate: format.sampleRate, channels: 2) else {
+            throw AudioError("Voice mode couldn't set up the output.")
+        }
+        let source = AVAudioSourceNode(format: stereo) { [unowned self] _, time, frames, list in
+            let buffers = UnsafeMutableAudioBufferListPointer(list)
+            let n = min(Int(frames), maxFrames)
+            guard buffers.count >= 2, let l = buffers[0].mData?.assumingMemoryBound(to: Float.self),
+                  let r = buffers[1].mData?.assumingMemoryBound(to: Float.self) else { return noErr }
+            self.ring.read(left: l, right: r, frames: n)
+            self.output?(l, r, n, time.pointee.mHostTime)
+            return noErr
+        }
+        engine.attach(source)
+        engine.connect(source, to: engine.mainMixerNode, format: stereo)
+        engine.prepare()
+    }
+
+    func start() throws {
+        do { try engine.start() } catch { throw AudioError("Voice mode couldn't start: \(error.localizedDescription)") }
+    }
+    func stop() { engine.stop() }
+
+    deinit {
+        engine.stop()
+        left.deallocate()
+        right.deallocate()
+    }
+}
+
+/// Records a few seconds of the mic for the mic test — untouched, or through
+/// voice processing — with nothing played while it records.
+final class MicRecorder {
+    let sampleRate: Double
+    private let capacity: Int
+    private let buffer: UnsafeMutablePointer<Float>
+    private var count = 0
+    /// Live level for the meter, and the peak and clipping of the whole take.
+    let meter = PeakMeter()
+    let watch = InputWatch()
+    private var unit: AnyObject?
+
+    init(device: AudioDevice, channel: Int, voice: Bool, seconds: Double) throws {
+        let io = voice ? try VoiceIO() : nil
+        let capture = voice ? nil : try AudioCapture(device: device)
+        sampleRate = io?.sampleRate ?? capture?.sampleRate ?? 44100
+        capacity = Int(sampleRate * seconds) + maxFrames
+        buffer = UnsafeMutablePointer<Float>.allocate(capacity: capacity)
+        unit = io ?? capture
+        if let io = io {
+            io.process = { [unowned self] p, l, r, n, _ in
+                self.store(p, n)
+                memset(l, 0, n * 4)
+                memset(r, 0, n * 4)
+            }
+        } else if let capture = capture {
+            let ch = min(max(0, channel), capture.channelCount - 1)
+            capture.onAudio = { [unowned self] buffers, n, _ in
+                guard let p = buffers[ch].mData?.assumingMemoryBound(to: Float.self) else { return }
+                self.store(p, n)
+            }
+        }
+    }
+
+    private func store(_ p: UnsafePointer<Float>, _ n: Int) {
+        meter.note(p, n)
+        watch.note(p, n)
+        let m = min(n, capacity - count)
+        if m > 0 { memcpy(buffer + count, p, m * 4); count += m }
+    }
+
+    func start() throws {
+        if let io = unit as? VoiceIO { try io.start() }
+        if let capture = unit as? AudioCapture { try capture.start() }
+    }
+
+    /// Stops and returns what was recorded.
+    func stop() -> [Float] {
+        (unit as? VoiceIO)?.stop()
+        (unit as? AudioCapture)?.stop()
+        unit = nil
+        return Array(UnsafeBufferPointer(start: buffer, count: count))
+    }
+
+    deinit { buffer.deallocate() }
+}
+
+/// Plays a mono sound once through an output device: the speaker test's
+/// ringtone, or the mic test's recording.
+final class SamplePlayer {
+    private let playback: AudioPlayback
+    private let samples: UnsafeMutablePointer<Float>
+    private let count: Int
+    private var position = 0
+    let duration: Double
+
+    init(device: AudioDevice, pair: Int, samples input: [Float], sampleRate: Double) throws {
+        playback = try AudioPlayback(device: device)
+        playback.pair = pair
+        let rate = playback.sampleRate
+        // Linear resampling when the device runs at another rate.
+        let ratio = sampleRate / rate
+        let n = abs(ratio - 1) < 0.0001 ? input.count : Int(Double(input.count) / ratio)
+        count = max(0, n)
+        samples = UnsafeMutablePointer<Float>.allocate(capacity: max(1, count))
+        for i in 0..<count {
+            let x = Double(i) * ratio
+            let j = Int(x), f = Float(x - Double(j))
+            let a = j < input.count ? input[j] : 0, b = j + 1 < input.count ? input[j + 1] : a
+            samples[i] = a + (b - a) * f
+        }
+        duration = Double(count) / rate
+        playback.source = { [unowned self] l, r, frames, _ in
+            for i in 0..<frames {
+                let v: Float = self.position < self.count ? self.samples[self.position] : 0
+                l[i] = v
+                r[i] = v
+                self.position += 1
+            }
+        }
+    }
+
+    func start() throws { try playback.start() }
+    func stop() { playback.stop() }
+
+    deinit {
+        playback.stop()
+        samples.deallocate()
     }
 }
 
@@ -1103,6 +1315,45 @@ final class AudioRouter {
         scratch = [left, right, mono]
         let meter = sourceMeter
 
+        if route.voice && route.mode != .pedal {
+            // Voice mode: one engine with Apple's voice processing. What the app plays
+            // goes out through the same engine, so the echo canceller knows what to remove.
+            let io = try VoiceIO()
+            let rate = io.sampleRate
+            let loadMeter = load
+            let outMeter = returnMeter
+            let inLog = EnvelopeLog(sampleRate: rate)
+            let outLog = EnvelopeLog(sampleRate: rate)
+            self.inLog = inLog
+            self.outLog = outLog
+            io.process = { p, l, r, n, host in
+                let began = mach_absolute_time()
+                defer { loadMeter.note(start: began, frames: n, sampleRate: rate) }
+                inLog.add(p, frames: n, hostTime: host)
+                meter.note(p, n)
+                watch.note(p, n)
+                loop.record(p, n, host: host)
+                AudioRouter.copy(p, gain.pointee, l, r, n)
+                AudioRouter.run(l, r, mono, n, before: before, processor: processor, after: after)
+            }
+            io.output = { l, r, n, host in
+                guardian.process(l, r, n, sampleRate: rate)
+                loop.play(l, r, n, host: host)
+                outLog.add(l, frames: n, hostTime: host)
+                outMeter.note(l, n)
+            }
+            units = [io]
+            inputSampleRate = rate
+            h.sampleRate = rate
+            h.voice = true
+            h.hardware = Self.seconds(route.source, input: true) + Self.seconds(route.monitor, input: false)
+            h.buffering = Double(VoiceIO.bufferedFrames) / rate
+            health = h
+            try io.start()
+            running = true
+            return
+        }
+
         if route.mode != .pedal && route.source.id == route.monitor.id {
             // Same interface in and out: one callback, no buffer in between.
             let io = try DuplexIO(device: route.source)
@@ -1241,6 +1492,7 @@ final class AudioRouter {
             (unit as? AudioCapture)?.stop()
             (unit as? AudioPlayback)?.stop()
             (unit as? DuplexIO)?.stop()
+            (unit as? VoiceIO)?.stop()
         }
         units = []
         rings = []

@@ -30,4 +30,11 @@ for path in sys.argv[1:]:
             stack.append([n, 0, before])
         if t:
             prev = t
+# Swift 5.8 renamed the pointer methods; the older compilers only know the old names.
+NEWER_API = re.compile(r'\.update\(repeating:|\.update\(from:|\.initialize\(fromContentsOf:|\.moveUpdate\(')
+for path in sys.argv[1:]:
+    for n, line in enumerate(open(path, encoding='utf-8').read().split('\n'), 1):
+        if NEWER_API.search(line):
+            print(f'{path}:{n}: Swift 5.8-only pointer API; use assign(repeating:count:) / assign(from:count:) / initialize(from:count:)')
+            problems += 1
 sys.exit(1 if problems else 0)

@@ -13,7 +13,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Check views build with Swift 5.7 (macOS 12 tools)
-        run: python3 scripts/check-viewbuilder.py Studio.swift Interface.swift PlayUI.swift
+        run: python3 scripts/check-viewbuilder.py Studio.swift Interface.swift PlayUI.swift Audio.swift DSP.swift PluginHost.swift Engine.swift AudioAnalysis.swift
       - name: Run engine tests
         run: |
           xcrun swiftc -O Catalog.swift Factory.swift Engine.swift AudioAnalysis.swift Probe.swift Controls.swift DSP.swift PluginScan.swift Names.swift Tests/main.swift -o "$RUNNER_TEMP/ve22-tests"

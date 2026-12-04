@@ -85,7 +85,7 @@ final class DelayLine {
         return a + (b - a) * f
     }
 
-    func clear() { buffer.update(repeating: 0, count: mask + 1) }
+    func clear() { buffer.assign(repeating: 0, count: mask + 1) }
 }
 
 /// Pitch shifter: two crossfading read heads on a delay line.

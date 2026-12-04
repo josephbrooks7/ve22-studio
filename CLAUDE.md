@@ -12,7 +12,14 @@ low-latency input monitoring, and automatic result sharing.
   It turns on input monitoring for 6 s, prints a JSON report (mic callbacks, render
   errors, raw mic peak, input volume, mute, data source, sample rate, delay, dropouts,
   processing load) and quits. Talk or snap while it runs.
-  Note: started from Terminal, macOS asks for the mic on behalf of Terminal.
+  Note: started from Terminal like this, macOS checks *Terminal's* mic permission. To test
+  the app's own permission, run it through `open`:
+  `open -n -W --stdout /tmp/st.out ~/Applications/"VE22 Studio.app" --args --selftest 6`
+  Add `--voice` or `--performance` to pick the mic mode for that run only.
+  A "Tink" chime means it's listening (talk now), "Glass" means it's done.
+- Headless checklist (audio check, click test, speaker test, mic test, plug-in scan,
+  plug-in window with audio off), one JSON line per step:
+  `open -n -W --stdout /tmp/cl.out ~/Applications/"VE22 Studio.app" --args --checklist`
 - Unit tests (Foundation-only files):
   `xcrun swiftc -O Catalog.swift Factory.swift Engine.swift AudioAnalysis.swift Probe.swift Controls.swift DSP.swift PluginScan.swift Names.swift Tests/main.swift -o /tmp/ve22-tests && /tmp/ve22-tests`
 - Older-Swift check (must pass; CI runs it): `python3 scripts/check-viewbuilder.py Studio.swift Interface.swift PlayUI.swift`
@@ -21,10 +28,10 @@ low-latency input monitoring, and automatic result sharing.
 ## Where the app keeps its data
 
 `~/Documents/VE22 Studio/`: `mic-report.json` (written when the mic goes silent),
-`latency-checks.json`, `discovery-history.txt` (log), `chain.json`, `plugins.json`,
+`latency-checks.json`, `mic-tests.json` (speaker/mic tests), `discovery-history.txt` (log), `chain.json`, `plugins.json`,
 `preset-chains.json`, `measurements.json`, device state.
 Results are also uploaded to Supabase project `ihtmurlzfwlwzxrmwtqt`, table
-`public.ve22_results` (kinds: learn, controls, measurement, summary, latency, mic).
+`public.ve22_results` (kinds: learn, controls, measurement, summary, latency, mic, mictest).
 
 ## Releases
 
@@ -38,18 +45,15 @@ Results are also uploaded to Supabase project `ihtmurlzfwlwzxrmwtqt`, table
   (`designated => identifier "local.ve22studio"`) so the microphone permission
   survives updates.
 
-## Open issue to test first (Dec 2026)
+## Microphone notes (Dec 2026, Intel MacBook built-in mic)
 
-Built-in Microphone on the user's Intel MacBook gives silence in the app even though
-Privacy & Security › Microphone shows VE22 Studio allowed (macOS Big Sur-style UI).
-The mic worked in 0.21.3; it went silent after earlier versions turned the Mac's input
-level down to 4% (since restored to 50%) and after many differently-signed updates
-(`tccutil reset Microphone local.ve22studio` was run). To diagnose:
-1. Run the self-test above and read `captureCallbacks`, `captureRenderErrors`,
-   `rawPeak`, `inputVolume`, `inputMuted`, `dataSource`.
-2. Check whether other apps (QuickTime, Audacity) hear the mic.
-3. If callbacks arrive with zeros: permission/TCC or input mute/source. If no
-   callbacks or render errors: the HAL input unit setup (`AudioCapture` in Audio.swift).
+- The capture path is right (Float32 non-interleaved, 4 channels, matching the HAL format);
+  the input level at 50% is 0 dB. This mic array can still deliver floats above 1.0.
+- "Silent mic" was a run that opened the mic before macOS allowed it: CoreAudio gives that
+  process zeros until it restarts. The app now restarts itself once (at most every 10 min).
+- Performance mode + built-in speakers = feedback (floats grow past 0 dBFS without clipping).
+  The feedback guard mutes sustained output above full scale. Use headphones or Voice mode.
+- Mic samples above 0 dBFS are logged in discovery-history.txt as "Bug: mic samples above 0 dBFS".
 
 ## Testing checklist (before asking the user to try things)
 

@@ -15,10 +15,65 @@ import UniformTypeIdentifiers
             let seconds = CommandLine.arguments.dropFirst(i + 1).first.flatMap(Double.init) ?? 6
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { Studio.shared.runSelfTest(seconds: seconds) }
         }
+        // `VE22Studio --checklist`: the testing checklist items that need no clicking.
+        if CommandLine.arguments.contains("--checklist") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { Studio.shared.runChecklist() }
+        }
     }
 
     var body: some Scene {
         WindowGroup { Dashboard().preferredColorScheme(.dark) }
+    }
+}
+
+/// The big "Talk now…" countdown while Check audio or the mic test listens, with a live level meter.
+struct TalkNowOverlay: View {
+    @ObservedObject var m: Studio
+
+    private var active: Bool { m.checking || m.deviceTest == .getReady || m.deviceTest == .recording }
+    private var listening: Bool { m.checking ? m.checkListening : m.deviceTest == .recording }
+    private var seconds: Int { m.checking ? m.checkSecondsLeft : m.deviceTestSecondsLeft }
+    private var level: Float { m.checking ? m.sourceLevel : m.deviceTestLevel }
+
+    var body: some View {
+        Group {
+            if active {
+                VStack(spacing: 10) {
+                    Image(systemName: listening ? "mic.fill" : "bell.fill")
+                        .font(.system(size: 40)).foregroundColor(listening ? .orange : .secondary)
+                    Text(listening ? "Talk now…" : "Get ready…").font(.system(size: 46, weight: .bold))
+                    Text(listening ? "\(seconds)" : " ")
+                        .font(.system(size: 84, weight: .heavy, design: .rounded).monospacedDigit())
+                    LevelBar(level: listening ? level : 0).frame(width: 280, height: 12)
+                    Text(listening ? "Talk, sing or clap into the mic" : "Listening starts after the chime")
+                        .font(.title3).foregroundColor(.secondary)
+                    Button("Stop") { if m.checking { m.finishCheck(note: "Stopped early.") } else { m.finishMicTest() } }
+                }
+                .padding(36)
+                .background(RoundedRectangle(cornerRadius: 22).fill(Color.black.opacity(0.85)))
+                .shadow(radius: 20)
+            }
+        }
+    }
+}
+
+/// A horizontal mic meter: −60 to 0 dBFS, green, then yellow, red near the top.
+struct LevelBar: View {
+    var level: Float
+
+    private var fraction: CGFloat {
+        guard level > 0 else { return 0 }
+        return CGFloat(max(0, min(1, (20 * log10(Double(level)) + 60) / 60)))
+    }
+
+    var body: some View {
+        GeometryReader { g in
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color.white.opacity(0.12))
+                Capsule().fill(fraction > 0.9 ? Color.red : fraction > 0.75 ? Color.yellow : Color.green)
+                    .frame(width: g.size.width * fraction)
+            }
+        }
     }
 }
 
@@ -97,10 +152,12 @@ struct Dashboard: View {
             if m.page == "Play" { PluginWindow(m: m) } else { pages }
         }
         .frame(minWidth: 1040, minHeight: 720)
+        .overlay(TalkNowOverlay(m: m))
         .onAppear {
             if m.page == "Memories" { m.page = "Play" }
             m.startConnectionMonitor()
             if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined { m.requestMicrophoneAccess() }
+            m.resumeAfterMicRestart()
             m.checkUpdate()
             m.shareOnLaunch()
         }
@@ -216,7 +273,9 @@ struct Header: View {
             }
             Text(Navigation.title(of: m.page)).font(.title2.bold())
             Spacer()
+            MonitorWarning(m: m)
             InputMonitorButton(m: m)
+            MicModeSwitch(m: m, width: 160)
             Picker("Mode", selection: Binding(get: { m.appMode }, set: { m.setAppMode($0) })) {
                 ForEach(AppMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
             }

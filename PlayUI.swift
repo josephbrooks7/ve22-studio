@@ -1599,7 +1599,13 @@ struct PluginTopBar: View {
         }
     }
 
-    private var listen: some View { InputMonitorButton(m: m, size: 34) }
+    private var listen: some View {
+        HStack(spacing: 8) {
+            MonitorWarning(m: m)
+            InputMonitorButton(m: m, size: 34)
+            MicModeSwitch(m: m, width: 150)
+        }
+    }
 
     private func box<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
         HStack(spacing: 10) { content() }
