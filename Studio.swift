@@ -288,7 +288,7 @@ final class Studio: ObservableObject {
     @Published var running = false
     @Published var checks = 0
     @Published var replies = 0
-    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.15"
+    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.16"
     let updateURL = "https://github.com/josephbrooks7/ve22-studio/releases/latest/download/manifest.json"
     @Published var updateStatus = "No release feed configured"
     private var connectionMonitor: AnyCancellable?
@@ -3029,6 +3029,8 @@ struct AudioCheckRecord: Codable {
 
     var report: String {
         if let click = clickMs { return String(format: "Click test: %.1f ms from %@ back into %@.", click, output, input) }
+        // Audio never started, so there's nothing to report but why.
+        if sampleRate == 0 { return advice ?? "Audio didn't start, so nothing could be checked." }
         var lines: [String] = []
         lines.append(converting ? "⚠︎ Devices run at different sample rates, so audio is converted."
                                 : "✓ \(Int(sampleRate)) Hz on every device, buffer \(buffer) — no sample-rate conversion.")
