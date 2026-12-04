@@ -1487,7 +1487,12 @@ struct PluginWindow: View {
             pill(.effect, "Effect")
             pill(.echo, "Echo")
             Spacer(minLength: 8)
-            stepper("Key", VE22Catalog.keys[safe: m.device.value("HARMONY/KEY")] ?? "–", "HARMONY/KEY")
+            if m.audioRunning {
+                Text(m.latencySummary).font(.system(size: 11, weight: .semibold).monospacedDigit())
+                    .foregroundColor(m.audioHealth.underruns > 0 ? .orange : Face.dim)
+                    .help("Delay from the mic to your ears. Sample rate, buffer and tests are on the Audio page.")
+            }
+                        stepper("Key", VE22Catalog.keys[safe: m.device.value("HARMONY/KEY")] ?? "–", "HARMONY/KEY")
             stepper("BPM", "\(m.device.value("MEMORY SETTING/BPM"))", "MEMORY SETTING/BPM")
         }
         .font(.system(size: 11)).foregroundColor(Face.dim)

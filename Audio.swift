@@ -83,6 +83,94 @@ enum AudioDevices {
         return list.reduce(0) { $0 + Int($1.mNumberChannels) }
     }
 
+    private static func u32(_ id: AudioObjectID, _ selector: AudioObjectPropertySelector, _ scope: AudioObjectPropertyScope) -> UInt32 {
+        var addr = address(selector, scope)
+        var value = UInt32(0)
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        guard AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &value) == noErr else { return 0 }
+        return value
+    }
+
+    /// Sample rates the device can run at.
+    static func supportedRates(_ id: AudioDeviceID) -> [AudioValueRange] {
+        var addr = address(kAudioDevicePropertyAvailableNominalSampleRates)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(id, &addr, 0, nil, &size) == noErr, size > 0 else { return [] }
+        var ranges = [AudioValueRange](repeating: AudioValueRange(), count: Int(size) / MemoryLayout<AudioValueRange>.size)
+        guard AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &ranges) == noErr else { return [] }
+        return ranges
+    }
+
+    static func supports(_ id: AudioDeviceID, rate wanted: Double) -> Bool {
+        supportedRates(id).contains { wanted >= $0.mMinimum - 0.5 && wanted <= $0.mMaximum + 0.5 }
+    }
+
+    /// Switches the device to `wanted` Hz when it supports it, so no sample-rate
+    /// conversion is needed. Returns the rate the device runs at afterwards.
+    @discardableResult
+    static func setRate(_ id: AudioDeviceID, _ wanted: Double) -> Double {
+        let current = rate(id)
+        guard wanted > 0, abs(current - wanted) > 0.5, supports(id, rate: wanted) else { return current }
+        var addr = address(kAudioDevicePropertyNominalSampleRate)
+        var value = Float64(wanted)
+        AudioObjectSetPropertyData(id, &addr, 0, nil, UInt32(MemoryLayout<Float64>.size), &value)
+        // The change happens asynchronously; wait for it briefly.
+        for _ in 0..<40 {
+            if abs(rate(id) - wanted) < 0.5 { break }
+            usleep(25_000)
+        }
+        return rate(id)
+    }
+
+    static func currentRate(_ id: AudioDeviceID) -> Double { rate(id) }
+
+    /// Asks the device for a hardware buffer of `frames`, within what it allows. Returns the size in use.
+    @discardableResult
+    static func setBufferFrames(_ id: AudioDeviceID, _ frames: UInt32) -> UInt32 {
+        var addr = address(kAudioDevicePropertyBufferFrameSizeRange)
+        var range = AudioValueRange()
+        var size = UInt32(MemoryLayout<AudioValueRange>.size)
+        var wanted = frames
+        if AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &range) == noErr, range.mMaximum > 0 {
+            wanted = UInt32(min(max(Double(frames), range.mMinimum), range.mMaximum))
+        }
+        var set = address(kAudioDevicePropertyBufferFrameSize)
+        AudioObjectSetPropertyData(id, &set, 0, nil, UInt32(MemoryLayout<UInt32>.size), &wanted)
+        return bufferFrames(id)
+    }
+
+    static func bufferFrames(_ id: AudioDeviceID) -> UInt32 { u32(id, kAudioDevicePropertyBufferFrameSize, kAudioObjectPropertyScopeGlobal) }
+
+    /// Delay the device adds besides its buffer: converters, safety offset and stream latency, in frames.
+    static func latencyFrames(_ id: AudioDeviceID, input: Bool) -> UInt32 {
+        let scope = input ? kAudioObjectPropertyScopeInput : kAudioObjectPropertyScopeOutput
+        var total = u32(id, kAudioDevicePropertyLatency, scope) + u32(id, kAudioDevicePropertySafetyOffset, scope)
+        var addr = address(kAudioDevicePropertyStreams, scope)
+        var size: UInt32 = 0
+        if AudioObjectGetPropertyDataSize(id, &addr, 0, nil, &size) == noErr, size >= UInt32(MemoryLayout<AudioStreamID>.size) {
+            var streams = [AudioStreamID](repeating: 0, count: Int(size) / MemoryLayout<AudioStreamID>.size)
+            if AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &streams) == noErr, let first = streams.first {
+                total += u32(first, kAudioStreamPropertyLatency, kAudioObjectPropertyScopeGlobal)
+            }
+        }
+        return total
+    }
+
+    /// Bluetooth adds a lot of delay that no setting can remove.
+    static func isBluetooth(_ id: AudioDeviceID) -> Bool {
+        let t = u32(id, kAudioDevicePropertyTransportType, kAudioObjectPropertyScopeGlobal)
+        return t == kAudioDeviceTransportTypeBluetooth || t == kAudioDeviceTransportTypeBluetoothLE
+    }
+
+    /// Another app has taken the device for itself (hog mode).
+    static func isHeldByOtherApp(_ id: AudioDeviceID) -> Bool {
+        var addr = address(kAudioDevicePropertyHogMode)
+        var pid = pid_t(-1)
+        var size = UInt32(MemoryLayout<pid_t>.size)
+        guard AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &pid) == noErr else { return false }
+        return pid != -1 && pid != getpid()
+    }
+
     private static func rate(_ id: AudioObjectID) -> Double {
         var addr = address(kAudioDevicePropertyNominalSampleRate)
         var value = Float64(0)
@@ -105,7 +193,7 @@ private let maxFrames = 8192
 private final class HALUnit {
     let unit: AudioUnit
 
-    init(device: AudioDeviceID, input: Bool) throws {
+    init(device: AudioDeviceID, input: Bool, output: Bool? = nil) throws {
         var description = AudioComponentDescription(componentType: kAudioUnitType_Output, componentSubType: kAudioUnitSubType_HALOutput,
                                                     componentManufacturer: kAudioUnitManufacturer_Apple, componentFlags: 0, componentFlagsMask: 0)
         guard let component = AudioComponentFindNext(nil, &description) else { throw AudioError("The macOS audio unit is unavailable.") }
@@ -114,7 +202,7 @@ private final class HALUnit {
         guard let unit = instance else { throw AudioError("The audio device could not be opened.") }
         self.unit = unit
         var enableInput: UInt32 = input ? 1 : 0
-        var enableOutput: UInt32 = input ? 0 : 1
+        var enableOutput: UInt32 = (output ?? !input) ? 1 : 0
         try check(AudioUnitSetProperty(unit, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Input, 1, &enableInput, 4), "Enabling input")
         try check(AudioUnitSetProperty(unit, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Output, 0, &enableOutput, 4), "Enabling output")
         var id = device
@@ -244,8 +332,89 @@ final class AudioPlayback {
     }
 }
 
-/// Stereo ring buffer between two devices. Converts the sample rate and keeps
-/// the delay low by dropping audio when it falls too far behind.
+/// Input and output of one device in a single callback, with nothing in
+/// between: the lowest delay a Mac can give. Used when the mic and the
+/// headphones are on the same interface.
+final class DuplexIO {
+    private let hal: HALUnit
+    let sampleRate: Double
+    let inputChannels: Int
+    let outputChannels: Int
+    var pair = 0
+    private let inBuffers: UnsafeMutableAudioBufferListPointer
+    private let left = UnsafeMutablePointer<Float>.allocate(capacity: maxFrames)
+    private let right = UnsafeMutablePointer<Float>.allocate(capacity: maxFrames)
+    /// Audio thread: gets the input and fills left and right.
+    var process: ((UnsafeMutableAudioBufferListPointer, UnsafeMutablePointer<Float>, UnsafeMutablePointer<Float>, Int, UInt64) -> Void)?
+
+    init(device: AudioDevice) throws {
+        hal = try HALUnit(device: device.id, input: true, output: true)
+        let inHW = try hal.format(scope: kAudioUnitScope_Input, element: 1)
+        let outHW = try hal.format(scope: kAudioUnitScope_Output, element: 0)
+        sampleRate = outHW.mSampleRate > 0 ? outHW.mSampleRate : device.sampleRate
+        inputChannels = max(1, Int(inHW.mChannelsPerFrame))
+        outputChannels = max(1, Int(outHW.mChannelsPerFrame))
+        inBuffers = AudioBufferList.allocate(maximumBuffers: inputChannels)
+        for i in 0..<inputChannels {
+            inBuffers[i] = AudioBuffer(mNumberChannels: 1, mDataByteSize: UInt32(maxFrames * 4),
+                                       mData: UnsafeMutableRawPointer.allocate(byteCount: maxFrames * 4, alignment: 16))
+        }
+        try hal.setFormat(floatFormat(rate: sampleRate, channels: inputChannels), scope: kAudioUnitScope_Output, element: 1)
+        try hal.setFormat(floatFormat(rate: sampleRate, channels: outputChannels), scope: kAudioUnitScope_Input, element: 0)
+        var callback = AURenderCallbackStruct(inputProc: { refCon, flags, time, _, frames, data in
+            Unmanaged<DuplexIO>.fromOpaque(refCon).takeUnretainedValue().render(flags, time, frames, data)
+        }, inputProcRefCon: Unmanaged.passUnretained(self).toOpaque())
+        try check(AudioUnitSetProperty(hal.unit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0,
+                                       &callback, UInt32(MemoryLayout<AURenderCallbackStruct>.size)), "Setting up audio")
+        try check(AudioUnitInitialize(hal.unit), "Preparing \(device.name)")
+    }
+
+    func start() throws { try check(AudioOutputUnitStart(hal.unit), "Starting audio") }
+    func stop() { AudioOutputUnitStop(hal.unit) }
+
+    private func render(_ flags: UnsafeMutablePointer<AudioUnitRenderActionFlags>, _ time: UnsafePointer<AudioTimeStamp>,
+                        _ frames: UInt32, _ data: UnsafeMutablePointer<AudioBufferList>?) -> OSStatus {
+        guard let data = data else { return noErr }
+        let list = UnsafeMutableAudioBufferListPointer(data)
+        for buffer in list { if let p = buffer.mData { memset(p, 0, Int(buffer.mDataByteSize)) } }
+        let n = min(Int(frames), maxFrames)
+        for i in 0..<inputChannels { inBuffers[i].mDataByteSize = UInt32(n * 4) }
+        guard AudioUnitRender(hal.unit, flags, time, 1, frames, inBuffers.unsafeMutablePointer) == noErr, let process = process else { return noErr }
+        process(inBuffers, left, right, n, time.pointee.mHostTime)
+        let l = pair * 2, r = pair * 2 + 1
+        if list.count == 1, let p = list[0].mData?.assumingMemoryBound(to: Float.self) {
+            for i in 0..<n { p[i] = 0.5 * (left[i] + right[i]) }
+            return noErr
+        }
+        if l < list.count, let p = list[l].mData { memcpy(p, left, n * 4) }
+        if r < list.count, let p = list[r].mData { memcpy(p, right, n * 4) }
+        return noErr
+    }
+
+    deinit {
+        stop()
+        for buffer in inBuffers { buffer.mData?.deallocate() }
+        free(inBuffers.unsafeMutablePointer)
+        left.deallocate()
+        right.deallocate()
+    }
+}
+
+/// Peak level written on the audio thread and read for the meters.
+final class PeakMeter {
+    private var peak: Float = 0
+    func note(_ p: UnsafePointer<Float>, _ n: Int) {
+        var m: Float = 0
+        for i in 0..<n { m = max(m, abs(p[i])) }
+        if m > peak { peak = m }
+    }
+    func take() -> Float { defer { peak = 0 }; return peak }
+}
+
+/// Stereo ring buffer between two devices. Converts the sample rate, follows
+/// the small clock difference between devices, and keeps the delay as low as
+/// it can: it starts small, grows a little after a dropout and shrinks again
+/// while the audio runs cleanly.
 final class AudioRing {
     private let capacity: Int
     private let left: UnsafeMutablePointer<Float>
@@ -260,13 +429,32 @@ final class AudioRing {
     private var position = -1.0
     private var previousLeft: Float = 0
     private var previousRight: Float = 0
-    private let target: Int
-    private let ceiling: Int
+    let outputRate: Double
+    let converting: Bool
+    private var target: Int
+    private let minTarget: Int
+    private let maxTarget: Int
+    private var primed = false
+    private var underruns = 0
+    private var drops = 0
+    private var fillSum = 0.0
+    private var fillCount = 0
+    private var cleanFrames = 0
+    var adaptive = true
     /// Peak level of the audio written since the last read of `takePeak()`.
     private var peak: Float = 0
 
-    init(inputRate: Double, outputRate: Double) {
-        capacity = Int(outputRate)
+    struct Stats {
+        var underruns: Int
+        var drops: Int
+        /// Average audio waiting in the buffer, in seconds.
+        var delay: Double
+        var target: Int
+    }
+
+    init(inputRate: Double, outputRate: Double, targetFrames: Int = 256, minFrames: Int = 64) {
+        self.outputRate = outputRate
+        capacity = max(Int(outputRate), 8192)
         left = .allocate(capacity: capacity)
         right = .allocate(capacity: capacity)
         let scratch = maxFrames * 8
@@ -275,12 +463,20 @@ final class AudioRing {
         lock = .allocate(capacity: 1)
         lock.initialize(to: os_unfair_lock())
         step = inputRate / outputRate
-        target = Int(outputRate * 0.02)
-        ceiling = Int(outputRate * 0.12)
+        converting = abs(inputRate - outputRate) > 0.5
+        minTarget = max(16, minFrames)
+        maxTarget = capacity / 4
+        target = min(max(targetFrames, minTarget), maxTarget)
     }
 
     func write(left inLeft: UnsafePointer<Float>, right inRight: UnsafePointer<Float>, frames: Int) {
         guard frames > 0 else { return }
+        // Follow the clock difference: read a touch faster when the buffer
+        // fills up and a touch slower when it runs low (±0.2 %, inaudible).
+        os_unfair_lock_lock(lock)
+        let error = max(-1, min(1, Double(stored - target) / Double(max(target, 1))))
+        os_unfair_lock_unlock(lock)
+        let rate = step * (1 + 0.002 * error)
         var produced = 0
         var blockPeak: Float = 0
         while position + 1 <= Double(frames - 1), produced < maxFrames * 8 {
@@ -292,7 +488,7 @@ final class AudioRing {
             scratchRight[produced] = c + (d - c) * frac
             blockPeak = max(blockPeak, abs(scratchLeft[produced]), abs(scratchRight[produced]))
             produced += 1
-            position += step
+            position += rate
         }
         position -= Double(frames)
         previousLeft = inLeft[frames - 1]
@@ -306,16 +502,27 @@ final class AudioRing {
             writeIndex = (writeIndex + 1) % capacity
             if stored == capacity { readIndex = (readIndex + 1) % capacity } else { stored += 1 }
         }
-        if stored > ceiling {
+        // Too far behind: skip ahead so the delay doesn't build up.
+        if stored > target * 2 + 2048 {
             let drop = stored - target
             readIndex = (readIndex + drop) % capacity
             stored = target
+            drops += 1
         }
         os_unfair_lock_unlock(lock)
     }
 
     func read(left outLeft: UnsafeMutablePointer<Float>, right outRight: UnsafeMutablePointer<Float>, frames: Int) {
         os_unfair_lock_lock(lock)
+        if !primed {
+            if stored >= target { primed = true } else {
+                os_unfair_lock_unlock(lock)
+                for k in 0..<frames { outLeft[k] = 0; outRight[k] = 0 }
+                return
+            }
+        }
+        fillSum += Double(stored)
+        fillCount += 1
         let available = min(frames, stored)
         for k in 0..<available {
             outLeft[k] = left[readIndex]
@@ -323,8 +530,36 @@ final class AudioRing {
             readIndex = (readIndex + 1) % capacity
         }
         stored -= available
+        if available < frames {
+            // A dropout: refill before playing again, with a little more room.
+            underruns += 1
+            primed = false
+            cleanFrames = 0
+            if adaptive { target = min(maxTarget, target + max(frames, target / 2)) }
+        } else {
+            cleanFrames += frames
+            // Clean for five seconds: try a little less delay.
+            if adaptive && cleanFrames > Int(outputRate * 5) && target > minTarget {
+                target = max(minTarget, target * 9 / 10)
+                cleanFrames = 0
+            }
+        }
         os_unfair_lock_unlock(lock)
         for k in available..<frames { outLeft[k] = 0; outRight[k] = 0 }
+    }
+
+    /// Lowers the buffer now, when the measured delay is higher than it needs to be.
+    func tighten() {
+        os_unfair_lock_lock(lock)
+        if target > minTarget { target = max(minTarget, target * 3 / 4) }
+        os_unfair_lock_unlock(lock)
+    }
+
+    func takeStats() -> Stats {
+        os_unfair_lock_lock(lock)
+        defer { fillSum = 0; fillCount = 0; os_unfair_lock_unlock(lock) }
+        let average = fillCount > 0 ? fillSum / Double(fillCount) : Double(target)
+        return Stats(underruns: underruns, drops: drops, delay: average / outputRate, target: target)
     }
 
     func takePeak() -> Float {
@@ -337,6 +572,103 @@ final class AudioRing {
         left.deallocate(); right.deallocate()
         scratchLeft.deallocate(); scratchRight.deallocate()
         lock.deinitialize(count: 1); lock.deallocate()
+    }
+}
+
+/// Loudness over time, in short slices stamped with the host clock, so the
+/// delay between two points in the audio path can be found from the sound itself.
+final class EnvelopeLog {
+    private let capacity = 16384
+    private let times: UnsafeMutablePointer<UInt64>
+    private let values: UnsafeMutablePointer<Float>
+    private var index = 0
+    private var count = 0
+    private let lock: UnsafeMutablePointer<os_unfair_lock>
+    private let slice: Int
+    private let sliceNanos: Double
+
+    init(sampleRate: Double) {
+        times = .allocate(capacity: capacity)
+        values = .allocate(capacity: capacity)
+        lock = .allocate(capacity: 1)
+        lock.initialize(to: os_unfair_lock())
+        slice = max(8, Int(sampleRate / 2000))          // about 0.5 ms
+        sliceNanos = Double(max(8, Int(sampleRate / 2000))) / sampleRate * 1e9
+    }
+
+    /// Audio thread. `hostTime` is when the first frame was captured or will be heard.
+    func add(_ samples: UnsafePointer<Float>, frames: Int, hostTime: UInt64) {
+        guard hostTime > 0 else { return }
+        let start = AudioConvertHostTimeToNanos(hostTime)
+        os_unfair_lock_lock(lock)
+        var offset = 0, k = 0
+        while offset + slice <= frames {
+            var sum: Float = 0
+            for i in offset..<(offset + slice) { sum += samples[i] * samples[i] }
+            times[index] = start + UInt64(Double(k) * sliceNanos)
+            values[index] = (sum / Float(slice)).squareRoot()
+            index = (index + 1) % capacity
+            count = min(capacity, count + 1)
+            offset += slice
+            k += 1
+        }
+        os_unfair_lock_unlock(lock)
+    }
+
+    func snapshot() -> [(UInt64, Float)] {
+        os_unfair_lock_lock(lock)
+        defer { os_unfair_lock_unlock(lock) }
+        var result: [(UInt64, Float)] = []
+        result.reserveCapacity(count)
+        for k in 0..<count {
+            let i = (index - count + k + capacity) % capacity
+            result.append((times[i], values[i]))
+        }
+        return result
+    }
+
+    deinit {
+        times.deallocate(); values.deallocate()
+        lock.deinitialize(count: 1); lock.deallocate()
+    }
+
+    /// Finds how much later `later` follows `earlier`, in seconds, from the
+    /// last few seconds of sound. Nil when there wasn't enough sound to tell.
+    static func delay(from earlier: [(UInt64, Float)], to later: [(UInt64, Float)], maxDelay: Double = 0.4) -> (seconds: Double, match: Double)? {
+        guard let endA = earlier.last?.0, let endB = later.last?.0 else { return nil }
+        let end = min(endA, endB + UInt64(maxDelay * 1e9))
+        let window = 3.0, bin = 0.0005
+        let bins = Int(window / bin)
+        let start = end > UInt64(window * 1e9) ? end - UInt64(window * 1e9) : 0
+        func grid(_ list: [(UInt64, Float)], shift: UInt64) -> [Float] {
+            var g = [Float](repeating: 0, count: bins + Int(maxDelay / bin) + 1)
+            for (t, v) in list where t >= start + shift {
+                let i = Int(Double(t - start - shift) / 1e9 / bin)
+                if i >= 0 && i < g.count { g[i] = max(g[i], v) }
+            }
+            // Changes in loudness carry the timing; steady sound doesn't.
+            var out = [Float](repeating: 0, count: g.count)
+            for i in 1..<g.count { out[i] = max(0, g[i] - g[i - 1]) }
+            return out
+        }
+        let a = grid(earlier, shift: 0), b = grid(later, shift: 0)
+        let energy = a.prefix(bins).reduce(0) { $0 + $1 * $1 }
+        guard energy > 1e-4 else { return nil }
+        let maxLag = Int(maxDelay / bin)
+        var best = 0, bestScore: Float = -1
+        var scores = [Float](repeating: 0, count: maxLag + 1)
+        for lag in 0...maxLag {
+            var s: Float = 0, nb: Float = 0
+            for i in 0..<bins where i + lag < b.count {
+                s += a[i] * b[i + lag]
+                nb += b[i + lag] * b[i + lag]
+            }
+            let score = nb > 0 ? s / (energy * nb).squareRoot() : 0
+            scores[lag] = score
+            if score > bestScore { bestScore = score; best = lag }
+        }
+        guard bestScore > 0.35 else { return nil }
+        return (Double(best) * bin, Double(bestScore))
     }
 }
 
@@ -369,90 +701,201 @@ struct AudioRoute {
     /// Plug-ins before and after the VE-22.
     var before: PluginChain?
     var after: PluginChain?
+    /// Hardware buffer size asked of every device, in frames.
+    var bufferFrames = 128
+    /// Let the buffers between devices grow after a dropout and shrink while clean.
+    var adaptive = true
+}
+
+/// How the audio is doing: where the delay comes from, dropouts, and what
+/// was measured from the sound itself.
+struct AudioHealth {
+    var sampleRate: Double = 0
+    /// True when two devices run at different rates and audio is converted.
+    var converting = false
+    var bufferFrames = 0
+    /// Mic and headphones on one device: no buffer between them.
+    var sameDevice = false
+    /// Converters and hardware buffers, in seconds.
+    var hardware = 0.0
+    /// Audio waiting between devices, in seconds.
+    var buffering = 0.0
+    /// Delay reported by plug-ins (look-ahead), in seconds.
+    var plugins = 0.0
+    var underruns = 0
+    var drops = 0
+    /// Delay from the mic to the output, found from your voice.
+    var measured: Double?
+    /// Round trip through the pedal, found from your voice.
+    var pedalRoundTrip: Double?
+    var bluetooth = false
+    var heldByOtherApp = false
+    var total: Double { hardware + buffering + plugins }
 }
 
 final class AudioRouter {
     private var units: [AnyObject] = []
+    private var rings: [AudioRing] = []
     private var sourceRing: AudioRing?
     private var returnRing: AudioRing?
+    private var sourceMeter = PeakMeter()
+    private var returnMeter = PeakMeter()
     private var scratch: [UnsafeMutablePointer<Float>] = []
     private(set) var running = false
     private(set) var inputSampleRate: Double = 48000
+    private var health = AudioHealth()
+    /// Envelopes for measuring delay from the sound: mic in, pedal return, output.
+    private(set) var inLog: EnvelopeLog?
+    private(set) var backLog: EnvelopeLog?
+    private(set) var outLog: EnvelopeLog?
 
     /// The input device's sample rate, needed before starting the virtual pedal.
     static func sampleRate(of device: AudioDevice) -> Double { device.sampleRate > 0 ? device.sampleRate : 48000 }
 
+    private static func seconds(_ device: AudioDevice, input: Bool) -> Double {
+        let rate = max(1, AudioDevices.currentRate(device.id))
+        return Double(AudioDevices.latencyFrames(device.id, input: input) + AudioDevices.bufferFrames(device.id)) / rate
+    }
+
+    /// Runs a block of audio through the plug-ins and the virtual pedal in
+    /// pieces the plug-ins accept, so nothing is dropped at large buffers.
+    private static func run(_ left: UnsafeMutablePointer<Float>, _ right: UnsafeMutablePointer<Float>, _ mono: UnsafeMutablePointer<Float>,
+                            _ n: Int, before: PluginChain?, processor: VE22Processor?, after: PluginChain?) {
+        var done = 0
+        while done < n {
+            let m = min(4096, n - done)
+            let l = left + done, r = right + done
+            before?.process(left: l, right: r, frames: m)
+            if let processor = processor {
+                for i in 0..<m { mono[i] = 0.5 * (l[i] + r[i]) }
+                processor.process(input: mono, left: l, right: r, frames: m)
+            }
+            after?.process(left: l, right: r, frames: m)
+            done += m
+        }
+    }
+
     func start(_ route: AudioRoute) throws {
         stop()
+        var devices = [route.source, route.monitor]
+        if route.mode == .pedal { devices.append(route.pedal) }
+        for d in devices { AudioDevices.setBufferFrames(d.id, UInt32(route.bufferFrames)) }
+        sourceMeter = PeakMeter()
+        returnMeter = PeakMeter()
+        var h = AudioHealth()
+        h.bufferFrames = route.bufferFrames
+        h.plugins = (route.before?.latency ?? 0) + (route.after?.latency ?? 0)
+        h.bluetooth = AudioDevices.isBluetooth(route.monitor.id) || AudioDevices.isBluetooth(route.source.id)
+        h.heldByOtherApp = devices.contains { AudioDevices.isHeldByOtherApp($0.id) }
+        let processor = route.mode == .virtual ? route.processor : nil
+        let before = route.before, after = route.after
+        let left = UnsafeMutablePointer<Float>.allocate(capacity: maxFrames)
+        let right = UnsafeMutablePointer<Float>.allocate(capacity: maxFrames)
+        let mono = UnsafeMutablePointer<Float>.allocate(capacity: maxFrames)
+        scratch = [left, right, mono]
+        let meter = sourceMeter
+
+        if route.mode != .pedal && route.source.id == route.monitor.id {
+            // Same interface in and out: one callback, no buffer in between.
+            let io = try DuplexIO(device: route.source)
+            io.pair = route.monitorPair
+            let channel = min(route.sourceChannel, io.inputChannels - 1)
+            io.process = { buffers, l, r, n, _ in
+                guard let p = buffers[channel].mData?.assumingMemoryBound(to: Float.self) else { return }
+                meter.note(p, n)
+                memcpy(l, p, n * 4)
+                memcpy(r, p, n * 4)
+                AudioRouter.run(l, r, mono, n, before: before, processor: processor, after: after)
+            }
+            units = [io]
+            inputSampleRate = io.sampleRate
+            h.sampleRate = io.sampleRate
+            h.sameDevice = true
+            h.hardware = Self.seconds(route.source, input: true) + Self.seconds(route.source, input: false)
+            health = h
+            try io.start()
+            running = true
+            return
+        }
+
         let capture = try AudioCapture(device: route.source)
         let monitor = try AudioPlayback(device: route.monitor)
         monitor.pair = route.monitorPair
+        inputSampleRate = capture.sampleRate
+        h.sampleRate = monitor.sampleRate
         let channel = min(route.sourceChannel, capture.channelCount - 1)
+        let target = max(64, route.bufferFrames * 2), smallest = route.bufferFrames + 16
+        let inLog = EnvelopeLog(sampleRate: capture.sampleRate)
+        let outLog = EnvelopeLog(sampleRate: monitor.sampleRate)
+        self.inLog = inLog
+        self.outLog = outLog
+        h.hardware = Self.seconds(route.source, input: true) + Self.seconds(route.monitor, input: false)
 
         if route.mode != .pedal {
-            let ring = AudioRing(inputRate: capture.sampleRate, outputRate: monitor.sampleRate)
-            let processor = route.mode == .virtual ? route.processor : nil
-            let before = route.before, after = route.after
-            let left = UnsafeMutablePointer<Float>.allocate(capacity: 8192)
-            let right = UnsafeMutablePointer<Float>.allocate(capacity: 8192)
-            let mono = UnsafeMutablePointer<Float>.allocate(capacity: 8192)
-            scratch = [left, right, mono]
-            capture.onAudio = { buffers, n, _ in
+            let ring = AudioRing(inputRate: capture.sampleRate, outputRate: monitor.sampleRate, targetFrames: target, minFrames: smallest)
+            ring.adaptive = route.adaptive
+            capture.onAudio = { buffers, n, host in
                 guard let p = buffers[channel].mData?.assumingMemoryBound(to: Float.self) else { return }
-                let m = min(n, 4096)
-                memcpy(left, p, m * 4)
-                memcpy(right, p, m * 4)
-                before?.process(left: left, right: right, frames: m)
-                if let processor = processor {
-                    for i in 0..<m { mono[i] = 0.5 * (left[i] + right[i]) }
-                    processor.process(input: mono, left: left, right: right, frames: m)
-                }
-                after?.process(left: left, right: right, frames: m)
-                ring.write(left: left, right: right, frames: m)
+                inLog.add(p, frames: n, hostTime: host)
+                memcpy(left, p, n * 4)
+                memcpy(right, p, n * 4)
+                AudioRouter.run(left, right, mono, n, before: before, processor: processor, after: after)
+                ring.write(left: left, right: right, frames: n)
             }
-            monitor.source = { l, r, n, _ in ring.read(left: l, right: r, frames: n) }
+            monitor.source = { l, r, n, host in
+                ring.read(left: l, right: r, frames: n)
+                outLog.add(l, frames: n, hostTime: host)
+            }
             sourceRing = ring
+            rings = [ring]
+            h.converting = ring.converting
             units = [capture, monitor]
         } else {
             let toPedal = try AudioPlayback(device: route.pedal)
             let fromPedal = try AudioCapture(device: route.pedal)
-            let sendRing = AudioRing(inputRate: capture.sampleRate, outputRate: toPedal.sampleRate)
-            let backRing = AudioRing(inputRate: fromPedal.sampleRate, outputRate: monitor.sampleRate)
-            let before = route.before, after = route.after
-            let sendL = UnsafeMutablePointer<Float>.allocate(capacity: 8192)
-            let sendR = UnsafeMutablePointer<Float>.allocate(capacity: 8192)
-            let backL = UnsafeMutablePointer<Float>.allocate(capacity: 8192)
-            let backR = UnsafeMutablePointer<Float>.allocate(capacity: 8192)
-            scratch = [sendL, sendR, backL, backR]
-            capture.onAudio = { buffers, n, _ in
+            let sendRing = AudioRing(inputRate: capture.sampleRate, outputRate: toPedal.sampleRate, targetFrames: target, minFrames: smallest)
+            let backRing = AudioRing(inputRate: fromPedal.sampleRate, outputRate: monitor.sampleRate, targetFrames: target, minFrames: smallest)
+            sendRing.adaptive = route.adaptive
+            backRing.adaptive = route.adaptive
+            let backLog = EnvelopeLog(sampleRate: fromPedal.sampleRate)
+            self.backLog = backLog
+            let backL = UnsafeMutablePointer<Float>.allocate(capacity: maxFrames)
+            let backR = UnsafeMutablePointer<Float>.allocate(capacity: maxFrames)
+            scratch += [backL, backR]
+            capture.onAudio = { buffers, n, host in
                 guard let p = buffers[channel].mData?.assumingMemoryBound(to: Float.self) else { return }
-                guard let before = before else { sendRing.write(left: p, right: p, frames: n); return }
-                let m = min(n, 4096)
-                memcpy(sendL, p, m * 4)
-                memcpy(sendR, p, m * 4)
-                before.process(left: sendL, right: sendR, frames: m)
-                sendRing.write(left: sendL, right: sendR, frames: m)
+                inLog.add(p, frames: n, hostTime: host)
+                memcpy(left, p, n * 4)
+                memcpy(right, p, n * 4)
+                AudioRouter.run(left, right, mono, n, before: before, processor: nil, after: nil)
+                sendRing.write(left: left, right: right, frames: n)
             }
             toPedal.source = { l, r, n, _ in sendRing.read(left: l, right: r, frames: n) }
             let l = min(route.returnPair * 2, fromPedal.channelCount - 1)
             let r = min(l + 1, fromPedal.channelCount - 1)
-            fromPedal.onAudio = { buffers, n, _ in
+            fromPedal.onAudio = { buffers, n, host in
                 guard let pl = buffers[l].mData?.assumingMemoryBound(to: Float.self),
                       let pr = buffers[r].mData?.assumingMemoryBound(to: Float.self) else { return }
-                guard let after = after else { backRing.write(left: pl, right: pr, frames: n); return }
-                let m = min(n, 4096)
-                memcpy(backL, pl, m * 4)
-                memcpy(backR, pr, m * 4)
-                after.process(left: backL, right: backR, frames: m)
-                backRing.write(left: backL, right: backR, frames: m)
+                backLog.add(pl, frames: n, hostTime: host)
+                memcpy(backL, pl, n * 4)
+                memcpy(backR, pr, n * 4)
+                AudioRouter.run(backL, backR, mono, n, before: nil, processor: nil, after: after)
+                backRing.write(left: backL, right: backR, frames: n)
             }
-            monitor.source = { l, r, n, _ in backRing.read(left: l, right: r, frames: n) }
+            monitor.source = { l, r, n, host in
+                backRing.read(left: l, right: r, frames: n)
+                outLog.add(l, frames: n, hostTime: host)
+            }
             sourceRing = sendRing
             returnRing = backRing
+            rings = [sendRing, backRing]
+            h.converting = sendRing.converting || backRing.converting
+            h.hardware += Self.seconds(route.pedal, input: false) + Self.seconds(route.pedal, input: true)
             units = [capture, toPedal, fromPedal, monitor]
             try fromPedal.start()
             try toPedal.start()
         }
+        health = h
         try capture.start()
         try monitor.start()
         running = true
@@ -462,10 +905,15 @@ final class AudioRouter {
         for unit in units {
             (unit as? AudioCapture)?.stop()
             (unit as? AudioPlayback)?.stop()
+            (unit as? DuplexIO)?.stop()
         }
         units = []
+        rings = []
         sourceRing = nil
         returnRing = nil
+        inLog = nil
+        backLog = nil
+        outLog = nil
         for p in scratch { p.deallocate() }
         scratch = []
         running = false
@@ -473,7 +921,33 @@ final class AudioRouter {
 
     /// Peak levels since the last call: (source, pedal return).
     func levels() -> (Float, Float) {
-        (sourceRing?.takePeak() ?? 0, returnRing?.takePeak() ?? 0)
+        let source = max(sourceRing?.takePeak() ?? 0, sourceMeter.take())
+        return (source, max(returnRing?.takePeak() ?? 0, returnMeter.take()))
+    }
+
+    /// Current state, with the buffered delay averaged since the last call.
+    func currentHealth() -> AudioHealth {
+        var h = health
+        var buffering = 0.0
+        for ring in rings {
+            let s = ring.takeStats()
+            buffering += s.delay
+            h.underruns += s.underruns
+            h.drops += s.drops
+        }
+        h.buffering = buffering
+        return h
+    }
+
+    /// Stores what was measured from the sound and, when the delay is higher
+    /// than the hardware needs, lowers the buffers between devices.
+    func apply(measured: Double?, pedalRoundTrip: Double?, adjust: Bool) {
+        if let measured = measured { health.measured = measured }
+        if let trip = pedalRoundTrip { health.pedalRoundTrip = trip }
+        guard adjust, let measured = measured, !health.sameDevice else { return }
+        // The hardware estimate already includes every device's buffer and
+        // converters; anything well beyond it is audio waiting between devices.
+        if measured > health.hardware + health.plugins + 0.010 { for ring in rings { ring.tighten() } }
     }
 }
 
@@ -491,12 +965,18 @@ final class AudioMeasurementRun {
     private var recordStart: UInt64 = 0
     let sampleRate: Double
 
-    /// `makeSignal` receives the pedal's sample rate.
-    init(pedal: AudioDevice, returnPair: Int, makeSignal: (Double) -> [Float]) throws {
-        let out = try AudioPlayback(device: pedal)
-        let input = try AudioCapture(device: pedal)
+    /// Plays into the VE-22 and records its return. `makeSignal` receives the sample rate.
+    convenience init(pedal: AudioDevice, returnPair: Int, makeSignal: (Double) -> [Float]) throws {
+        try self.init(output: pedal, input: pedal, inputChannel: returnPair * 2, makeSignal: makeSignal)
+    }
+
+    /// Plays from one device and records another, for latency tests.
+    init(output: AudioDevice, outputPair: Int = 0, input inputDevice: AudioDevice, inputChannel: Int, makeSignal: (Double) -> [Float]) throws {
+        let out = try AudioPlayback(device: output)
+        out.pair = outputPair
+        let input = try AudioCapture(device: inputDevice)
         guard abs(out.sampleRate - input.sampleRate) < 1 else {
-            throw AudioError("The VE-22's input and output run at different sample rates (\(Int(input.sampleRate)) and \(Int(out.sampleRate)) Hz). Set both to the same rate in Audio MIDI Setup.")
+            throw AudioError("\(inputDevice.name) and \(output.name) run at different sample rates (\(Int(input.sampleRate)) and \(Int(out.sampleRate)) Hz). Choose one sample rate for both on the Audio page.")
         }
         sampleRate = out.sampleRate
         let samples = makeSignal(out.sampleRate)
@@ -512,7 +992,7 @@ final class AudioMeasurementRun {
         recording = recordingBuffer
         playback = out
         capture = input
-        let channel = min(returnPair * 2, input.channelCount - 1)
+        let channel = min(inputChannel, input.channelCount - 1)
         input.onAudio = { [unowned self] buffers, n, hostTime in
             guard let p = buffers[channel].mData?.assumingMemoryBound(to: Float.self) else { return }
             if self.recordStart == 0 { self.recordStart = hostTime }

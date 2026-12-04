@@ -179,6 +179,9 @@ final class PluginChain {
 
     func slot(for id: UUID) -> Slot? { slots.first { $0.item.id == id } }
 
+    /// Delay the plug-ins add (look-ahead), in seconds, not counting bypassed ones.
+    var latency: Double { slots.filter { !$0.bypassed }.reduce(0) { $0 + max(0, $1.unit.latency) } }
+
     func shutdown() {
         for slot in slots { slot.unit.deallocateRenderResources() }
     }
