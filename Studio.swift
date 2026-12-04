@@ -1501,7 +1501,7 @@ final class Studio: ObservableObject {
         uploadResults("latency")
         // The check is done: stop the audio, as asked.
         stopAudio()
-        audioCheck += "\nAudio stopped. Press Listen (or Start) to play again."
+        audioCheck += "\nInput monitoring is off again. Turn it on to hear yourself."
     }
 
     /// Times a click from the output back into the input: through the VE-22
@@ -2532,9 +2532,9 @@ struct AudioView: View {
 
             HStack {
                 if m.audioRunning {
-                    Button("Stop") { m.stopAudio() }
+                    Button("Turn off input monitoring") { m.stopAudio() }
                 } else {
-                    Button("Start") { m.startAudio() }.disabled(m.measuring)
+                    Button("Turn on input monitoring") { m.startAudio() }.disabled(m.measuring)
                 }
                 Button("Refresh") { m.refreshDevices() }.disabled(m.audioRunning)
             }

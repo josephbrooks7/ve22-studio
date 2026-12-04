@@ -450,7 +450,7 @@ struct PlayView: View {
             Button(action: { m.device.step(1); m.scheduleSave() }) { Image(systemName: "chevron.right").font(.title2) }
                 .buttonStyle(.borderless).help("Next preset")
             Button(action: { m.toggleAudio() }) {
-                Label(m.audioRunning ? "Listening" : "Listen", systemImage: m.audioRunning ? "waveform" : "play.fill")
+                Label(m.audioRunning ? "Monitoring on" : "Input monitoring", systemImage: m.audioRunning ? "ear.fill" : "ear")
                     .font(.headline).padding(.horizontal, 16).padding(.vertical, 8)
                     .background(Capsule().fill(m.audioRunning ? Color.green.opacity(0.85) : Theme.accent))
                     .foregroundColor(.white)
@@ -795,7 +795,7 @@ struct PresetBar: View {
             group { Button("Save") { showSave = true } }
             Spacer()
             Button(action: { m.toggleAudio() }) {
-                Label(m.audioRunning ? "Listening" : "Listen", systemImage: m.audioRunning ? "waveform" : "play.fill")
+                Label(m.audioRunning ? "Monitoring on" : "Input monitoring", systemImage: m.audioRunning ? "ear.fill" : "ear")
                     .font(.headline).padding(.horizontal, 14).padding(.vertical, 6)
                     .background(Capsule().fill(m.audioRunning ? Color.green.opacity(0.85) : Theme.accent))
                     .foregroundColor(.white)
@@ -1601,7 +1601,7 @@ struct PluginTopBar: View {
 
     private var listen: some View {
         Button(action: { m.toggleAudio() }) {
-            Label(m.audioRunning ? "Listening" : "Listen", systemImage: m.audioRunning ? "waveform" : "play.fill")
+            Label(m.audioRunning ? "Monitoring on" : "Input monitoring", systemImage: m.audioRunning ? "ear.fill" : "ear")
                 .font(.headline).padding(.horizontal, 14).padding(.vertical, 7)
                 .background(Capsule().fill(m.audioRunning ? Color.green.opacity(0.85) : Theme.accent))
                 .foregroundColor(.white)
