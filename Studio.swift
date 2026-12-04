@@ -307,7 +307,7 @@ final class Studio: ObservableObject {
     @Published var running = false
     @Published var checks = 0
     @Published var replies = 0
-    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.18"
+    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.19"
     let updateURL = "https://github.com/josephbrooks7/ve22-studio/releases/latest/download/manifest.json"
     @Published var updateStatus = "No release feed configured"
     private var connectionMonitor: AnyCancellable?
@@ -727,6 +727,36 @@ final class Studio: ObservableObject {
     private var lastVolumeChange = Date.distantPast
     private var silentChecks = 0
     @Published var micSilenced = false
+
+    /// Saves and shares what the mic path looks like when it goes silent, so
+    /// the cause can be found without more testing.
+    func sendMicReport() {
+        var report = router.micReport()
+        report["date"] = ISO8601DateFormatter().string(from: Date())
+        report["permission"] = microphoneStatus
+        report["bundlePath"] = Bundle.main.bundlePath
+        report["appMode"] = appMode.rawValue
+        report["audioMode"] = audioMode.rawValue
+        report["inputTrimDB"] = inputTrimDB
+        if let d = audioDevice(sourceUID) {
+            report["device"] = d.name
+            report["deviceRate"] = d.sampleRate
+            report["deviceInputs"] = d.inputChannels
+            report["channel"] = sourceChannel
+            report["inputVolume"] = AudioDevices.inputVolume(d.id).map { Double($0) } ?? -1
+            report["inputMuted"] = AudioDevices.inputMuted(d.id).map { $0 ? "yes" : "no" } ?? "unknown"
+            report["dataSource"] = AudioDevices.inputDataSource(d.id) ?? "none"
+            report["heldByOtherApp"] = AudioDevices.isHeldByOtherApp(d.id)
+        }
+        report["output"] = audioDevice(monitorUID)?.name ?? ""
+        let url = folder.appendingPathComponent("mic-report.json")
+        if JSONSerialization.isValidJSONObject(report),
+           let data = try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]) {
+            try? data.write(to: url, options: .atomic)
+        }
+        record("Mic report: \(report)")
+        uploadResults("mic")
+    }
 
     /// Clears macOS's microphone decision for this app, so it asks again on the next launch.
     func resetMicrophonePermission() {
@@ -1278,6 +1308,7 @@ final class Studio: ObservableObject {
                                    before: beforeChain, after: afterChain, bufferFrames: bufferChoice, adaptive: autoLatency)
             do {
                 repairInputVolume()
+                if let id = audioDevice(sourceUID)?.id { AudioDevices.unmuteInput(id) }
                 // 0.21.2 could push the input gain far down by itself; undo that once.
                 if !UserDefaults.standard.bool(forKey: "VE22TrimReset2") {
                     UserDefaults.standard.set(true, forKey: "VE22TrimReset2")
@@ -1402,6 +1433,7 @@ final class Studio: ObservableObject {
         if audioRunning && peak == 0 { silentChecks += 1 } else { silentChecks = 0 }
         if silentChecks == 6 && !micSilenced {
             micSilenced = true
+            sendMicReport()
             notice("The Mac is giving the app silence from the mic. This usually happens after an update: macOS needs the microphone permission renewed. Click Reset microphone permission, then quit and reopen the app and allow the mic.")
         } else if peak > 0 && (micSilenced || audioCheck.contains("recorded silence")) {
             // Sound is coming in: the mic warnings are out of date.
@@ -1768,6 +1800,7 @@ final class Studio: ObservableObject {
                 } else if recording.isEmpty || heard < 0.0005 {
                     audioCheck = "Click test: the mic recorded silence — macOS isn't passing the mic to the app. After an update the microphone permission often needs renewing: use Reset microphone permission (it appears above), then quit and reopen the app and allow the mic."
                     micSilenced = true
+                    sendMicReport()
                     notice("The Mac is giving the app silence from the mic. Click Reset microphone permission, then quit and reopen the app and allow the mic.")
                 } else {
                     audioCheck = String(format: "Click test: the mic heard sound (peak %.0f dB) but not the beep. Turn the speakers up and keep the room quiet (headphones won't reach the mic), or connect the output to the input with a cable.",
@@ -2148,6 +2181,7 @@ final class Studio: ObservableObject {
         case "controls": files = ["control-map.json", "discovery-history.txt"]
         case "measurement": files = ["measurements.json"]
         case "latency": files = ["latency-checks.json"]
+        case "mic": files = ["mic-report.json", "discovery-history.txt"]
         default: files = Self.resultFiles
         }
         var contents: [String: Any] = [:]

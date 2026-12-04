@@ -206,6 +206,40 @@ enum AudioDevices {
         return changed
     }
 
+    /// Whether the device's input is muted (on the device or its first channel).
+    static func inputMuted(_ id: AudioDeviceID) -> Bool? {
+        for element in [kAudioObjectPropertyElementMain, 1] {
+            var addr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyMute, mScope: kAudioObjectPropertyScopeInput, mElement: element)
+            guard AudioObjectHasProperty(id, &addr) else { continue }
+            var value = UInt32(0)
+            var size = UInt32(MemoryLayout<UInt32>.size)
+            if AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &value) == noErr { return value != 0 }
+        }
+        return nil
+    }
+
+    /// Turns the device's input mute off, wherever it has one.
+    static func unmuteInput(_ id: AudioDeviceID) {
+        for element in [kAudioObjectPropertyElementMain, 1, 2] {
+            var addr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyMute, mScope: kAudioObjectPropertyScopeInput, mElement: element)
+            var settable: DarwinBoolean = false
+            guard AudioObjectHasProperty(id, &addr), AudioObjectIsPropertySettable(id, &addr, &settable) == noErr, settable.boolValue else { continue }
+            var value = UInt32(0)
+            AudioObjectSetPropertyData(id, &addr, 0, nil, UInt32(MemoryLayout<UInt32>.size), &value)
+        }
+    }
+
+    /// The input's selected source as a four-letter code (e.g. 'imic' internal mic, 'emic' headset).
+    static func inputDataSource(_ id: AudioDeviceID) -> String? {
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyDataSource, mScope: kAudioObjectPropertyScopeInput, mElement: kAudioObjectPropertyElementMain)
+        guard AudioObjectHasProperty(id, &addr) else { return nil }
+        var value = UInt32(0)
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        guard AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &value) == noErr else { return nil }
+        let chars = [24, 16, 8, 0].map { Character(UnicodeScalar(UInt8((value >> UInt32($0)) & 0xFF))) }
+        return String(chars)
+    }
+
     /// Bluetooth adds a lot of delay that no setting can remove.
     static func isBluetooth(_ id: AudioDeviceID) -> Bool {
         let t = u32(id, kAudioDevicePropertyTransportType, kAudioObjectPropertyScopeGlobal)
@@ -313,13 +347,22 @@ final class AudioCapture {
     func start() throws { try check(AudioOutputUnitStart(hal.unit), "Starting recording") }
     func stop() { AudioOutputUnitStop(hal.unit) }
 
+    /// For the mic report: how many times the Mac delivered audio, and the last result.
+    private(set) var callbacks = 0
+    private(set) var renderErrors = 0
+    private(set) var lastStatus: OSStatus = noErr
+    private(set) var lastFrames = 0
+
     private func render(_ flags: UnsafeMutablePointer<AudioUnitRenderActionFlags>, _ time: UnsafePointer<AudioTimeStamp>,
                         _ bus: UInt32, _ frames: UInt32) -> OSStatus {
         let n = Int(frames)
+        callbacks += 1
+        lastFrames = n
         guard n <= maxFrames else { return noErr }
         for i in 0..<channelCount { buffers[i].mDataByteSize = UInt32(n * 4) }
         let status = AudioUnitRender(hal.unit, flags, time, bus, frames, buffers.unsafeMutablePointer)
-        if status == noErr { onAudio?(buffers, n, time.pointee.mHostTime) }
+        lastStatus = status
+        if status == noErr { onAudio?(buffers, n, time.pointee.mHostTime) } else { renderErrors += 1 }
         return status
     }
 
@@ -1218,6 +1261,24 @@ final class AudioRouter {
         let sent = sourceRing?.takePeak() ?? 0
         let back = returnRing?.takePeak() ?? 0
         return (mic, returnRing != nil ? back : max(sent, returnMeter.take()))
+    }
+
+    /// Facts about the mic path, for the automatic mic report.
+    func micReport() -> [String: Any] {
+        var r: [String: Any] = ["running": running, "rawPeak": Double(inputWatch.sessionPeak)]
+        for unit in units {
+            if let c = unit as? AudioCapture {
+                r["captureCallbacks"] = c.callbacks
+                r["captureRenderErrors"] = c.renderErrors
+                r["captureLastStatus"] = Int(c.lastStatus)
+                r["captureFrames"] = c.lastFrames
+                r["captureRate"] = c.sampleRate
+                r["captureChannels"] = c.channelCount
+                break
+            }
+            if unit is DuplexIO { r["path"] = "duplex" }
+        }
+        return r
     }
 
     /// Current state, with the buffered delay averaged since the last call.
