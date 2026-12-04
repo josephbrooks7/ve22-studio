@@ -287,7 +287,7 @@ final class Studio: ObservableObject {
     @Published var running = false
     @Published var checks = 0
     @Published var replies = 0
-    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.20.1"
+    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.0"
     let updateURL = "https://github.com/josephbrooks7/ve22-studio/releases/latest/download/manifest.json"
     @Published var updateStatus = "No release feed configured"
     private var connectionMonitor: AnyCancellable?
@@ -691,6 +691,17 @@ final class Studio: ObservableObject {
     /// Bypass plug-ins that add look-ahead delay while monitoring, like Logic's Low Latency Mode.
     @Published var lowLatencyMode = UserDefaults.standard.bool(forKey: "VE22LowLatency")
     @Published var audioHealth = AudioHealth()
+    /// Lower the Mac's input level when the mic clips.
+    @Published var autoGain = UserDefaults.standard.object(forKey: "VE22AutoGain") as? Bool ?? true
+    /// Mute the output when feedback is heard.
+    @Published var feedbackProtection = UserDefaults.standard.object(forKey: "VE22FeedbackGuard") as? Bool ?? true
+    /// Raise the buffer or bypass the heaviest plug-in instead of breaking up.
+    @Published var cpuGuard = UserDefaults.standard.object(forKey: "VE22CPUGuard") as? Bool ?? true
+    @Published var protectionNotice = ""
+    @Published var feedbackMuted = false
+    @Published var micClipping = false
+    private var overloadStreak = 0
+    private var lastNotice = Date.distantPast
     @Published var audioCheck = ""
     private var healthTicks = 0
     private var findingDelay = false
@@ -1101,6 +1112,8 @@ final class Studio: ObservableObject {
                                    returnPair: returnPair, monitor: monitor, monitorPair: monitorPair, mode: audioMode, processor: processor,
                                    before: beforeChain, after: afterChain, bufferFrames: bufferChoice, adaptive: autoLatency)
             do {
+                router.feedbackProtection = feedbackProtection
+                feedbackMuted = false
                 try router.start(route)
                 audioRunning = true
                 audioHealth = router.currentHealth()
@@ -1139,7 +1152,10 @@ final class Studio: ObservableObject {
         sourceLevel = max(source, sourceLevel * 0.7)
         returnLevel = max(back, returnLevel * 0.7)
         healthTicks += 1
-        if healthTicks % 5 == 0 { audioHealth = router.currentHealth() }
+        if healthTicks % 5 == 0 {
+            audioHealth = router.currentHealth()
+            protect()
+        }
         if healthTicks % 20 == 0 { findDelayFromSound() }
     }
 
@@ -1168,11 +1184,85 @@ final class Studio: ObservableObject {
         restartAudioIfRunning()
     }
 
+    func setProtection(gain: Bool? = nil, feedback: Bool? = nil, cpu: Bool? = nil) {
+        if let gain = gain { autoGain = gain; UserDefaults.standard.set(gain, forKey: "VE22AutoGain") }
+        if let feedback = feedback {
+            feedbackProtection = feedback
+            UserDefaults.standard.set(feedback, forKey: "VE22FeedbackGuard")
+            router.feedbackProtection = feedback
+            router.feedback.enabled = feedback
+        }
+        if let cpu = cpu { cpuGuard = cpu; UserDefaults.standard.set(cpu, forKey: "VE22CPUGuard") }
+    }
+
+    func unmuteFeedback() {
+        router.feedback.unmute()
+        feedbackMuted = false
+        protectionNotice = ""
+    }
+
+    private func notice(_ text: String) {
+        protectionNotice = text
+        lastNotice = Date()
+        record("Protection: " + text)
+    }
+
+    /// Watches the processing load, the mic level and the output twice a
+    /// second, and steps in before the audio breaks up, clips or howls.
+    private func protect() {
+        let h = audioHealth
+        // Processing load: the Mac is running out of time for each audio cycle.
+        if h.dspPeak > 0.9 || h.dspLoad > 0.7 { overloadStreak += 1 } else { overloadStreak = 0 }
+        if overloadStreak >= 3 {
+            overloadStreak = 0
+            relieveProcessing(h)
+        }
+        // Mic gain: clipping happens before the app, so turn the input down.
+        let (peak, clipped) = router.inputWatch.take()
+        micClipping = clipped > 0
+        if clipped > 0 && Date().timeIntervalSince(lastNotice) > 3 {
+            if autoGain, let id = audioDevice(sourceUID)?.id, let volume = AudioDevices.inputVolume(id), volume > 0.06,
+               AudioDevices.setInputVolume(id, volume * 0.7) {
+                notice(String(format: "Your mic was clipping, so the Mac's input level went down to %.0f%%. If it still clips, turn down the gain knob on your interface or mic.", volume * 70))
+            } else {
+                notice("Your mic is clipping (peaks at \(peak >= 0.999 ? "0" : String(format: "%.0f", 20 * log10(Double(max(peak, 0.0001))))) dB). Turn down the gain knob on your interface or mic — clipping can't be undone after it happens.")
+            }
+        }
+        // Feedback: the guard has already muted the output on the audio thread.
+        if router.feedback.muted && !feedbackMuted {
+            feedbackMuted = true
+            notice("Feedback detected — the output is muted to protect your ears and speakers. Use headphones or turn the speakers down, then unmute.")
+        }
+    }
+
+    private func relieveProcessing(_ h: AudioHealth) {
+        let percent = Int(max(h.dspPeak, h.dspLoad) * 100)
+        guard cpuGuard else {
+            if Date().timeIntervalSince(lastNotice) > 5 { notice("The Mac is close to its limit (\(percent)% of each audio cycle). Raise the buffer or bypass a plug-in to avoid dropouts.") }
+            return
+        }
+        if bufferChoice < 512 {
+            notice("The Mac was close to its limit (\(percent)%), so the buffer went up to \(bufferChoice * 2) frames to keep the audio running.")
+            setBuffer(bufferChoice * 2)
+            return
+        }
+        let slots = (beforeChain?.slots ?? []) + (afterChain?.slots ?? [])
+        if let heaviest = slots.filter({ !$0.bypassed }).max(by: { $0.cost < $1.cost }), heaviest.cost > 0.15 {
+            setBypass(heaviest.item.id, true)
+            notice(String(format: "%@ was using %.0f%% of each audio cycle, so it's bypassed to keep the audio running. Turn it back on with its power button.", heaviest.item.plugin.name, heaviest.cost * 100))
+        } else if Date().timeIntervalSince(lastNotice) > 5 {
+            notice("The Mac is close to its limit (\(percent)%). Close other apps or raise the buffer to avoid dropouts.")
+        }
+    }
+
     private func restartAudioIfRunning() {
         guard audioRunning else { return }
         stopAudio()
         startAudio()
     }
+
+    /// Share of each audio cycle used for processing, like a plug-in host's CPU meter.
+    var cpuText: String { audioRunning ? "CPU \(Int((audioHealth.dspLoad * 100).rounded()))%" : "CPU –" }
 
     /// The delay you hear, in milliseconds, for the Play page.
     var latencySummary: String {
@@ -2529,8 +2619,14 @@ struct LatencyCard: View {
                 }
                 .frame(width: 230)
             }
-            Toggle("Adjust automatically: fewer dropouts, lowest delay", isOn: Binding(get: { m.autoLatency }, set: { m.setAutoLatency($0) }))
-            Toggle("Low Latency Mode: bypass plug-ins that add look-ahead delay while monitoring", isOn: Binding(get: { m.lowLatencyMode }, set: { m.setLowLatencyMode($0) }))
+            VStack(alignment: .leading, spacing: 6) {
+                Toggle("Adjust automatically: fewer dropouts, lowest delay", isOn: Binding(get: { m.autoLatency }, set: { m.setAutoLatency($0) }))
+                Toggle("Low Latency Mode: bypass plug-ins that add look-ahead delay while monitoring", isOn: Binding(get: { m.lowLatencyMode }, set: { m.setLowLatencyMode($0) }))
+                Toggle("Watch the mic gain: lower the Mac's input level when it clips", isOn: Binding(get: { m.autoGain }, set: { m.setProtection(gain: $0) }))
+                Toggle("Mute the output if feedback starts", isOn: Binding(get: { m.feedbackProtection }, set: { m.setProtection(feedback: $0) }))
+                Toggle("Keep audio running when the Mac is overloaded (raise the buffer, then bypass the heaviest plug-in)", isOn: Binding(get: { m.cpuGuard }, set: { m.setProtection(cpu: $0) }))
+            }
+            ProtectionBanner(m: m)
             if m.audioRunning { status }
             HStack {
                 if m.checking {
@@ -2569,8 +2665,9 @@ struct LatencyCard: View {
                             item.element.name, item.element.seconds * 1000))
                     .font(.caption).foregroundColor(.orange)
             }
-            Text(String(format: "%d Hz%@ • devices and buffers %.1f ms • between devices %.1f ms • plug-ins %.1f ms • %d dropouts",
-                        Int(h.sampleRate), h.converting ? " (converting)" : "", h.hardware * 1000, h.buffering * 1000, h.plugins * 1000, h.underruns))
+            Text(String(format: "%d Hz%@ • devices and buffers %.1f ms • between devices %.1f ms • plug-ins %.1f ms • %d dropouts • processing %.0f%% (peak %.0f%%)",
+                        Int(h.sampleRate), h.converting ? " (converting)" : "", h.hardware * 1000, h.buffering * 1000, h.plugins * 1000, h.underruns,
+                        h.dspLoad * 100, h.dspPeak * 100))
                 .font(.caption).foregroundColor(.secondary)
             if h.sameDevice { Text("Mic and headphones share one interface: direct path, nothing waits in between.").font(.caption).foregroundColor(.green) }
             if h.bluetooth { Text("Bluetooth adds delay that can't be removed. Use wired headphones to sing.").font(.caption).foregroundColor(.orange) }
@@ -2621,5 +2718,31 @@ struct AudioCheckRecord: Codable {
         }
         if let advice = advice { lines.append(advice) }
         return lines.joined(separator: "\n")
+    }
+}
+
+
+/// Shows what the protection did, with an unmute button after feedback.
+struct ProtectionBanner: View {
+    @ObservedObject var m: Studio
+
+    var body: some View {
+        Group {
+            if !m.protectionNotice.isEmpty {
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: m.feedbackMuted ? "speaker.slash.fill" : "exclamationmark.triangle.fill")
+                        .foregroundColor(m.feedbackMuted ? .red : .orange)
+                    Text(m.protectionNotice).font(.caption).fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    if m.feedbackMuted {
+                        Button("Unmute") { m.unmuteFeedback() }
+                    } else {
+                        Button(action: { m.protectionNotice = "" }) { Image(systemName: "xmark") }.buttonStyle(.borderless)
+                    }
+                }
+                .padding(10)
+                .background(RoundedRectangle(cornerRadius: 10).fill((m.feedbackMuted ? Color.red : Color.orange).opacity(0.15)))
+            }
+        }
     }
 }

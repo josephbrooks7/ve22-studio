@@ -156,6 +156,25 @@ enum AudioDevices {
         return total
     }
 
+    /// The Mac's own input level for the device (0–1), when it has one.
+    static func inputVolume(_ id: AudioDeviceID) -> Float? {
+        var addr = address(kAudioDevicePropertyVolumeScalar, kAudioObjectPropertyScopeInput)
+        guard AudioObjectHasProperty(id, &addr) else { return nil }
+        var value = Float32(0)
+        var size = UInt32(MemoryLayout<Float32>.size)
+        guard AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &value) == noErr else { return nil }
+        return value
+    }
+
+    @discardableResult
+    static func setInputVolume(_ id: AudioDeviceID, _ volume: Float) -> Bool {
+        var addr = address(kAudioDevicePropertyVolumeScalar, kAudioObjectPropertyScopeInput)
+        var settable: DarwinBoolean = false
+        guard AudioObjectHasProperty(id, &addr), AudioObjectIsPropertySettable(id, &addr, &settable) == noErr, settable.boolValue else { return false }
+        var value = Float32(max(0, min(1, volume)))
+        return AudioObjectSetPropertyData(id, &addr, 0, nil, UInt32(MemoryLayout<Float32>.size), &value) == noErr
+    }
+
     /// Bluetooth adds a lot of delay that no setting can remove.
     static func isBluetooth(_ id: AudioDeviceID) -> Bool {
         let t = u32(id, kAudioDevicePropertyTransportType, kAudioObjectPropertyScopeGlobal)
@@ -732,7 +751,108 @@ struct AudioHealth {
     var pedalRoundTrip: Double?
     var bluetooth = false
     var heldByOtherApp = false
+    /// Share of each audio cycle spent processing (1 = all of it).
+    var dspLoad = 0.0
+    var dspPeak = 0.0
     var total: Double { hardware + buffering + plugins }
+}
+
+/// Watches the mic signal as it arrives: how loud it peaks and how many
+/// samples hit the top (clipping happens before the app, in the mic preamp
+/// or the interface's converter, so it can only be fixed at the gain).
+final class InputWatch {
+    private var peak: Float = 0
+    private var clipped = 0
+    func note(_ p: UnsafePointer<Float>, _ n: Int) {
+        var m: Float = 0, c = 0
+        for i in 0..<n {
+            let v = abs(p[i])
+            if v > m { m = v }
+            if v >= 0.985 { c += 1 }
+        }
+        if m > peak { peak = m }
+        clipped += c
+    }
+    /// (peak, clipped samples) since the last call.
+    func take() -> (Float, Int) { defer { peak = 0; clipped = 0 }; return (peak, clipped) }
+}
+
+/// Mutes the output when it hears feedback: a loud, steady, ringing tone
+/// that keeps going. Fades in and out so it never clicks.
+final class FeedbackGuard {
+    private var rms = [Float](repeating: 0, count: 1024)
+    private var zcr = [Float](repeating: 0, count: 1024)
+    private var index = 0
+    private var filled = 0
+    private var gain: Float = 1
+    private(set) var muted = false
+    private(set) var tripped = 0
+    var enabled = true
+
+    func unmute() { muted = false; filled = 0 }
+
+    /// Audio thread: checks and applies the mute to the output block.
+    func process(_ l: UnsafeMutablePointer<Float>, _ r: UnsafeMutablePointer<Float>, _ n: Int, sampleRate: Double) {
+        guard n > 1 else { return }
+        var sum: Float = 0, crossings = 0
+        for i in 0..<n {
+            sum += l[i] * l[i]
+            if i > 0 && (l[i - 1] < 0) != (l[i] < 0) { crossings += 1 }
+        }
+        rms[index] = (sum / Float(n)).squareRoot()
+        zcr[index] = Float(crossings) / Float(n)
+        index = (index + 1) % rms.count
+        filled = min(rms.count, filled + 1)
+        // About 0.8 s of blocks: loud, level steady and pitch steady = ringing.
+        // (A held sung note wavers in level and pitch far more than feedback.)
+        let blocks = max(16, min(rms.count, Int(0.8 * sampleRate / Double(n))))
+        if enabled && !muted && filled >= blocks {
+            var mean: Float = 0, zMean: Float = 0
+            for k in 0..<blocks { let j = (index - 1 - k + rms.count) % rms.count; mean += rms[j]; zMean += zcr[j] }
+            mean /= Float(blocks); zMean /= Float(blocks)
+            var spread: Float = 0, zSpread: Float = 0
+            for k in 0..<blocks {
+                let j = (index - 1 - k + rms.count) % rms.count
+                spread = max(spread, abs(rms[j] - mean))
+                zSpread = max(zSpread, abs(zcr[j] - zMean))
+            }
+            if mean > 0.45 && spread < mean * 0.15 && zMean > 0.002 && zSpread < zMean * 0.05 {
+                muted = true
+                tripped += 1
+            }
+        }
+        let target: Float = muted ? 0 : 1
+        let step: Float = 1 / Float(n)
+        for i in 0..<n {
+            gain += (target - gain) * step * 4
+            l[i] *= gain
+            r[i] *= gain
+        }
+    }
+}
+
+/// How much of each audio cycle the processing takes. Above 100 % the Mac
+/// can't keep up and the audio breaks up.
+final class LoadMeter {
+    private static let nanosPerTick: Double = {
+        var info = mach_timebase_info_data_t()
+        mach_timebase_info(&info)
+        return Double(info.numer) / Double(info.denom)
+    }()
+    private var average = 0.0
+    private var peak = 0.0
+
+    /// Audio thread: one processed block that started at `start` (mach time).
+    func note(start: UInt64, frames: Int, sampleRate: Double) {
+        let used = Double(mach_absolute_time() &- start) * Self.nanosPerTick / 1e9
+        let budget = Double(max(1, frames)) / max(1, sampleRate)
+        let load = used / budget
+        average = average * 0.95 + load * 0.05
+        if load > peak { peak = load }
+    }
+
+    /// (average, peak since last call), as fractions of the time available.
+    func take() -> (Double, Double) { defer { peak = 0 }; return (average, peak) }
 }
 
 final class AudioRouter {
@@ -746,6 +866,10 @@ final class AudioRouter {
     private(set) var running = false
     private(set) var inputSampleRate: Double = 48000
     private var health = AudioHealth()
+    private var load = LoadMeter()
+    private(set) var inputWatch = InputWatch()
+    private(set) var feedback = FeedbackGuard()
+    var feedbackProtection = true
     /// Envelopes for measuring delay from the sound: mic in, pedal return, output.
     private(set) var inLog: EnvelopeLog?
     private(set) var backLog: EnvelopeLog?
@@ -784,6 +908,11 @@ final class AudioRouter {
         for d in devices { AudioDevices.setBufferFrames(d.id, UInt32(route.bufferFrames)) }
         sourceMeter = PeakMeter()
         returnMeter = PeakMeter()
+        load = LoadMeter()
+        inputWatch = InputWatch()
+        feedback = FeedbackGuard()
+        feedback.enabled = feedbackProtection
+        let watch = inputWatch, guardian = feedback
         var h = AudioHealth()
         h.bufferFrames = route.bufferFrames
         h.plugins = (route.before?.latency ?? 0) + (route.after?.latency ?? 0)
@@ -804,12 +933,18 @@ final class AudioRouter {
             let io = try DuplexIO(device: route.source)
             io.pair = route.monitorPair
             let channel = min(route.sourceChannel, io.inputChannels - 1)
+            let loadMeter = load
+            let duplexRate = io.sampleRate
             io.process = { buffers, l, r, n, _ in
+                let began = mach_absolute_time()
+                defer { loadMeter.note(start: began, frames: n, sampleRate: duplexRate) }
                 guard let p = buffers[channel].mData?.assumingMemoryBound(to: Float.self) else { return }
                 meter.note(p, n)
+                watch.note(p, n)
                 memcpy(l, p, n * 4)
                 memcpy(r, p, n * 4)
                 AudioRouter.run(l, r, mono, n, before: before, processor: processor, after: after)
+                guardian.process(l, r, n, sampleRate: duplexRate)
             }
             units = [io]
             inputSampleRate = io.sampleRate
@@ -829,6 +964,9 @@ final class AudioRouter {
         h.sampleRate = monitor.sampleRate
         let channel = min(route.sourceChannel, capture.channelCount - 1)
         let target = max(64, route.bufferFrames * 2), smallest = route.bufferFrames + 16
+        let loadMeter = load
+        let captureRate = capture.sampleRate
+        let monitorRate = monitor.sampleRate
         let inLog = EnvelopeLog(sampleRate: capture.sampleRate)
         let outLog = EnvelopeLog(sampleRate: monitor.sampleRate)
         self.inLog = inLog
@@ -839,15 +977,19 @@ final class AudioRouter {
             let ring = AudioRing(inputRate: capture.sampleRate, outputRate: monitor.sampleRate, targetFrames: target, minFrames: smallest)
             ring.adaptive = route.adaptive
             capture.onAudio = { buffers, n, host in
+                let began = mach_absolute_time()
                 guard let p = buffers[channel].mData?.assumingMemoryBound(to: Float.self) else { return }
                 inLog.add(p, frames: n, hostTime: host)
+                watch.note(p, n)
                 memcpy(left, p, n * 4)
                 memcpy(right, p, n * 4)
                 AudioRouter.run(left, right, mono, n, before: before, processor: processor, after: after)
                 ring.write(left: left, right: right, frames: n)
+                loadMeter.note(start: began, frames: n, sampleRate: captureRate)
             }
             monitor.source = { l, r, n, host in
                 ring.read(left: l, right: r, frames: n)
+                guardian.process(l, r, n, sampleRate: monitorRate)
                 outLog.add(l, frames: n, hostTime: host)
             }
             sourceRing = ring
@@ -862,17 +1004,21 @@ final class AudioRouter {
             sendRing.adaptive = route.adaptive
             backRing.adaptive = route.adaptive
             let backLog = EnvelopeLog(sampleRate: fromPedal.sampleRate)
+            let backRate = fromPedal.sampleRate
             self.backLog = backLog
             let backL = UnsafeMutablePointer<Float>.allocate(capacity: maxFrames)
             let backR = UnsafeMutablePointer<Float>.allocate(capacity: maxFrames)
             scratch += [backL, backR]
             capture.onAudio = { buffers, n, host in
+                let began = mach_absolute_time()
                 guard let p = buffers[channel].mData?.assumingMemoryBound(to: Float.self) else { return }
                 inLog.add(p, frames: n, hostTime: host)
+                watch.note(p, n)
                 memcpy(left, p, n * 4)
                 memcpy(right, p, n * 4)
                 AudioRouter.run(left, right, mono, n, before: before, processor: nil, after: nil)
                 sendRing.write(left: left, right: right, frames: n)
+                loadMeter.note(start: began, frames: n, sampleRate: captureRate)
             }
             toPedal.source = { l, r, n, _ in sendRing.read(left: l, right: r, frames: n) }
             let l = min(route.returnPair * 2, fromPedal.channelCount - 1)
@@ -880,14 +1026,17 @@ final class AudioRouter {
             fromPedal.onAudio = { buffers, n, host in
                 guard let pl = buffers[l].mData?.assumingMemoryBound(to: Float.self),
                       let pr = buffers[r].mData?.assumingMemoryBound(to: Float.self) else { return }
+                let began = mach_absolute_time()
                 backLog.add(pl, frames: n, hostTime: host)
                 memcpy(backL, pl, n * 4)
                 memcpy(backR, pr, n * 4)
                 AudioRouter.run(backL, backR, mono, n, before: nil, processor: nil, after: after)
                 backRing.write(left: backL, right: backR, frames: n)
+                loadMeter.note(start: began, frames: n, sampleRate: backRate)
             }
             monitor.source = { l, r, n, host in
                 backRing.read(left: l, right: r, frames: n)
+                guardian.process(l, r, n, sampleRate: monitorRate)
                 outLog.add(l, frames: n, hostTime: host)
             }
             sourceRing = sendRing
@@ -940,6 +1089,7 @@ final class AudioRouter {
             h.drops += s.drops
         }
         h.buffering = buffering
+        (h.dspLoad, h.dspPeak) = load.take()
         return h
     }
 

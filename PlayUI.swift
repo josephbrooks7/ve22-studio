@@ -1462,6 +1462,7 @@ struct PluginWindow: View {
                     .frame(width: g.size.width, height: g.size.height)
             }
             .padding(14)
+            ProtectionBanner(m: m).padding(.horizontal, 14)
             if m.appMode == .software {
                 ChainRack(m: m, title: "Your vocal chain")
                     .padding(.horizontal, 16).padding(.vertical, 10)
@@ -1488,6 +1489,10 @@ struct PluginWindow: View {
             pill(.echo, "Echo")
             Spacer(minLength: 8)
             if m.audioRunning {
+                Text(m.cpuText).font(.system(size: 11, weight: .semibold).monospacedDigit())
+                    .foregroundColor(m.audioHealth.dspPeak > 0.9 ? .red : (m.audioHealth.dspLoad > 0.6 ? .orange : Face.dim))
+                    .help("How much of each audio cycle the processing uses. Near 100% the audio breaks up.")
+                if m.micClipping { Text("MIC CLIP").font(.system(size: 10, weight: .heavy)).foregroundColor(.red) }
                 Text(m.latencySummary).font(.system(size: 11, weight: .semibold).monospacedDigit())
                     .foregroundColor(m.audioHealth.underruns > 0 ? .orange : Face.dim)
                     .help("Delay from the mic to your ears. Sample rate, buffer and tests are on the Audio page.")

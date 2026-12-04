@@ -69,6 +69,8 @@ final class PluginChain {
         let output: AVAudioPCMBuffer
         var pull: AURenderPullInputBlock?
         var bypassed: Bool
+        /// Average share of real time this plug-in takes (1 = all of it).
+        var cost = 0.0
 
         init(item: VE22ChainItem, unit: AUAudioUnit, format: AVAudioFormat) {
             self.item = item
@@ -95,6 +97,11 @@ final class PluginChain {
         }
     }
 
+    static let nanosPerTick: Double = {
+        var info = mach_timebase_info_data_t()
+        mach_timebase_info(&info)
+        return Double(info.numer) / Double(info.denom)
+    }()
     let sampleRate: Double
     private(set) var slots: [Slot]
     private var sampleTime: Double = 0
@@ -145,6 +152,11 @@ final class PluginChain {
     func process(left: UnsafeMutablePointer<Float>, right: UnsafeMutablePointer<Float>, frames: Int) {
         let n = min(frames, 4096)
         for slot in slots where !slot.bypassed {
+            let began = mach_absolute_time()
+            defer {
+                let used = Double(mach_absolute_time() &- began) * PluginChain.nanosPerTick / 1e9
+                slot.cost = slot.cost * 0.95 + used / (Double(n) / sampleRate) * 0.05
+            }
             guard let inChannels = slot.input.floatChannelData, let outChannels = slot.output.floatChannelData else { continue }
             memcpy(inChannels[0], left, n * 4)
             memcpy(inChannels[1], right, n * 4)
