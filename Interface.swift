@@ -869,6 +869,19 @@ struct RackCell: View {
         .help("The VE-22. Drag it to choose which plug-ins run before and after it.")
     }
 
+    /// Small round x on the corner, like removing an app on an iPad.
+    private var removeBadge: some View {
+        Button(action: { m.clearCell(index) }) {
+            Image(systemName: "xmark").font(.system(size: 9, weight: .heavy)).foregroundColor(.white)
+                .frame(width: 20, height: 20)
+                .background(Circle().fill(Color(white: 0.35)))
+                .overlay(Circle().stroke(Color.black.opacity(0.6), lineWidth: 1.5))
+        }
+        .buttonStyle(.plain)
+        .offset(x: -6, y: -6)
+        .help("Remove from the chain")
+    }
+
     private func plugin(_ item: VE22ChainItem) -> some View {
         ZStack {
             RoundedRectangle(cornerRadius: 22).fill(LinearGradient(colors: [Color(white: 0.24), Color(white: 0.12)], startPoint: .top, endPoint: .bottom))
@@ -884,18 +897,13 @@ struct RackCell: View {
                 Spacer(minLength: 0)
                 Text(item.plugin.name).font(.system(size: 13, weight: .bold)).foregroundColor(.white).lineLimit(2)
                 Text(item.plugin.hostable ? item.plugin.vendor : "Needs its AU version").font(.caption2).foregroundColor(.white.opacity(0.6)).lineLimit(1)
-                HStack {
-                    Text("Open").font(.caption.bold()).foregroundColor(Theme.glow)
-                    Spacer()
-                    Button(action: { m.clearCell(index) }) { Image(systemName: "xmark").font(.caption.bold()).foregroundColor(.white.opacity(0.7)) }
-                        .buttonStyle(.plain).help("Remove from the chain")
-                }
             }
             .padding(12)
             .opacity(item.bypassed ? 0.5 : 1)
         }
         .contentShape(RoundedRectangle(cornerRadius: 22))
         .onTapGesture { m.openPlugin(item.id) }
+        .overlay(removeBadge, alignment: .topLeading)
         .help("Click to open \(item.plugin.name)")
     }
 }
