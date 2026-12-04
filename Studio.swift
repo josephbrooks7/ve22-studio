@@ -2627,45 +2627,23 @@ final class Studio: ObservableObject {
                 self.beforeChain = first
                 self.afterChain = second
                 var problems = problems1 + problems2
-                // A plug-in that holds the voice back more than 10 ms (look-ahead) makes singing along
-                // impossible: Low Latency Mode turns on by itself for monitoring. Only the live copy is
-                // bypassed; the chain keeps it on for playback and mixing.
-                let slow = [first, second].compactMap { $0 }.flatMap { c in
-                    c.slots.filter { !$0.bypassed && Double($0.delayFrames(sampleRate: c.sampleRate)) / c.sampleRate > 0.010 }.map { ($0, c.sampleRate) }
-                }
-                var turnedOn = false
-                if monitoring, !self.lowLatencyMode, let (worst, rate) = slow.max(by: { $0.0.delayFrames(sampleRate: $0.1) < $1.0.delayFrames(sampleRate: $1.1) }) {
-                    self.lowLatencyMode = true
-                    UserDefaults.standard.set(true, forKey: "VE22LowLatency")
-                    turnedOn = true
-                    let ms = Double(worst.delayFrames(sampleRate: rate)) / rate * 1000
-                    self.record(String(format: "Low Latency Mode turned on automatically: %@ adds %.0f ms", worst.item.plugin.name, ms))
-                    problems.append(String(format: "Low Latency Mode turned on by itself: %@ holds your voice back %.0f ms", worst.item.plugin.name, ms))
-                }
-                if monitoring && self.lowLatencyMode {
-                    var skipped: [String] = []
-                    for chain in [first, second].compactMap({ $0 }) {
-                        for slot in chain.slots where !slot.bypassed {
-                            let ms = Double(slot.delayFrames(sampleRate: chain.sampleRate)) / chain.sampleRate * 1000
-                            guard ms > 3 else { continue }
-                            slot.bypassed = true; slot.snap()
-                            slot.bypassReason = ms > 10
-                                ? String(format: "Off while you monitor: it holds your voice back %.0f ms (look-ahead). Still on in your chain for playback and mixing.", ms)
-                                : String(format: "Bypassed by Low Latency Mode (adds %.0f ms)", ms)
-                            skipped.append(String(format: "%@ (%.0f ms)", slot.item.plugin.name, ms))
+                // Live performance: the audience hears every effect, so nothing is ever bypassed for its
+                // delay. A plug-in over 10 ms gets a warning (its tile turns orange) and a tip to use its
+                // own low-latency setting; the delay is compensated so nothing jumps in time.
+                if monitoring {
+                    var slow: [String] = []
+                    for c in [first, second].compactMap({ $0 }) {
+                        for slot in c.slots where !slot.bypassed {
+                            let ms = Double(slot.delayFrames(sampleRate: c.sampleRate)) / c.sampleRate * 1000
+                            if ms > 10 { slow.append(String(format: "%@ %.0f ms", slot.item.plugin.name, ms)) }
                         }
-                        // Bypassed by Low Latency Mode: no delay kept for them.
-                        chain.updateCompensation()
                     }
-                    if !skipped.isEmpty { problems.append("Low Latency Mode is bypassing " + skipped.joined(separator: ", ")) }
+                    if !slow.isEmpty {
+                        problems.append("Late: " + slow.joined(separator: ", ") + " — use its low-latency setting to hear yourself sooner")
+                    }
                 }
                 if !problems.isEmpty { self.chainStatus = problems.joined(separator: " • ") }
                 then()
-                // Low Latency Mode's other parts (48 kHz, no voice processing) need a restart; once
-                // (it's on now, so this doesn't happen again).
-                if turnedOn {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { if self.audioRunning { self.restartAudioIfRunning() } }
-                }
             }
         }
     }
@@ -4585,7 +4563,7 @@ struct LatencyCard: View {
             }
             VStack(alignment: .leading, spacing: 6) {
                 Toggle("Adjust automatically: fewer dropouts, lowest delay", isOn: Binding(get: { m.autoLatency }, set: { m.setAutoLatency($0) }))
-                Toggle("Low Latency Mode: 48 kHz, no voice processing, plug-ins with look-ahead bypassed", isOn: Binding(get: { m.lowLatencyMode }, set: { m.setLowLatencyMode($0) }))
+                Toggle("Low Latency Mode: 48 kHz, no voice processing (every plug-in keeps running)", isOn: Binding(get: { m.lowLatencyMode }, set: { m.setLowLatencyMode($0) }))
                 Toggle("Automatically adjust mic level (the checks set it, and it goes down when it clips)", isOn: Binding(get: { m.autoGain }, set: { m.setProtection(gain: $0) }))
                 Toggle("Mute the output if feedback starts", isOn: Binding(get: { m.feedbackProtection }, set: { m.setProtection(feedback: $0) }))
                 Toggle("Keep audio running when the Mac is overloaded (raise the buffer, then bypass the heaviest plug-in)", isOn: Binding(get: { m.cpuGuard }, set: { m.setProtection(cpu: $0) }))
@@ -4967,7 +4945,7 @@ struct LowLatencyRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Toggle("Low Latency Mode: 48 kHz, no voice processing, plug-ins with look-ahead bypassed",
+            Toggle("Low Latency Mode: 48 kHz, no voice processing (every plug-in keeps running)",
                    isOn: Binding(get: { m.lowLatencyMode }, set: { m.setLowLatencyMode($0) }))
             Text(delayText).font(.caption).foregroundColor(.secondary)
         }
@@ -5229,3 +5207,7 @@ struct PathLabelRow: View {
         }
     }
 }
+
+
+
+

@@ -179,6 +179,7 @@ final class PluginChain {
         /// Main thread, before the slot goes live: a click through the plug-in finds its real delay
         /// (the first strong arrival). Not for delays and reverbs, whose echo isn't delay.
         func measureDelay(sampleRate: Double) {
+            reportedAtLoad = unit.latency
             let name = (item.plugin.name + " " + item.plugin.category).lowercased()
             guard !["delay", "echo", "reverb", "verb", "tap", "chamber", "room", "plate", "hall", "space"].contains(where: name.contains) else { return }
             guard let outChannels = output.floatChannelData else { return }
@@ -232,6 +233,9 @@ final class PluginChain {
 
         /// The delay measured with a click when the plug-in loaded (frames; -1: not measured).
         var measuredFrames = -1
+        /// What it reported when it loaded (s): if that changes (Auto-Tune's Low Latency switch), the
+        /// load-time measurement no longer holds.
+        var reportedAtLoad: Double = 0
         /// Tests only: a delay (ms) to report for a plug-in by name, as if it had look-ahead.
         static var testDelayMs: [String: Double] = [:]
         /// The plug-in's delay in frames: what it reports or what was measured, whichever is

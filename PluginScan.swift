@@ -39,6 +39,8 @@ struct VE22ChainItem: Codable, Hashable, Identifiable {
     var bypassed = false
     /// The plug-in's saved settings (property list), when available.
     var state: Data?
+    /// Keep it in the live audio even when its delay is over 10 ms (Auto-Tune: you want to hear it).
+    var keepWhileMonitoring: Bool?
 }
 
 /// A saved chain file (.ve22chain).

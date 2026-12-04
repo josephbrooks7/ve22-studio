@@ -933,6 +933,7 @@ struct ChainLiveLabel: View {
 struct ChainRack: View {
     @ObservedObject var m: Studio
     var title = "Vocal chain"
+    @StateObject private var drag = RackDragState()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -953,7 +954,7 @@ struct ChainRack: View {
                     endPill("Input", "mic.fill")
                     arrow
                     ForEach(Array(m.chainLayout.enumerated()), id: \.offset) { index, cell in
-                        RackCell(m: m, index: index, cell: cell)
+                        RackCell(m: m, index: index, cell: cell, drag: drag)
                         arrow
                     }
                     addSlotButton
@@ -961,6 +962,7 @@ struct ChainRack: View {
                     endPill("Output", "headphones")
                 }
                 .padding(.vertical, 8).padding(.horizontal, 4)
+                .coordinateSpace(name: RackDragState.space)
             }
             Text("Click an empty slot to pick a plug-in, or drag plug-ins in from the library. Drag slots to reorder. Plug-ins left of the VE-22 run before it, right of it after.")
                 .font(.caption).foregroundColor(.secondary)
@@ -1075,22 +1077,53 @@ struct RackCell: View {
     @ObservedObject var m: Studio
     let index: Int
     let cell: String
+    @ObservedObject var drag: RackDragState
     @State private var targeted = false
+    @State private var offset: CGSize = .zero
 
     private var item: VE22ChainItem? { m.chain.first { $0.id.uuidString == cell } }
+    private var lit: Bool { targeted || (drag.target == index && drag.from != nil && drag.from != index) }
 
     var body: some View {
         content
             .frame(width: 128, height: 128)
-            .overlay(RoundedRectangle(cornerRadius: 22).stroke(Theme.glow, lineWidth: targeted ? 3 : 0))
+            .overlay(RoundedRectangle(cornerRadius: 22).stroke(Theme.glow, lineWidth: lit ? 3 : 0))
+            .background(GeometryReader { g in
+                Color.clear
+                    .onAppear { drag.frames[index] = g.frame(in: .named(RackDragState.space)) }
+                    .onChange(of: g.frame(in: .named(RackDragState.space))) { f in if drag.from == nil { drag.frames[index] = f } }
+            })
+            .offset(offset)
+            .zIndex(drag.from == index ? 1 : 0)
+            .shadow(color: .black.opacity(drag.from == index ? 0.5 : 0), radius: 10)
+            // Moving a slot: a plain mouse drag (a system drag never starts on macOS 12 when the tile
+            // also takes clicks). Clicks, the power button and the x still work: it needs 6 pt of movement.
+            .highPriorityGesture(move, including: cell.isEmpty ? .subviews : .all)
+            // Plug-ins dragged in from the library.
             .onDrop(of: [UTType.plainText], isTargeted: $targeted) { RackDrop.handle($0, m: m, at: index) }
+    }
+
+    private var move: some Gesture {
+        DragGesture(minimumDistance: 6, coordinateSpace: .named(RackDragState.space))
+            .onChanged { v in
+                offset = v.translation
+                drag.from = index
+                drag.target = drag.slot(at: v.location)
+            }
+            .onEnded { v in
+                let to = drag.slot(at: v.location) ?? drag.endSlot(after: v.location, count: m.chainLayout.count)
+                offset = .zero
+                drag.from = nil
+                drag.target = nil
+                if let to = to, to != index { m.moveCell(from: index, to: to) }
+            }
     }
 
     @ViewBuilder private var content: some View {
         if cell == Studio.pedalCell {
-            pedal.onDrag { NSItemProvider(object: "cell:\(index)" as NSString) }
+            pedal
         } else if let item = item {
-            plugin(item).onDrag { NSItemProvider(object: "cell:\(index)" as NSString) }
+            plugin(item)
         } else {
             empty
         }
@@ -1175,7 +1208,8 @@ struct RackCell: View {
                     Text(item.plugin.name).font(.system(size: 13, weight: .bold)).foregroundColor(.white).lineLimit(2)
                     if let note = m.slotNotes[item.id] {
                         // Why it isn't processing: a bypass the app made, or a load/render failure.
-                        Text(note).font(.caption2.bold()).foregroundColor(.orange).lineLimit(2)
+                        Text(note).font(.caption2.bold()).foregroundColor(.orange).lineLimit(3)
+                            .help(note)
                     } else {
                         Text(item.plugin.hostable ? item.plugin.vendor : "Needs its AU version").font(.caption2).foregroundColor(.white.opacity(0.6)).lineLimit(1)
                     }
@@ -1422,7 +1456,29 @@ struct SlotDelayLabel: View {
             .font(.system(size: 9, weight: .bold).monospacedDigit())
             .foregroundColor((ms ?? 0) > 10 ? .orange : .white.opacity(0.6))
             .help(ms == nil ? "How late this plug-in makes your voice. It's measured when monitoring starts."
-                  : (ms ?? 0) > 10 ? String(format: "This plug-in holds your voice back %.1f ms — too late to sing along to. While you monitor, Low Latency Mode bypasses it; it stays on in your chain for playback and mixing.", ms ?? 0)
+                  : (ms ?? 0) > 10 ? String(format: "This plug-in holds your voice back %.1f ms — you'll hear yourself late, but the audience hears every effect. To get it down, use the plug-in's own low-latency setting (Auto-Tune: Low Latency).", ms ?? 0)
                   : String(format: "This plug-in delays your voice by %.1f ms (measured when it loaded). The app lines everything up around it.", ms ?? 0))
+    }
+}
+
+
+/// Moving slots in the rack by dragging: where each slot is, which one is being dragged and
+/// which one it's over.
+final class RackDragState: ObservableObject {
+    static let space = "VE22Rack"
+    @Published var from: Int?
+    @Published var target: Int?
+    var frames: [Int: CGRect] = [:]
+
+    /// The slot under a point (rack coordinates).
+    func slot(at p: CGPoint) -> Int? {
+        frames.first { $0.key != from && $0.value.insetBy(dx: -5, dy: -10).contains(p) }?.key
+    }
+
+    /// Past the last slot: the end of the chain.
+    func endSlot(after p: CGPoint, count: Int) -> Int? {
+        guard let last = frames.filter({ $0.key < count }).max(by: { $0.value.maxX < $1.value.maxX })?.value,
+              p.x > last.maxX, abs(p.y - last.midY) < last.height else { return nil }
+        return count
     }
 }

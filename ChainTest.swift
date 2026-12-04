@@ -880,9 +880,9 @@ extension Studio {
 
     // MARK: - Part 7: a plug-in over 10 ms while monitoring
 
-    /// AUPeakLimiter pretending to hold the voice back 25 ms: Low Latency Mode must turn on by itself,
-    /// the live copy must be bypassed with a note on its tile, and the chain must keep it on.
-    /// Your Low Latency setting is put back afterwards.
+    /// AUPeakLimiter pretending to hold the voice back 25 ms while monitoring: it must keep processing
+    /// (live performance: every effect reaches the audience), with its delay compensated, shown on its tile
+    /// and warned about. Your Low Latency setting is put back afterwards.
     func chainTestPart7(_ done: @escaping () -> Void) {
         let group = "Long delay while monitoring"
         if audioDevices.isEmpty { refreshDevices() }
@@ -917,22 +917,18 @@ extension Studio {
             done()
         }
         startAudio()
-        // Built, switched to Low Latency Mode, restarted once: give it time.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [self] in
             guard audioRunning, let slot = router.before?.slot(for: item.id) ?? router.after?.slot(for: item.id) else {
                 chainCheck(7, group, "monitoring runs with the plug-in", false, "audio \(audioRunning ? "running" : "stopped"): \(audioStatus)"); finish(); return
             }
             let rate = router.before?.sampleRate ?? 44100
             let ms = Double(slot.delayFrames(sampleRate: rate)) / rate * 1000
             chainCheck(7, group, "its delay is measured", abs(ms - 25) < 1, String(format: "%.1f ms", ms))
-            chainCheck(7, group, "Low Latency Mode turned on by itself", lowLatencyMode, lowLatencyMode ? "on" : "still off")
-            chainCheck(7, group, "the live copy is bypassed while monitoring", slot.bypassed && slot.dryDelay == 0,
-                       "bypassed \(slot.bypassed), delay kept \(slot.dryDelay) frames")
-            let note = slotNotes[item.id] ?? ""
-            chainCheck(7, group, "its tile explains why", note.contains("Off while you monitor"), note.isEmpty ? "(no note)" : note)
-            let saved = chain.first { $0.id == item.id }
-            chainCheck(7, group, "the chain keeps it on for playback and mixing", saved.map { !$0.bypassed } ?? false,
-                       saved == nil ? "it left the chain" : saved!.bypassed ? "bypassed in the chain" : "on in the chain")
+            chainCheck(7, group, "it keeps processing (the audience hears every effect)", !slot.bypassed && slot.bypassReason == nil,
+                       slot.bypassed ? "bypassed: \(slot.bypassReason ?? "")" : "on, \(slot.renders) render calls")
+            chainCheck(7, group, "Low Latency Mode isn't switched on by itself", !lowLatencyMode, lowLatencyMode ? "it turned on" : "left as it was (off)")
+            chainCheck(7, group, "its delay is compensated", slot.dryDelay == slot.delayFrames(sampleRate: rate), "\(slot.dryDelay) frames")
+            chainCheck(7, group, "the status warns that it's late", chainStatus.contains("Late:"), chainStatus.isEmpty ? "(empty)" : chainStatus)
             let shown = slotDelays[item.id] ?? 0
             chainCheck(7, group, "its tile shows the delay", abs(shown - 25) < 1, String(format: "+%.1f ms", shown))
             finish()

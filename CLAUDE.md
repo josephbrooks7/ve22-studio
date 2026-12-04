@@ -45,7 +45,7 @@ low-latency input monitoring, and automatic result sharing.
   Headless runs don't spawn /usr/bin/sample for freezes (466 freeze files piled up during sweeps).
 - `--outputtest`: mono-sum check, centered mono voice, width reading, out-of-phase cancel (offline).
 - Chain test part 7: a plug-in pretending to hold the voice 25 ms (`Slot.testDelayMs`) while monitoring —
-  Low Latency Mode turns on by itself, the live copy is bypassed with a note, the chain keeps it on.
+  it keeps processing, its delay is compensated and shown, the status warns, Low Latency stays as it was.
 - Plug-in sweep, one app launch per plug-in (macOS can't unload plug-in code; ~150 in one process
   crashed it): `python3 scripts/plugin-sweep.py` (results in `plugin-audio-tests.json`; run it from a
   copy of the app with `--app` if you'll rebuild meanwhile — Build and Launch replaces the app).
@@ -91,7 +91,7 @@ Results are also uploaded to Supabase project `ihtmurlzfwlwzxrmwtqt`, table
   The feedback guard mutes sustained output above full scale. Use headphones or Voice mode.
 - Mic modes: Performance (untouched; optional Echo cancellation = voice processing without
   automatic level) and Voice (Apple voice processing). Low Latency Mode turns voice
-  processing off and prefers 48 kHz. "Automatically adjust mic level" off = the app never
+  processing off and prefers 48 kHz (it doesn't bypass plug-ins). "Automatically adjust mic level" off = the app never
   changes levels (Input gain slider shows "Auto" while on).
 - Speaker mode (default on): built-in mic + built-in speakers → echo cancellation (voice processing,
   no automatic level; needs them to be the Mac's defaults) and the feedback guard notches ringing pitches
@@ -132,8 +132,10 @@ Results are also uploaded to Supabase project `ihtmurlzfwlwzxrmwtqt`, table
 - Plug-in delay: each slot's delay is measured with a click when it loads (`measureDelay`; not for
   delays/reverbs, whose echo isn't delay) and the larger of measured and reported is used. Compensation is
   automatic: the dry signal is held back by the plug-in's delay, so bypass/crossfades never jump in time.
-  Tiles show "+N ms". Over 10 ms while monitoring: Low Latency Mode turns on by itself and the live copy
-  is bypassed ("Off while you monitor…"); the saved chain keeps it on. GW MixCentric (m) measures 81.6 ms.
+  Tiles show "+N ms" ("0 ms" too; remembered in `VE22KnownDelays`). The app is used at live shows: the
+  audience must hear every effect, so nothing is ever bypassed for its delay (not by Low Latency Mode
+  either, and it never turns on by itself). Over 10 ms the tile turns orange and the status says "Late: …"
+  with a tip to use the plug-in's own low-latency setting. GW MixCentric (m) 81.6 ms, Auto-Tune Pro 60.5 ms.
 - Mono/stereo: the output ends in `OutputFinish` (mono-sum check, L/R meters, width); a pair whose right
   channel doesn't exist gets L+R; inputs are labelled Mono / Stereo (linked) / Dual mono (independent,
   own right-side gain).
