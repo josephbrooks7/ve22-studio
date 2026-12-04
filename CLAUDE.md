@@ -20,6 +20,8 @@ low-latency input monitoring, and automatic result sharing.
 - Headless checklist (audio check, click test, speaker test, mic test, plug-in scan,
   plug-in window with audio off), one JSON line per step:
   `open -n -W --stdout /tmp/cl.out ~/Applications/"VE22 Studio.app" --args --checklist`
+  Add `--page Audio` to show that page; the audio-check step saves a snapshot of the app
+  window (path in `countdownSnapshot`) — Terminal has no Screen Recording permission.
 - Unit tests (Foundation-only files):
   `xcrun swiftc -O Catalog.swift Factory.swift Engine.swift AudioAnalysis.swift Probe.swift Controls.swift DSP.swift PluginScan.swift Names.swift Tests/main.swift -o /tmp/ve22-tests && /tmp/ve22-tests`
 - Older-Swift check (must pass; CI runs it): `python3 scripts/check-viewbuilder.py Studio.swift Interface.swift PlayUI.swift`
@@ -53,6 +55,10 @@ Results are also uploaded to Supabase project `ihtmurlzfwlwzxrmwtqt`, table
   process zeros until it restarts. The app now restarts itself once (at most every 10 min).
 - Performance mode + built-in speakers = feedback (floats grow past 0 dBFS without clipping).
   The feedback guard mutes sustained output above full scale. Use headphones or Voice mode.
+- Mic modes: Performance (untouched; optional Echo cancellation = voice processing without
+  automatic level) and Voice (Apple voice processing). Low Latency Mode turns voice
+  processing off and prefers 48 kHz. "Automatically adjust mic level" off = the app never
+  changes levels (Input gain slider shows "Auto" while on).
 - Mic samples above 0 dBFS are logged in discovery-history.txt as "Bug: mic samples above 0 dBFS".
 
 ## Testing checklist (before asking the user to try things)

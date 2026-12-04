@@ -274,7 +274,10 @@ struct Header: View {
             Text(Navigation.title(of: m.page)).font(.title2.bold())
             Spacer()
             MonitorWarning(m: m)
-            InputMonitorButton(m: m)
+            HStack(spacing: 2) {
+                InputMonitorButton(m: m)
+                DeviceMenu(m: m)
+            }
             MicModeSwitch(m: m, width: 160)
             Picker("Mode", selection: Binding(get: { m.appMode }, set: { m.setAppMode($0) })) {
                 ForEach(AppMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }

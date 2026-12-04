@@ -866,7 +866,14 @@ final class Studio: ObservableObject {
         deviceTest = .idle
         let name = audioDevice(monitorUID)?.name ?? "the output"
         if heard {
+            triedOutputs = []
             speakerTestResult = "✓ Speaker works: you heard the ringtone from \(name)."
+        } else if let next = nextOutput() {
+            saveDeviceTest(["kind": "speaker", "output": name, "outputPair": monitorPair, "heard": false])
+            chooseOutput(next.uid)
+            speakerTestResult = "Nothing heard from \(name) — switched to \(next.name). Playing the ringtone there…"
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [self] in testSpeaker() }
+            return
         } else {
             let channels = "\(monitorPair * 2 + 1)–\(monitorPair * 2 + 2)"
             speakerTestResult = "Nothing heard from \(name). Check that it's the output you're listening to (choose another above if not), "
@@ -874,6 +881,20 @@ final class Studio: ObservableObject {
                 + "With an interface, check you're listening to outputs \(channels). Then test again."
         }
         saveDeviceTest(["kind": "speaker", "output": name, "outputPair": monitorPair, "heard": heard])
+    }
+
+    /// The output after the current one (each tried once per round, the VE-22 left out).
+    private var triedOutputs: Set<String> = []
+    private func nextOutput() -> AudioDevice? {
+        triedOutputs.insert(monitorUID)
+        let outputs = audioDevices.filter { $0.outputChannels > 0 && !$0.isVE22 }
+        guard let i = outputs.firstIndex(where: { $0.uid == monitorUID }) ?? outputs.indices.first else { return nil }
+        for k in 1..<max(1, outputs.count) {
+            let d = outputs[(i + k) % outputs.count]
+            if !triedOutputs.contains(d.uid) { return d }
+        }
+        triedOutputs = []
+        return nil
     }
 
     /// A short phone-like ring: two bursts of a fast two-note trill.
@@ -901,7 +922,7 @@ final class Studio: ObservableObject {
         guard let input = audioDevice(sourceUID) else { micTestResult = "Choose an input first."; return }
         if audioRunning { stopAudio() }
         // Through the built-in speakers the playback would reach the mic: Voice keeps that clean.
-        let voice = micMode == .voice || outputIsBuiltInSpeakers
+        let voice = !lowLatencyMode && (voiceProcessingActive || outputIsBuiltInSpeakers)
         micTestUsedVoice = voice
         deviceTest = .getReady
         micTestResult = "Get ready — talk after the chime."
@@ -981,10 +1002,8 @@ final class Studio: ObservableObject {
                 samplePlayer = player
                 deviceTest = .playingBack
                 micTestResult = "Playing back what the app heard…"
-                DispatchQueue.main.asyncAfter(deadline: .now() + player.duration + 0.2) { [self] in
-                    samplePlayer?.stop()
-                    samplePlayer = nil
-                    deviceTest = .idle
+                playbackTick(player, until: Date().addingTimeInterval(player.duration + 0.2)) { [self] in
+                    deviceTest = .askSoundRight
                     micTestResult = text + (scale < 1 ? " (Played back turned down so it wouldn't distort.)" : "")
                 }
             } catch {
@@ -992,6 +1011,32 @@ final class Studio: ObservableObject {
                 micTestResult = text + " Couldn't play it back: \(error.localizedDescription)"
             }
         }
+    }
+
+    /// Moves the meter with the playback, then stops it.
+    private func playbackTick(_ player: SamplePlayer, until end: Date, done: @escaping () -> Void) {
+        guard samplePlayer === player else { return }
+        deviceTestLevel = max(player.meter.take(), deviceTestLevel * 0.7)
+        if Date() >= end {
+            player.stop()
+            samplePlayer = nil
+            deviceTestLevel = 0
+            done()
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [self] in playbackTick(player, until: end, done: done) }
+    }
+
+    /// "Sound right?" after the playback.
+    func answerMicTest(soundsRight: Bool) {
+        guard deviceTest == .askSoundRight else { return }
+        deviceTest = .idle
+        if !soundsRight {
+            micTestResult += "\nIf it sounded wrong: pick another input (the menu next to the I), move closer to the mic, "
+                + (micMode == .performance ? "or try Voice mode for talking." : "or try Performance mode for the untouched sound.")
+        }
+        saveDeviceTest(["kind": "mic-answer", "input": audioDevice(sourceUID)?.name ?? "", "soundsRight": soundsRight,
+                        "result": soundsRight ? "sounds right" : "sounds wrong"])
     }
 
     /// Keeps speaker and mic test results in mic-tests.json and shares them like the audio check.
@@ -1014,6 +1059,53 @@ final class Studio: ObservableObject {
     /// Voice: Apple's voice processing, so the built-in mic and speakers work together without feedback.
     @Published var micMode: MicMode = MicMode(rawValue: UserDefaults.standard.string(forKey: "VE22MicMode") ?? "") ?? .performance
 
+    /// Performance only: Apple's echo cancellation without its automatic level. Off by default.
+    @Published var echoCancellation = UserDefaults.standard.bool(forKey: "VE22EchoCancel")
+    /// Two input channels as left and right (multi-channel interfaces only). Off by default.
+    @Published var stereoInput = UserDefaults.standard.bool(forKey: "VE22StereoInput")
+
+    func setEchoCancellation(_ on: Bool) {
+        echoCancellation = on
+        UserDefaults.standard.set(on, forKey: "VE22EchoCancel")
+        restartAudioIfRunning()
+    }
+
+    func setStereoInput(_ on: Bool) {
+        stereoInput = on
+        UserDefaults.standard.set(on, forKey: "VE22StereoInput")
+        if on { sourceChannel = sourceChannel / 2 * 2 }
+        restartAudioIfRunning()
+    }
+
+    /// Picks the input or output (from the menu next to the "I") and restarts monitoring if it's on.
+    func chooseInput(_ uid: String) {
+        guard uid != sourceUID else { return }
+        sourceUID = uid
+        sourceChannel = 0
+        restartAudioIfRunning()
+    }
+
+    func chooseOutput(_ uid: String) {
+        guard uid != monitorUID else { return }
+        monitorUID = uid
+        monitorPair = 0
+        restartAudioIfRunning()
+    }
+
+    /// The input is an interface with several channels (not the Mac's built-in mic).
+    var inputIsMultichannel: Bool {
+        guard let d = audioDevice(sourceUID) else { return false }
+        return d.inputChannels >= 2 && !AudioDevices.isBuiltIn(d.id)
+    }
+
+    var stereoActive: Bool { stereoInput && inputIsMultichannel }
+
+    /// Apple's voice processing runs: Voice mode, or echo cancellation in Performance.
+    /// Never in Low Latency Mode or with the VE-22 pedal.
+    var voiceProcessingActive: Bool {
+        !lowLatencyMode && audioMode != .pedal && (micMode == .voice || echoCancellation)
+    }
+
     func setMicMode(_ mode: MicMode) {
         guard mode != micMode else { return }
         micMode = mode
@@ -1027,10 +1119,14 @@ final class Studio: ObservableObject {
 
     /// A line about the mic mode for the current setup, shown under the switch.
     var micModeAdvice: String {
+        if lowLatencyMode && (micMode == .voice || echoCancellation) {
+            return "Low Latency Mode is on, so voice processing is off: the mic is untouched, at 48 kHz when the devices allow it."
+        }
         if micMode == .voice {
             if audioMode == .pedal { return "Voice mode works with the virtual VE-22 or dry; with the VE-22 pedal the mic stays untouched." }
             return "Voice: echo cancellation, noise reduction and automatic level, so the built-in mic and speakers work together. It adds a little delay and reshapes your voice — not for singing through the effects. Uses the Mac's default input and output."
         }
+        if echoCancellation { return "Performance with echo cancellation: removes the speakers from the mic, without changing your level. It adds a little delay — turn it off only with headphones." }
         if outputIsBuiltInSpeakers { return "Use headphones to hear yourself. The mic hears the built-in speakers and can feed back — or switch to Voice for talking." }
         return "Performance: your mic untouched — no echo cancellation, noise reduction or automatic level — with the lowest delay."
     }
@@ -1041,6 +1137,8 @@ final class Studio: ObservableObject {
     /// and presets alone.
     func runChecklist() {
         selfTesting = true
+        // `--page Audio` shows that page, so the window snapshot pictures it.
+        if let i = CommandLine.arguments.firstIndex(of: "--page"), i + 1 < CommandLine.arguments.count { page = CommandLine.arguments[i + 1] }
         if CommandLine.arguments.contains("--voice") { micMode = .voice }
         if CommandLine.arguments.contains("--performance") { micMode = .performance }
         refreshDevices()
@@ -1108,7 +1206,9 @@ final class Studio: ObservableObject {
             print("Mic test: talk after the chime.")
             fflush(stdout)
             testMic()
-            wait(20, until: { self.deviceTest == .idle }) { t in
+            wait(20, until: { self.deviceTest == .idle || self.deviceTest == .askSoundRight }) { t in
+                // The "sound right?" answer is yours, so it isn't given here.
+                if self.deviceTest == .askSoundRight { self.deviceTest = .idle }
                 report("mic test", self.deviceTest == .idle && !self.micTestResult.isEmpty,
                        ["seconds": t, "voiceProcessing": self.micTestUsedVoice, "result": self.micTestResult])
                 next()
@@ -1297,7 +1397,7 @@ final class Studio: ObservableObject {
     /// Earlier versions could turn the Mac's input level almost to zero. If it's
     /// that low when audio starts, put it back (to where it was, or halfway).
     private func repairInputVolume() {
-        guard let id = audioDevice(sourceUID)?.id, let volume = AudioDevices.inputVolume(id), volume < 0.15 else { return }
+        guard autoGain, let id = audioDevice(sourceUID)?.id, let volume = AudioDevices.inputVolume(id), volume < 0.15 else { return }
         let saved = (UserDefaults.standard.dictionary(forKey: "VE22OriginalInputVolume") as? [String: Double])?[sourceUID]
         let back = Float(max(0.5, saved ?? 0.5))
         if AudioDevices.setInputVolume(id, back) {
@@ -1725,8 +1825,11 @@ final class Studio: ObservableObject {
             let remembered = UserDefaults.standard.integer(forKey: "VE22Buffer:" + audioSetupKey)
             if remembered > 0 && remembered != bufferChoice { bufferChoice = remembered }
             // One sample rate everywhere, so nothing has to be converted.
-            let wanted = sampleRateChoice > 0 ? sampleRateChoice
+            var wanted = sampleRateChoice > 0 ? sampleRateChoice
                 : (audioMode == .pedal ? (pedalDevice?.sampleRate ?? chosenMonitor.sampleRate) : chosenMonitor.sampleRate)
+            // Low Latency Mode prefers 48 kHz when every device in use can run at it.
+            if lowLatencyMode && sampleRateChoice == 0,
+               [chosenSource, chosenMonitor].allSatisfy({ AudioDevices.supports($0.id, rate: 48000) }) { wanted = 48000 }
             var inUse = [chosenSource, chosenMonitor]
             if audioMode == .pedal, let pedal = pedalDevice { inUse.append(pedal) }
             for d in inUse { AudioDevices.setRate(d.id, wanted) }
@@ -1745,7 +1848,8 @@ final class Studio: ObservableObject {
             let route = AudioRoute(source: source, sourceChannel: sourceChannel, pedal: pedalDevice ?? source,
                                    returnPair: returnPair, monitor: monitor, monitorPair: monitorPair, mode: audioMode, processor: processor,
                                    before: beforeChain, after: afterChain, bufferFrames: bufferChoice, adaptive: autoLatency,
-                                   voice: micMode == .voice && audioMode != .pedal)
+                                   voice: voiceProcessingActive, voiceAutoLevel: micMode == .voice,
+                                   stereo: stereoActive)
             do {
                 repairInputVolume()
                 if let id = audioDevice(sourceUID)?.id { AudioDevices.unmuteInput(id) }
@@ -1768,8 +1872,9 @@ final class Studio: ObservableObject {
                 UserDefaults.standard.set(sourceUID, forKey: "VE22AudioSource")
                 UserDefaults.standard.set(pedalUID, forKey: "VE22AudioPedal")
                 UserDefaults.standard.set(monitorUID, forKey: "VE22AudioMonitor")
-                if micMode == .voice && audioMode != .pedal { audioStatus += " · Voice" }
-                if micMode == .performance && outputIsBuiltInSpeakers {
+                if voiceProcessingActive { audioStatus += micMode == .voice ? " · Voice" : " · echo cancellation" }
+                if stereoActive { audioStatus += " · stereo" }
+                if !voiceProcessingActive && outputIsBuiltInSpeakers {
                     notice("Use headphones to hear yourself. The built-in mic hears the speakers and can feed back — or switch the mic to Voice for talking.")
                 }
             } catch {
@@ -1973,7 +2078,7 @@ final class Studio: ObservableObject {
     }
 
     /// Share of each audio cycle used for processing, like a plug-in host's CPU meter.
-    var cpuText: String { audioRunning ? "CPU \(Int((audioHealth.dspLoad * 100).rounded()))%" : "CPU –" }
+    var cpuText: String { audioRunning ? "CPU \(Int((audioHealth.dspLoad * 100).rounded()))%" + (stereoActive ? " · stereo" : "") : "CPU –" }
 
     /// The delay you hear, in milliseconds, for the Play page.
     var latencySummary: String {
@@ -2105,6 +2210,9 @@ final class Studio: ObservableObject {
 
     /// Sets the mic level from a measured peak (linear, 1 = 0 dBFS).
     private func setMicLevel(peak: Double) -> String? {
+        guard autoGain else {
+            return peak > 0.003 ? String(format: "Mic peaked at %.0f dB. Automatic mic level is off, so your levels were left as they are.", 20 * log10(peak)) : nil
+        }
         guard peak > 0.003 else { return "Didn't hear enough from the mic to set its level — make some sound during the check." }
         let peakDB = 20 * log10(peak)
         let change = -9 - peakDB
@@ -3295,9 +3403,7 @@ struct AudioView: View {
                 Picker("Mic", selection: $m.sourceUID) {
                     ForEach(inputs) { Text($0.name).tag($0.uid) }
                 }.frame(width: 340)
-                Picker("Channel", selection: $m.sourceChannel) {
-                    ForEach(0..<max(1, m.audioDevice(m.sourceUID)?.inputChannels ?? 1), id: \.self) { Text("\($0 + 1)").tag($0) }
-                }.frame(width: 140)
+                InputChannelPicker(m: m)
             }
             if m.audioMode == .pedal {
             HStack {
@@ -3334,13 +3440,7 @@ struct AudioView: View {
             }
             meter("Mic", m.sourceLevel)
             meter(m.audioMode == .pedal ? "From VE-22" : "Output", m.returnLevel)
-            HStack {
-                Text("Input gain").frame(width: 90, alignment: .leading)
-                Slider(value: Binding(get: { m.inputTrimDB }, set: { m.setInputTrim(($0 * 2).rounded() / 2) }), in: -24...12).frame(width: 260)
-                Text(String(format: "%+.1f dB", m.inputTrimDB)).monospacedDigit().frame(width: 70)
-                Button("0 dB") { m.setInputTrim(0) }.buttonStyle(.borderless)
-            }
-            .help("The app's own gain right after the mic. The mic's real gain is on your interface or in System Settings › Sound.")
+            InputGainRow(m: m)
             Text(m.audioStatus).font(.caption).foregroundColor(.secondary)
         }
     }
@@ -3547,8 +3647,8 @@ struct LatencyCard: View {
             }
             VStack(alignment: .leading, spacing: 6) {
                 Toggle("Adjust automatically: fewer dropouts, lowest delay", isOn: Binding(get: { m.autoLatency }, set: { m.setAutoLatency($0) }))
-                Toggle("Low Latency Mode: bypass plug-ins that add look-ahead delay while monitoring", isOn: Binding(get: { m.lowLatencyMode }, set: { m.setLowLatencyMode($0) }))
-                Toggle("Watch the mic gain: lower the Mac's input level when it clips", isOn: Binding(get: { m.autoGain }, set: { m.setProtection(gain: $0) }))
+                Toggle("Low Latency Mode: 48 kHz, no voice processing, plug-ins with look-ahead bypassed", isOn: Binding(get: { m.lowLatencyMode }, set: { m.setLowLatencyMode($0) }))
+                Toggle("Automatically adjust mic level (the checks set it, and it goes down when it clips)", isOn: Binding(get: { m.autoGain }, set: { m.setProtection(gain: $0) }))
                 Toggle("Mute the output if feedback starts", isOn: Binding(get: { m.feedbackProtection }, set: { m.setProtection(feedback: $0) }))
                 Toggle("Keep audio running when the Mac is overloaded (raise the buffer, then bypass the heaviest plug-in)", isOn: Binding(get: { m.cpuGuard }, set: { m.setProtection(cpu: $0) }))
             }
@@ -3762,7 +3862,7 @@ enum MicMode: String, CaseIterable {
 
 /// Where the speaker and mic test is.
 enum DeviceTestPhase: Equatable {
-    case idle, ringing, askHeard, getReady, recording, playingBack
+    case idle, ringing, askHeard, getReady, recording, playingBack, askSoundRight
 }
 
 
@@ -3816,6 +3916,10 @@ struct MicModeCard: View {
                 Spacer()
                 MicModeSwitch(m: m, width: 220)
             }
+            if m.micMode == .performance {
+                Toggle("Echo cancellation — turn off only with headphones", isOn: Binding(get: { m.echoCancellation }, set: { m.setEchoCancellation($0) }))
+            }
+            LowLatencyRow(m: m)
             Text(m.micModeAdvice).font(.caption)
                 .foregroundColor(m.micMode == .performance && m.outputIsBuiltInSpeakers ? .orange : .secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -3839,7 +3943,18 @@ struct DeviceTestCard: View {
                     Button("Yes") { m.answerSpeakerTest(heard: true) }
                     Button("No") { m.answerSpeakerTest(heard: false) }
                 }
-                if m.deviceTest == .ringing || m.deviceTest == .playingBack { ProgressView().controlSize(.small) }
+                if m.deviceTest == .askSoundRight {
+                    Text("Sound right?").font(.callout.bold())
+                    Button("Yes") { m.answerMicTest(soundsRight: true) }
+                    Button("No") { m.answerMicTest(soundsRight: false) }
+                }
+                if m.deviceTest == .ringing { ProgressView().controlSize(.small) }
+            }
+            if m.deviceTest == .recording || m.deviceTest == .playingBack {
+                HStack {
+                    Text(m.deviceTest == .recording ? "Recording" : "Playback").font(.caption).frame(width: 70, alignment: .leading)
+                    LevelBar(level: m.deviceTestLevel).frame(width: 260, height: 10)
+                }
             }
             if !m.speakerTestResult.isEmpty {
                 Text(m.speakerTestResult).font(.caption).fixedSize(horizontal: false, vertical: true)
@@ -3852,5 +3967,92 @@ struct DeviceTestCard: View {
                  : "The mic test records 5 seconds and plays it back, so you hear what the app hears.")
                 .font(.caption).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
         }
+    }
+}
+
+
+/// The input channel (or channel pair, with Stereo input on a multi-channel interface).
+struct InputChannelPicker: View {
+    @ObservedObject var m: Studio
+
+    private var channels: Int { max(1, m.audioDevice(m.sourceUID)?.inputChannels ?? 1) }
+
+    var body: some View {
+        HStack {
+            if m.stereoActive {
+                Picker("Channels", selection: $m.sourceChannel) {
+                    ForEach(0..<max(1, channels / 2), id: \.self) { Text("\($0 * 2 + 1)+\($0 * 2 + 2)").tag($0 * 2) }
+                }.frame(width: 150)
+            } else {
+                Picker("Channel", selection: $m.sourceChannel) {
+                    ForEach(0..<channels, id: \.self) { Text("\($0 + 1)").tag($0) }
+                }.frame(width: 140)
+            }
+            if m.inputIsMultichannel {
+                Toggle("Stereo input", isOn: Binding(get: { m.stereoInput }, set: { m.setStereoInput($0) }))
+                    .help("Keeps two input channels as left and right through the plug-in chain (for example the VE-22's stereo output into an interface). Uses more CPU. The virtual VE-22 itself works in mono.")
+            }
+        }
+    }
+}
+
+/// The app's input gain, locked to "Auto" while the app adjusts the mic level.
+struct InputGainRow: View {
+    @ObservedObject var m: Studio
+
+    var body: some View {
+        HStack {
+            Text("Input gain").frame(width: 90, alignment: .leading)
+            Slider(value: Binding(get: { m.inputTrimDB }, set: { m.setInputTrim(($0 * 2).rounded() / 2) }), in: -24...12)
+                .frame(width: 260).disabled(m.autoGain)
+            Text(m.autoGain ? "Auto" : String(format: "%+.1f dB", m.inputTrimDB)).monospacedDigit().frame(width: 70)
+            Toggle("Automatically adjust mic level", isOn: Binding(get: { m.autoGain }, set: { m.setProtection(gain: $0) }))
+            if !m.autoGain { Button("0 dB") { m.setInputTrim(0) }.buttonStyle(.borderless) }
+        }
+        .help(m.autoGain ? "The app sets the mic level from the audio check and mic test, and turns it down when it clips. Turn this off to set it yourself — then nothing changes your levels."
+                         : "The app's own gain right after the mic. The mic's real gain is on your interface or in System Settings › Sound.")
+    }
+}
+
+/// Low Latency Mode with the delay you have now.
+struct LowLatencyRow: View {
+    @ObservedObject var m: Studio
+
+    private var delayText: String {
+        var parts: [String] = []
+        if m.audioRunning { parts.append(String(format: "about %.1f ms now", m.audioHealth.total * 1000)) }
+        if let check = m.lastCheck, let ms = check.measuredMs ?? check.clickMs { parts.append(String(format: "measured %.1f ms", ms)) }
+        return parts.isEmpty ? "Turn on input monitoring or run Check audio to see the delay." : "Delay: " + parts.joined(separator: ", ") + "."
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Toggle("Low Latency Mode: 48 kHz, no voice processing, plug-ins with look-ahead bypassed",
+                   isOn: Binding(get: { m.lowLatencyMode }, set: { m.setLowLatencyMode($0) }))
+            Text(delayText).font(.caption).foregroundColor(.secondary)
+        }
+    }
+}
+
+/// A small input/output menu next to the "I".
+struct DeviceMenu: View {
+    @ObservedObject var m: Studio
+
+    var body: some View {
+        Menu {
+            Picker("Input", selection: Binding(get: { m.sourceUID }, set: { m.chooseInput($0) })) {
+                ForEach(m.audioDevices.filter { $0.inputChannels > 0 }) { Text($0.name).tag($0.uid) }
+            }
+            Picker("Output", selection: Binding(get: { m.monitorUID }, set: { m.chooseOutput($0) })) {
+                ForEach(m.audioDevices.filter { $0.outputChannels > 0 }) { Text($0.name).tag($0.uid) }
+            }
+            Divider()
+            Button("Refresh devices") { m.refreshDevices() }
+        } label: {
+            Image(systemName: "chevron.down")
+        }
+        .menuStyle(.borderlessButton)
+        .frame(width: 30)
+        .help("Input: \(m.audioDevice(m.sourceUID)?.name ?? "none") · Output: \(m.audioDevice(m.monitorUID)?.name ?? "none")")
     }
 }

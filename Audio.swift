@@ -241,6 +241,11 @@ enum AudioDevices {
         return String(chars)
     }
 
+    /// The Mac's own audio (built-in mic, speakers, headphone jack).
+    static func isBuiltIn(_ id: AudioDeviceID) -> Bool {
+        u32(id, kAudioDevicePropertyTransportType, kAudioObjectPropertyScopeGlobal) == kAudioDeviceTransportTypeBuiltIn
+    }
+
     /// True when the output plays through the Mac's own speakers (not headphones),
     /// where the built-in mic hears it.
     static func isBuiltInSpeakers(_ id: AudioDeviceID) -> Bool {
@@ -815,6 +820,10 @@ struct AudioRoute {
     /// Voice mode: Apple's voice processing (echo cancellation, noise reduction,
     /// automatic level) on the Mac's default input and output.
     var voice = false
+    /// With `voice`: Apple's automatic level too (Voice mode), or only echo cancellation (Performance).
+    var voiceAutoLevel = true
+    /// Two input channels (`sourceChannel` and the next) kept as left and right.
+    var stereo = false
 }
 
 /// How the audio is doing: where the delay comes from, dropouts, and what
@@ -964,11 +973,13 @@ final class VoiceIO {
     /// Frames held between the cleaned mic and the output (voice processing works in 512-frame blocks).
     static let bufferedFrames = 1024
 
-    init() throws {
+    /// `automaticLevel` off keeps your level as it is (echo cancellation in Performance mode).
+    init(automaticLevel: Bool = true) throws {
         let input = engine.inputNode
         do { try input.setVoiceProcessingEnabled(true) } catch {
-            throw AudioError("Voice mode isn't available on this Mac: \(error.localizedDescription)")
+            throw AudioError("Voice processing isn't available on this Mac: \(error.localizedDescription)")
         }
+        input.isVoiceProcessingAGCEnabled = automaticLevel
         let format = input.outputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else { throw AudioError("Voice mode found no microphone.") }
         sampleRate = format.sampleRate
@@ -1085,6 +1096,8 @@ final class SamplePlayer {
     private let count: Int
     private var position = 0
     let duration: Double
+    /// Level of what's playing, for the meter.
+    let meter = PeakMeter()
 
     init(device: AudioDevice, pair: Int, samples input: [Float], sampleRate: Double) throws {
         playback = try AudioPlayback(device: device)
@@ -1109,6 +1122,7 @@ final class SamplePlayer {
                 r[i] = v
                 self.position += 1
             }
+            self.meter.note(l, frames)
         }
     }
 
@@ -1267,6 +1281,12 @@ final class AudioRouter {
         }
     }
 
+    /// Copies an input channel pair into left and right with the app's input gain.
+    private static func copyStereo(_ a: UnsafePointer<Float>, _ b: UnsafePointer<Float>, _ gain: Float,
+                                   _ l: UnsafeMutablePointer<Float>, _ r: UnsafeMutablePointer<Float>, _ n: Int) {
+        for i in 0..<n { l[i] = a[i] * gain; r[i] = b[i] * gain }
+    }
+
     /// Runs a block of audio through the plug-ins and the virtual pedal in
     /// pieces the plug-ins accept, so nothing is dropped at large buffers.
     private static func run(_ left: UnsafeMutablePointer<Float>, _ right: UnsafeMutablePointer<Float>, _ mono: UnsafeMutablePointer<Float>,
@@ -1318,7 +1338,7 @@ final class AudioRouter {
         if route.voice && route.mode != .pedal {
             // Voice mode: one engine with Apple's voice processing. What the app plays
             // goes out through the same engine, so the echo canceller knows what to remove.
-            let io = try VoiceIO()
+            let io = try VoiceIO(automaticLevel: route.voiceAutoLevel)
             let rate = io.sampleRate
             let loadMeter = load
             let outMeter = returnMeter
@@ -1359,6 +1379,7 @@ final class AudioRouter {
             let io = try DuplexIO(device: route.source)
             io.pair = route.monitorPair
             let channel = min(route.sourceChannel, io.inputChannels - 1)
+            let partner = route.stereo && channel + 1 < io.inputChannels ? channel + 1 : -1
             let loadMeter = load
             let duplexRate = io.sampleRate
             let outMeter = returnMeter
@@ -1369,7 +1390,13 @@ final class AudioRouter {
                 meter.note(p, n)
                 watch.note(p, n)
                 loop.record(p, n, host: host)
-                AudioRouter.copy(p, gain.pointee, l, r, n)
+                if partner >= 0, let q = buffers[partner].mData?.assumingMemoryBound(to: Float.self) {
+                    meter.note(q, n)
+                    watch.note(q, n)
+                    AudioRouter.copyStereo(p, q, gain.pointee, l, r, n)
+                } else {
+                    AudioRouter.copy(p, gain.pointee, l, r, n)
+                }
                 AudioRouter.run(l, r, mono, n, before: before, processor: processor, after: after)
                 guardian.process(l, r, n, sampleRate: duplexRate)
                 loop.play(l, r, n, host: host)
@@ -1392,6 +1419,7 @@ final class AudioRouter {
         inputSampleRate = capture.sampleRate
         h.sampleRate = monitor.sampleRate
         let channel = min(route.sourceChannel, capture.channelCount - 1)
+        let partner = route.stereo && channel + 1 < capture.channelCount ? channel + 1 : -1
         let target = max(64, route.bufferFrames * 2), smallest = route.bufferFrames + 16
         let loadMeter = load
         let captureRate = capture.sampleRate
@@ -1412,7 +1440,13 @@ final class AudioRouter {
                 watch.note(p, n)
                 loop.record(p, n, host: host)
                 meter.note(p, n)
-                AudioRouter.copy(p, gain.pointee, left, right, n)
+                if partner >= 0, let q = buffers[partner].mData?.assumingMemoryBound(to: Float.self) {
+                    watch.note(q, n)
+                    meter.note(q, n)
+                    AudioRouter.copyStereo(p, q, gain.pointee, left, right, n)
+                } else {
+                    AudioRouter.copy(p, gain.pointee, left, right, n)
+                }
                 AudioRouter.run(left, right, mono, n, before: before, processor: processor, after: after)
                 ring.write(left: left, right: right, frames: n)
                 loadMeter.note(start: began, frames: n, sampleRate: captureRate)

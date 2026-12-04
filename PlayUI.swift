@@ -1603,6 +1603,7 @@ struct PluginTopBar: View {
         HStack(spacing: 8) {
             MonitorWarning(m: m)
             InputMonitorButton(m: m, size: 34)
+            DeviceMenu(m: m)
             MicModeSwitch(m: m, width: 150)
         }
     }
