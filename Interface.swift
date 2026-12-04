@@ -403,6 +403,7 @@ struct SaveSheet: View {
     @State private var name = ""
     @State private var slot = "U01"
     @State private var withChain = true
+    @State private var confirmReplace = false
 
     private var userSlots: [String] { VE22Catalog.slots.filter { $0.hasPrefix("U") } }
 
@@ -427,31 +428,63 @@ struct SaveSheet: View {
                 .frame(maxWidth: .infinity)
             TextField("Preset name", text: $name).textFieldStyle(.roundedBorder).font(.title3)
             Picker("Save to", selection: $slot) {
-                ForEach(userSlots, id: \.self) { s in Text("\(s)   \(m.device.memories[s]?.name ?? "")").tag(s) }
+                ForEach(userSlots, id: \.self) { s in Text(label(s)).tag(s) }
+            }
+            if m.slotInUse(slot) && !editingOwn {
+                Text("\(slot) already holds your preset \"\(m.device.memories[slot]?.name ?? "")\". Saving replaces it — or pick a free number.")
+                    .font(.caption).foregroundColor(.orange)
             }
             if m.appMode == .software {
                 Toggle("Save my plug-in chain with this preset (\(m.chain.count) plug-in\(m.chain.count == 1 ? "" : "s"))", isOn: $withChain)
             }
-            Text("Up to \(VE22Device.nameLength) characters. Saving replaces what's in that slot in the app.").font(.caption).foregroundColor(.secondary)
+            Text("Up to \(VE22Device.nameLength) characters. New presets go to the next free number, so none of yours get replaced by accident.").font(.caption).foregroundColor(.secondary)
             HStack {
                 Spacer()
                 Button("Cancel") { isPresented = false }.keyboardShortcut(.cancelAction)
                 Button("Save") {
-                    m.device.write(to: slot, name: name)
-                    if m.appMode == .software && withChain { m.storeChain(for: slot) }
-                    m.scheduleSave()
-                    isPresented = false
+                    if m.slotInUse(slot) && !editingOwn { confirmReplace = true; return }
+                    save()
                 }.keyboardShortcut(.defaultAction)
             }
         }
         .padding(20)
         .frame(width: 460)
+        .alert(isPresented: $confirmReplace) {
+            Alert(title: Text("Replace \(slot)?"),
+                  message: Text("\(slot) holds \"\(m.device.memories[slot]?.name ?? "")\". Saving here replaces it."),
+                  primaryButton: .destructive(Text("Replace")) { save() },
+                  secondaryButton: .cancel())
+        }
         .onAppear {
             name = m.device.buffer.name
-            slot = m.device.current.hasPrefix("U") ? m.device.current
-                : (userSlots.first { m.device.memories[$0]?.origin == .initialized } ?? "U51")
+            // Keep editing your own preset in place; anything else goes to a free number.
+            let current = m.device.current
+            let own = current.hasPrefix("U") && (m.slotInUse(current) || m.device.memories[current]?.origin == .initialized)
+            slot = own ? current : (m.nextFreeSlot() ?? "U99")
         }
         .onChange(of: name) { n in if n.count > VE22Device.nameLength { name = String(n.prefix(VE22Device.nameLength)) } }
+    }
+
+    /// The loaded preset is one of yours (or a fresh blank on a free number), so Save updates it.
+    private var editingOwn: Bool {
+        let current = m.device.current
+        return current.hasPrefix("U") && current == slot && (m.slotInUse(current) || m.device.memories[current]?.origin == .initialized)
+    }
+
+    private func label(_ s: String) -> String {
+        guard let patch = m.device.memories[s] else { return s }
+        switch patch.origin {
+        case .initialized: return "\(s)   — free —"
+        case .factory: return "\(s)   \(patch.name)  (factory sound)"
+        default: return "\(s)   \(patch.name)  • yours"
+        }
+    }
+
+    private func save() {
+                    m.device.write(to: slot, name: name)
+                    if m.appMode == .software && withChain { m.storeChain(for: slot) }
+                    m.scheduleSave()
+                    isPresented = false
     }
 }
 

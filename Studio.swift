@@ -287,7 +287,7 @@ final class Studio: ObservableObject {
     @Published var running = false
     @Published var checks = 0
     @Published var replies = 0
-    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.0"
+    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.1"
     let updateURL = "https://github.com/josephbrooks7/ve22-studio/releases/latest/download/manifest.json"
     @Published var updateStatus = "No release feed configured"
     private var connectionMonitor: AnyCancellable?
@@ -917,22 +917,47 @@ final class Studio: ObservableObject {
 
     /// Empties every slot: back to three empty slots and the VE-22.
     func clearAllSlots() {
+        // Start a new preset on a free number, so the one you had stays as it was.
+        if let slot = nextFreeSlot(), slot != device.current {
+            device.current = slot
+            device.edited = true
+        }
         PluginEditors.forgetAll()
         chain = []
         chainLayout = []
         fixLayout()
-        chainStatus = "Cleared all slots."
+        chainStatus = "Cleared all slots — this is a new preset on \(device.current). Save it to keep it."
         chainChanged()
     }
 
-    /// A blank start: a new preset with every block off and an empty chain.
+    /// The first user memory nobody has used yet (U01–U99 still holding INIT
+    /// MEMORY), so new presets never land on a number that's already taken.
+    /// Falls back to the first one still holding an unchanged factory sound.
+    func nextFreeSlot(excluding taken: Set<String> = []) -> String? {
+        let user = VE22Catalog.slots.filter { $0.hasPrefix("U") && !taken.contains($0) }
+        return user.first { device.memories[$0]?.origin == .initialized }
+            ?? user.first { device.memories[$0]?.origin == .factory }
+    }
+
+    /// Whether a user memory already holds a preset you'd lose by saving over it.
+    func slotInUse(_ slot: String) -> Bool {
+        guard let origin = device.memories[slot]?.origin else { return false }
+        return origin == .user || origin == .imported || origin == .pedal
+    }
+
+    /// A blank start on the next free number: every block off, an empty chain.
     func blankPreset() {
         markUndo()
+        guard let slot = nextFreeSlot() else {
+            chainStatus = "Every user memory U01–U99 holds one of your presets. Delete or initialize one first."
+            return
+        }
+        device.current = slot
         device.newPreset(name: "INIT MEMORY")
         for block in ["DYNAMICS", "HARMONY", "EFFECT", "ECHO"] { device.set("\(block)/SW", 0) }
         clearAllSlots()
         scheduleSave()
-        chainStatus = "Blank preset: every block off and no plug-ins. Build your chain, then Save."
+        chainStatus = "Blank preset on \(device.current): every block off and no plug-ins. Build your chain, then Save."
     }
 
     func removeSlot(_ index: Int) {
