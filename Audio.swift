@@ -866,6 +866,81 @@ final class FeedbackGuard {
     }
 }
 
+/// Plays a short test sound into the live output and records the live mic,
+/// both stamped with the host clock, so the real speaker-to-mic delay can be
+/// measured with the same audio path you listen through.
+final class LoopTest {
+    private let lock: UnsafeMutablePointer<os_unfair_lock>
+    private var tone: [Float] = []
+    private var playIndex = -1
+    private(set) var playedAt: UInt64 = 0
+    private var recording: UnsafeMutablePointer<Float>
+    private let capacity: Int
+    private var recorded = 0
+    private(set) var recordStart: UInt64 = 0
+    private var armed = false
+    let sampleRate: Double
+
+    init(sampleRate: Double) {
+        self.sampleRate = sampleRate
+        capacity = Int(sampleRate * 2)
+        recording = .allocate(capacity: capacity)
+        lock = .allocate(capacity: 1)
+        lock.initialize(to: os_unfair_lock())
+    }
+
+    deinit {
+        recording.deallocate()
+        lock.deinitialize(count: 1); lock.deallocate()
+    }
+
+    /// Main thread: starts recording now and plays `sound` on the next output cycle.
+    func start(_ sound: [Float]) {
+        os_unfair_lock_lock(lock)
+        tone = sound
+        playIndex = 0
+        playedAt = 0
+        recorded = 0
+        recordStart = 0
+        armed = true
+        os_unfair_lock_unlock(lock)
+    }
+
+    /// Audio thread, output side: mixes the test sound in.
+    func play(_ l: UnsafeMutablePointer<Float>, _ r: UnsafeMutablePointer<Float>, _ n: Int, host: UInt64) {
+        guard os_unfair_lock_trylock(lock) else { return }
+        defer { os_unfair_lock_unlock(lock) }
+        guard playIndex >= 0 else { return }
+        if playIndex == 0 { playedAt = host }
+        var i = 0
+        while i < n && playIndex < tone.count {
+            l[i] += tone[playIndex]
+            r[i] += tone[playIndex]
+            i += 1
+            playIndex += 1
+        }
+        if playIndex >= tone.count { playIndex = -1 }
+    }
+
+    /// Audio thread, input side: records the raw mic.
+    func record(_ p: UnsafePointer<Float>, _ n: Int, host: UInt64) {
+        guard os_unfair_lock_trylock(lock) else { return }
+        defer { os_unfair_lock_unlock(lock) }
+        guard armed else { return }
+        if recorded == 0 { recordStart = host }
+        let count = min(n, capacity - recorded)
+        if count > 0 { memcpy(recording + recorded, p, count * 4); recorded += count }
+        if recorded >= capacity { armed = false }
+    }
+
+    /// Main thread: what was recorded so far.
+    func take() -> [Float] {
+        os_unfair_lock_lock(lock)
+        defer { armed = false; os_unfair_lock_unlock(lock) }
+        return Array(UnsafeBufferPointer(start: recording, count: recorded))
+    }
+}
+
 /// How much of each audio cycle the processing takes. Above 100 % the Mac
 /// can't keep up and the audio breaks up.
 final class LoadMeter {
@@ -903,6 +978,7 @@ final class AudioRouter {
     private var health = AudioHealth()
     private var load = LoadMeter()
     private(set) var inputWatch = InputWatch()
+    private(set) var loopTest: LoopTest?
     private(set) var feedback = FeedbackGuard()
     var feedbackProtection = true
     /// The app's own input gain, applied right after the mic (1 = 0 dB).
@@ -965,6 +1041,8 @@ final class AudioRouter {
         inputWatch = InputWatch()
         feedback = FeedbackGuard()
         feedback.enabled = feedbackProtection
+        let loop = LoopTest(sampleRate: route.mode == .pedal ? route.monitor.sampleRate : AudioRouter.sampleRate(of: route.source))
+        loopTest = loop
         let watch = inputWatch, guardian = feedback
         let gain = gainBox
         var h = AudioHealth()
@@ -990,15 +1068,17 @@ final class AudioRouter {
             let loadMeter = load
             let duplexRate = io.sampleRate
             let outMeter = returnMeter
-            io.process = { buffers, l, r, n, _ in
+            io.process = { buffers, l, r, n, host in
                 let began = mach_absolute_time()
                 defer { loadMeter.note(start: began, frames: n, sampleRate: duplexRate) }
                 guard let p = buffers[channel].mData?.assumingMemoryBound(to: Float.self) else { return }
                 meter.note(p, n)
                 watch.note(p, n)
+                loop.record(p, n, host: host)
                 AudioRouter.copy(p, gain.pointee, l, r, n)
                 AudioRouter.run(l, r, mono, n, before: before, processor: processor, after: after)
                 guardian.process(l, r, n, sampleRate: duplexRate)
+                loop.play(l, r, n, host: host)
                 outMeter.note(l, n)
             }
             units = [io]
@@ -1036,6 +1116,7 @@ final class AudioRouter {
                 guard let p = buffers[channel].mData?.assumingMemoryBound(to: Float.self) else { return }
                 inLog.add(p, frames: n, hostTime: host)
                 watch.note(p, n)
+                loop.record(p, n, host: host)
                 meter.note(p, n)
                 AudioRouter.copy(p, gain.pointee, left, right, n)
                 AudioRouter.run(left, right, mono, n, before: before, processor: processor, after: after)
@@ -1045,6 +1126,7 @@ final class AudioRouter {
             monitor.source = { l, r, n, host in
                 ring.read(left: l, right: r, frames: n)
                 guardian.process(l, r, n, sampleRate: monitorRate)
+                loop.play(l, r, n, host: host)
                 outLog.add(l, frames: n, hostTime: host)
             }
             sourceRing = ring
@@ -1069,6 +1151,7 @@ final class AudioRouter {
                 guard let p = buffers[channel].mData?.assumingMemoryBound(to: Float.self) else { return }
                 inLog.add(p, frames: n, hostTime: host)
                 watch.note(p, n)
+                loop.record(p, n, host: host)
                 meter.note(p, n)
                 AudioRouter.copy(p, gain.pointee, left, right, n)
                 AudioRouter.run(left, right, mono, n, before: before, processor: nil, after: nil)
@@ -1092,6 +1175,7 @@ final class AudioRouter {
             monitor.source = { l, r, n, host in
                 backRing.read(left: l, right: r, frames: n)
                 guardian.process(l, r, n, sampleRate: monitorRate)
+                loop.play(l, r, n, host: host)
                 outLog.add(l, frames: n, hostTime: host)
             }
             sourceRing = sendRing

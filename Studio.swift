@@ -5,6 +5,7 @@ import Foundation
 import CryptoKit
 import Darwin
 import AVFoundation
+import CoreAudio
 
 final class Studio: ObservableObject {
     static let shared = Studio()
@@ -287,7 +288,7 @@ final class Studio: ObservableObject {
     @Published var running = false
     @Published var checks = 0
     @Published var replies = 0
-    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.10"
+    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.11"
     let updateURL = "https://github.com/josephbrooks7/ve22-studio/releases/latest/download/manifest.json"
     @Published var updateStatus = "No release feed configured"
     private var connectionMonitor: AnyCancellable?
@@ -1525,6 +1526,29 @@ final class Studio: ObservableObject {
         }
     }
 
+    /// Where the tone burst starts in a live recording (index), by matching its shape.
+    static func findBurstIndex(in recording: [Float], sampleRate: Double) -> Int? {
+        let burst = toneBurst(sampleRate: sampleRate)
+        guard recording.count > burst.count * 2 else { return nil }
+        let energy = burst.reduce(0) { $0 + $1 * $1 }
+        var scores = [Float](repeating: 0, count: recording.count - burst.count)
+        for k in 0..<scores.count {
+            var dot: Float = 0, power: Float = 0
+            var i = 0
+            while i < burst.count {
+                let x = recording[k + i]
+                dot += x * burst[i]
+                power += x * x
+                i += 1
+            }
+            scores[k] = power > 1e-9 ? abs(dot) / (energy * power).squareRoot() : 0
+        }
+        guard let best = scores.indices.max(by: { scores[$0] < scores[$1] }) else { return nil }
+        let sorted = scores.sorted()
+        guard scores[best] > 0.3, scores[best] > sorted[sorted.count / 2] * 4 else { return nil }
+        return best
+    }
+
     /// Finds the tone burst in a recording by matching its shape. Returns the
     /// delay in seconds from when it was sent, or nil if it clearly isn't there.
     static func findBurst(in recording: [Float], sampleRate: Double) -> Double? {
@@ -1564,49 +1588,47 @@ final class Studio: ObservableObject {
             return
         }
         guard let out = audioDevice(monitorUID), let input = audioDevice(sourceUID) else { audioCheck = "Choose an input and an output."; return }
-        withMicrophoneAccess { [self] in
-            let wasRunning = audioRunning
-            if wasRunning { stopAudio() }
-            do {
-                // Speakers can't play a tiny click well, so send a short, loud tone burst
-                // and find it in the recording by matching its shape.
-                let run = try AudioMeasurementRun(output: out, outputPair: monitorPair, input: input, inputChannel: sourceChannel) { rate in
-                    var signal = [Float](repeating: 0, count: Int(rate * 1.0))
-                    let start = Int(rate * VE22Analysis.clickAt)
-                    for (i, v) in Studio.toneBurst(sampleRate: rate).enumerated() where start + i < signal.count { signal[start + i] = v }
-                    return signal
-                }
-                measurementRun = run
-                measuring = true
-                audioCheck = "Playing a click from \(out.name) into \(input.name)…"
-                try run.start()
-                DispatchQueue.main.asyncAfter(deadline: .now() + run.duration + 0.2) { [self] in
-                    let recording = run.finish()
-                    measurementRun = nil
-                    measuring = false
-                    if let l = Studio.findBurst(in: recording, sampleRate: run.sampleRate) {
-                        audioCheck = String(format: "Click test: %.1f ms from %@ back into %@. This includes the air between speaker and mic (about 3 ms per metre).",
-                                            l * 1000, out.name, input.name)
-                        var r = AudioCheckRecord(setup: audioSetupKey, input: input.name, output: out.name, mode: "click test",
-                                                 sampleRate: run.sampleRate, buffer: bufferChoice, sameDevice: input.id == out.id,
-                                                 bluetooth: false, converting: false, estimateMs: audioHealth.total * 1000,
-                                                 measuredMs: nil, pedalRoundTripMs: nil, dropouts: 0, seconds: run.duration, plugins: [:])
-                        r.clickMs = l * 1000
-                        audioChecks.append(r)
-                        try? JSONEncoder().encode(audioChecks).write(to: folder.appendingPathComponent("latency-checks.json"), options: .atomic)
-                        uploadResults("latency")
-                    } else {
-                        let heard = recording.map { abs($0) }.max() ?? 0
-                        audioCheck = heard < 0.002
-                            ? "Click test: the mic recorded silence. Check the mic's input level in System Settings › Sound and that the app is allowed to use the microphone."
-                            : "Click test: the mic didn't pick out the test tone. Turn the speakers up and keep the room quiet (headphones won't reach the mic), or connect the output to the input with a cable."
-                    }
-                    if wasRunning { startAudio() }
-                }
-            } catch {
-                measurementRun = nil
+        // Uses the same live audio path you listen through, so what it measures is what you hear.
+        let startedHere = !audioRunning
+        if startedHere { startAudio() }
+        measuring = true
+        audioCheck = "Playing a short beep from \(out.name) into \(input.name)…"
+        DispatchQueue.main.asyncAfter(deadline: .now() + (startedHere ? 1.0 : 0.2)) { [self] in
+            guard audioRunning, let loop = router.loopTest else {
                 measuring = false
-                audioCheck = error.localizedDescription
+                audioCheck = "Click test: audio didn't start — \(audioStatus)"
+                return
+            }
+            loop.start(Studio.toneBurst(sampleRate: loop.sampleRate))
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [self] in
+                let recording = loop.take()
+                measuring = false
+                let heard = recording.map { abs($0) }.max() ?? 0
+                var found: Double?
+                if loop.playedAt > 0, loop.recordStart > 0, let k = Studio.findBurstIndex(in: recording, sampleRate: loop.sampleRate) {
+                    let heardAt = Double(AudioConvertHostTimeToNanos(loop.recordStart)) / 1e9 + Double(k) / loop.sampleRate
+                    let playedAt = Double(AudioConvertHostTimeToNanos(loop.playedAt)) / 1e9
+                    let outputDelay = Double(AudioDevices.latencyFrames(out.id, input: false)) / max(1, loop.sampleRate)
+                    found = max(0, heardAt - playedAt + outputDelay)
+                }
+                if let l = found {
+                    audioCheck = String(format: "Click test: %.1f ms from %@ back into %@. This includes the air between speaker and mic (about 3 ms per metre).",
+                                        l * 1000, out.name, input.name)
+                    var r = AudioCheckRecord(setup: audioSetupKey, input: input.name, output: out.name, mode: "click test",
+                                             sampleRate: loop.sampleRate, buffer: bufferChoice, sameDevice: input.id == out.id,
+                                             bluetooth: false, converting: false, estimateMs: audioHealth.total * 1000,
+                                             measuredMs: nil, pedalRoundTripMs: nil, dropouts: 0, seconds: 1.2, plugins: [:])
+                    r.clickMs = l * 1000
+                    audioChecks.append(r)
+                    try? JSONEncoder().encode(audioChecks).write(to: folder.appendingPathComponent("latency-checks.json"), options: .atomic)
+                    uploadResults("latency")
+                } else if recording.isEmpty || heard < 0.0005 {
+                    audioCheck = "Click test: the mic recorded silence. Check the mic's input level in System Settings › Sound and that the app is allowed to use the microphone (System Settings › Privacy & Security › Microphone)."
+                } else {
+                    audioCheck = String(format: "Click test: the mic heard sound (peak %.0f dB) but not the beep. Turn the speakers up and keep the room quiet (headphones won't reach the mic), or connect the output to the input with a cable.",
+                                        20 * log10(Double(heard)))
+                }
+                if startedHere { stopAudio() }
             }
         }
     }
