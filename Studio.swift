@@ -287,7 +287,7 @@ final class Studio: ObservableObject {
     @Published var running = false
     @Published var checks = 0
     @Published var replies = 0
-    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.6"
+    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.7"
     let updateURL = "https://github.com/josephbrooks7/ve22-studio/releases/latest/download/manifest.json"
     @Published var updateStatus = "No release feed configured"
     private var connectionMonitor: AnyCancellable?
@@ -704,6 +704,27 @@ final class Studio: ObservableObject {
     @Published var micClipping = false
     private var overloadStreak = 0
     private var lastClip = Date.distantPast
+    private var lastVolumeChange = Date.distantPast
+    /// The app never turns the Mac's input level below this by itself, so the mic can't go silent.
+    static let lowestAutoVolume: Float = 0.35
+
+    /// Keeps the level the Mac's input had before the app first changed it.
+    private func rememberInputVolume(_ id: AudioDeviceID, _ volume: Float) {
+        var saved = UserDefaults.standard.dictionary(forKey: "VE22OriginalInputVolume") as? [String: Double] ?? [:]
+        if saved[sourceUID] == nil { saved[sourceUID] = Double(volume) }
+        UserDefaults.standard.set(saved, forKey: "VE22OriginalInputVolume")
+    }
+
+    /// Earlier versions could turn the Mac's input level almost to zero. If it's
+    /// that low when audio starts, put it back (to where it was, or halfway).
+    private func repairInputVolume() {
+        guard let id = audioDevice(sourceUID)?.id, let volume = AudioDevices.inputVolume(id), volume < 0.15 else { return }
+        let saved = (UserDefaults.standard.dictionary(forKey: "VE22OriginalInputVolume") as? [String: Double])?[sourceUID]
+        let back = Float(max(0.5, saved ?? 0.5))
+        if AudioDevices.setInputVolume(id, back) {
+            notice(String(format: "Your Mac's mic input level was almost off (%.0f%%) — an earlier version of this app turned it down too far. It's back at %.0f%%.", volume * 100, back * 100))
+        }
+    }
     private var lastNotice = Date.distantPast
     @Published var audioCheck = ""
     private var healthTicks = 0
@@ -1140,6 +1161,7 @@ final class Studio: ObservableObject {
                                    returnPair: returnPair, monitor: monitor, monitorPair: monitorPair, mode: audioMode, processor: processor,
                                    before: beforeChain, after: afterChain, bufferFrames: bufferChoice, adaptive: autoLatency)
             do {
+                repairInputVolume()
                 // 0.21.2 could push the input gain far down by itself; undo that once.
                 if !UserDefaults.standard.bool(forKey: "VE22TrimReset1") {
                     UserDefaults.standard.set(true, forKey: "VE22TrimReset1")
@@ -1264,9 +1286,15 @@ final class Studio: ObservableObject {
         if micClipping { lastClip = Date() }
         else if protectionNotice.hasPrefix("Your mic") && Date().timeIntervalSince(lastClip) > 6 { protectionNotice = "" }
         if micClipping && Date().timeIntervalSince(lastNotice) > 3 {
-            if autoGain, let id = audioDevice(sourceUID)?.id, let volume = AudioDevices.inputVolume(id), volume > 0.06,
-               AudioDevices.setInputVolume(id, volume * 0.7) {
-                notice(String(format: "Your mic was clipping, so the Mac's input level went down to %.0f%%. If it still clips, turn down the gain knob on your interface or mic.", volume * 70))
+            if autoGain, let id = audioDevice(sourceUID)?.id, let volume = AudioDevices.inputVolume(id),
+               volume > Self.lowestAutoVolume + 0.01, Date().timeIntervalSince(lastVolumeChange) > 8 {
+                // One step down at a time, never below a usable level, and remember where it was.
+                rememberInputVolume(id, volume)
+                let wanted = max(Self.lowestAutoVolume, volume * 0.8)
+                if AudioDevices.setInputVolume(id, wanted) {
+                    lastVolumeChange = Date()
+                    notice(String(format: "Your mic was clipping, so the Mac's input level went from %.0f%% to %.0f%%. If it still clips, turn down the gain on your mic or interface.", volume * 100, wanted * 100))
+                }
             } else if autoGain && Self.trimFor(peak: peak) < inputTrimDB - 1 {
                 let target = Self.trimFor(peak: peak)
                 // The device has no level the Mac can set: move the app's input gain so the
@@ -1423,7 +1451,8 @@ final class Studio: ObservableObject {
             return String(format: "Mic level is good: peaks at %.0f dB.", peakDB)
         }
         if let id = audioDevice(sourceUID)?.id, let volume = AudioDevices.inputVolume(id) {
-            let wanted = Float(max(0.05, min(1, Double(volume) * pow(10, change / 20))))
+            let wanted = Float(max(Double(Self.lowestAutoVolume), min(1, Double(volume) * pow(10, change / 20))))
+            rememberInputVolume(id, volume)
             if abs(wanted - volume) > 0.01, AudioDevices.setInputVolume(id, wanted) {
                 let note = String(format: "Mic peaked at %.0f dB, so the Mac's input level went %@ to %.0f%% (aiming for about −12 dB).",
                                   peakDB, wanted < volume ? "down" : "up", wanted * 100)
