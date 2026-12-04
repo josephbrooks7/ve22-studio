@@ -287,7 +287,7 @@ final class Studio: ObservableObject {
     @Published var running = false
     @Published var checks = 0
     @Published var replies = 0
-    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.5"
+    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.6"
     let updateURL = "https://github.com/josephbrooks7/ve22-studio/releases/latest/download/manifest.json"
     @Published var updateStatus = "No release feed configured"
     private var connectionMonitor: AnyCancellable?
@@ -1267,11 +1267,14 @@ final class Studio: ObservableObject {
             if autoGain, let id = audioDevice(sourceUID)?.id, let volume = AudioDevices.inputVolume(id), volume > 0.06,
                AudioDevices.setInputVolume(id, volume * 0.7) {
                 notice(String(format: "Your mic was clipping, so the Mac's input level went down to %.0f%%. If it still clips, turn down the gain knob on your interface or mic.", volume * 70))
-            } else if autoGain && inputTrimDB > -6 {
-                // The device has no level the Mac can set. Give the effects some headroom once
-                // (the clip itself happens before the app, so turning down further wouldn't help).
-                setInputTrim(-6)
-                notice("Your mic is clipping and its level can't be changed from the Mac, so the app's input gain went to −6 dB to keep the effects clean. The clip itself happens in the mic or interface — turn its gain down for a clean sound.")
+            } else if autoGain && Self.trimFor(peak: peak) < inputTrimDB - 1 {
+                let target = Self.trimFor(peak: peak)
+                // The device has no level the Mac can set: move the app's input gain so the
+                // loudest peaks sit around −12 dB going into the effects. Worked out from the
+                // peak itself, so it settles at one value instead of creeping down.
+                setInputTrim(target)
+                notice(String(format: "Your mic is too hot (peaks at %+.0f dB) and its level can't be changed from the Mac, so Input gain went to %+.1f dB. Turn the mic or interface gain down too for the cleanest sound.",
+                              20 * log10(Double(max(peak, 0.0001))), inputTrimDB))
             } else {
                 notice("Your mic is clipping (peaks at \(peak >= 0.999 ? "0" : String(format: "%.0f", 20 * log10(Double(max(peak, 0.0001))))) dB). Turn down the gain knob on your interface or mic — clipping can't be undone after it happens.")
             }
@@ -1281,6 +1284,12 @@ final class Studio: ObservableObject {
             feedbackMuted = true
             notice("Feedback detected — the output is muted to protect your ears and speakers. Use headphones or turn the speakers down, then unmute.")
         }
+    }
+
+    /// Input gain that puts a raw peak at about −12 dB, in half-dB steps, never above 0 dB.
+    static func trimFor(peak: Float) -> Double {
+        let peakDB = 20 * log10(Double(max(peak, 0.0001)))
+        return max(-24, min(0, ((-12 - peakDB) * 2).rounded() / 2))
     }
 
     private func relieveProcessing(_ h: AudioHealth) {
