@@ -1704,6 +1704,13 @@ final class Studio: ObservableObject {
             if finite && outDB < -90 { warnings.append("silent output (might be a gate, analyzer or need settings)") }
             if finite && peak > 2 && peak <= 8 { warnings.append(String(format: "hot output (peak %+.0f dBFS)", 20 * log10(peak))) }
             if load > 0.5 && load <= 1 { warnings.append(String(format: "heavy (%.0f%% CPU of one core)", load * 100)) }
+            // A mono "(m)" plug-in fed the same signal on both sides must give the same on both sides
+            // (a side it doesn't fill buzzes or beeps in one ear).
+            if finite, PluginLicenses.monoInput, chain.slots.count == 1, chain.slots.first.map({ PluginLicenses.channelVersion($0.item.plugin) == "m" }) == true {
+                var worst: Float = 0
+                for i in 0..<l.count { worst = max(worst, abs(l[i] - r[i])) }
+                if worst > 1e-4 { problems.append(String(format: "left and right differ by up to %.1f dB though it's a mono plug-in (a buzz or noise in one ear)", 20 * log10(Double(worst)))) }
+            }
             // Sound with no input: a beep or hum holds steady — the last second (1–2 s after the input
             // stopped) in four quarters all within 1.5 dB, above −50 dB, and no quieter than just after
             // the input stopped. Delay repeats pulse and tails fade, so they don't count. One side only

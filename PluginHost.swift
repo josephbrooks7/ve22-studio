@@ -232,8 +232,15 @@ final class PluginChain {
                         // format they then refuse to run with (Waves Doubler "(m->s)" takes stereo in,
                         // then fails with -10868), so the next layout must still get its turn.
                         // The mono source is a stereo pair with the same signal on both sides.
+                        // The layout the plug-in's name declares comes first: a Waves "(m)" can accept
+                        // stereo, then fill only the left side (the right plays stale audio: a buzz).
                         var outFormat = format, lastError: Error?
-                        for (i, o) in [(format, format), (mono, format), (mono, mono)] {
+                        let version = PluginLicenses.channelVersion(item.plugin)
+                        let layouts: [(AVAudioFormat, AVAudioFormat)] =
+                            version == "m" || version == "mono" ? [(mono, mono), (mono, format), (format, format)]
+                            : version == "m->s" ? [(mono, format), (mono, mono), (format, format)]
+                            : [(format, format), (mono, format), (mono, mono)]
+                        for (i, o) in layouts {
                             do {
                                 if unit.renderResourcesAllocated { unit.deallocateRenderResources() }
                                 if unit.inputBusses.count > 0 { try unit.inputBusses[0].setFormat(i) }
@@ -289,6 +296,8 @@ final class PluginChain {
             for i in 0..<min(list.count, 2) {
                 list[i].mData = UnsafeMutableRawPointer(outChannels[i])
                 list[i].mDataByteSize = UInt32(n * 4)
+                // Silence first: a side the plug-in doesn't write stays silent, never stale audio.
+                memset(outChannels[i], 0, n * 4)
             }
             var flags = AudioUnitRenderActionFlags(rawValue: 0)
             var time = AudioTimeStamp()
