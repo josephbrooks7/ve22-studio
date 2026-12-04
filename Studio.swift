@@ -59,6 +59,9 @@ final class Studio: ObservableObject {
         } else {
             importLegacyPresets()
         }
+        applyOutputSettings()
+        deviceWatch.onChange = { [weak self] change in self?.audioHardwareChanged(change) }
+        deviceWatch.start()
     }
 
     /// Sends one physical-control action through the model and the bridge.
@@ -315,7 +318,7 @@ final class Studio: ObservableObject {
     @Published var running = false
     @Published var checks = 0
     @Published var replies = 0
-    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.26"
+    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.27"
     let updateURL = "https://github.com/josephbrooks7/ve22-studio/releases/latest/download/manifest.json"
     @Published var updateStatus = "No release feed configured"
     private var connectionMonitor: AnyCancellable?
@@ -695,7 +698,7 @@ final class Studio: ObservableObject {
     }
 
     func toggleAudio() {
-        if audioRunning { stopAudio(); return }
+        if audioRunning { waitingSetup = nil; waitingForDevices = []; stopAudio(); return }
         if audioDevices.isEmpty { refreshDevices() }
         startAudio()
     }
@@ -2252,6 +2255,28 @@ final class Studio: ObservableObject {
     private var healthTicks = 0
     private var findingDelay = false
     let router = AudioRouter()
+
+    // MARK: Live safety (output stage, emergency bypass, device changes, hardware controls)
+
+    /// Master output level in dB (saved), master mute and emergency bypass (never saved: a new
+    /// session always starts unmuted and processed), and the safety limiter (saved).
+    @Published var masterDB = UserDefaults.standard.object(forKey: "VE22MasterDB") as? Double ?? 0
+    @Published var masterMuted = false
+    @Published var emergencyBypass = false
+    @Published var limiterOn = UserDefaults.standard.object(forKey: "VE22Limiter") as? Bool ?? true
+    @Published var limiterCeilingDB = UserDefaults.standard.object(forKey: "VE22LimiterCeiling") as? Double ?? -1
+    /// Output peak after the master level and limiter, deepest limiting, overs and bad samples (last half second).
+    @Published var outputStats = OutputStage.Stats(peak: 0, reductionDB: 0, overs: 0, broken: 0)
+    /// Totals since monitoring started, for the diagnostics report.
+    @Published var outputOversTotal = 0
+    @Published var outputBrokenTotal = 0
+    /// Controls the input device publishes to the Mac (+48V, phase, high-pass, source, level).
+    @Published var hardwareControls: [HardwareControl] = []
+    /// A device in use disappeared while monitoring: the setup to bring back when it returns.
+    @Published var waitingForDevices: [String] = []
+    var waitingSetup: (source: String, monitor: String, pedal: String)?
+    let deviceWatch = DeviceWatch()
+    var lastAudioStart = Date.distantPast
     private var measurementRun: AudioMeasurementRun?
     private var measurementsURL: URL { folder.appendingPathComponent("measurements.json") }
 
@@ -2787,6 +2812,7 @@ final class Studio: ObservableObject {
 
     func startAudio() {
         CrashWatch.shared.note("Starting audio")
+        waitingSetup = nil; waitingForDevices = []
         withMicrophoneAccess { [self] in
             guard let chosenSource = audioDevice(sourceUID), let chosenMonitor = audioDevice(monitorUID) else {
                 audioStatus = "Choose an input and an output."
@@ -2847,6 +2873,9 @@ final class Studio: ObservableObject {
                 if protectionNotice.hasPrefix("Feedback detected") { protectionNotice = "" }
                 try router.start(route)
                 audioRunning = true
+                lastAudioStart = Date()
+                outputOversTotal = 0; outputBrokenTotal = 0
+                deviceWatch.watch(([source, monitor] + (audioMode == .pedal ? [pedalDevice].compactMap { $0 } : [])).map(\.id))
                 chainTimer?.invalidate()
                 chainTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in self?.watchChain() }
                 audioHealth = router.currentHealth()
@@ -2883,6 +2912,8 @@ final class Studio: ObservableObject {
         beforeChain = nil; afterChain = nil
         virtualPedal = nil
         audioRunning = false
+        deviceWatch.watch([])
+        outputStats = OutputStage.Stats(peak: 0, reductionDB: 0, overs: 0, broken: 0)
         sourceLevel = 0
         returnLevel = 0
         audioStatus = "Stopped"
@@ -2898,6 +2929,7 @@ final class Studio: ObservableObject {
         healthTicks += 1
         if healthTicks % 5 == 0 {
             outWidthDB = router.finish.takeWidth()
+            noteOutputStats()
             audioHealth = router.currentHealth()
             protect()
         }
@@ -3904,7 +3936,7 @@ final class Studio: ObservableObject {
         }
     }
 
-    func export(){let url=folder.appendingPathComponent("diagnostic-\(Int(Date().timeIntervalSince1970)).txt");do{try log.joined(separator:"\n").write(to:url,atomically:true,encoding:.utf8);NSWorkspace.shared.activateFileViewerSelecting([url])}catch{record(error.localizedDescription)}}
+    func export(){let url=folder.appendingPathComponent("diagnostic-\(Int(Date().timeIntervalSince1970)).txt");do{try (liveDiagnostics + ["", "Log:"] + log).joined(separator:"\n").write(to:url,atomically:true,encoding:.utf8);NSWorkspace.shared.activateFileViewerSelecting([url])}catch{record(error.localizedDescription)}}
 }
 
 // MARK: - Pedal
@@ -4425,6 +4457,8 @@ struct AudioView: View {
                 PathLabelRow(m: m).card()
                 MicModeCard(m: m).card()
                 NoiseCard(m: m).card()
+                OutputSafetyCard(m: m).card()
+                HardwareControlsCard(m: m).card()
             }
             DeviceTestCard(m: m).card()
             LatencyCard(m: m).card()
@@ -5395,5 +5429,264 @@ struct LowDelayToggle: View {
         .help(m.lowDelayPlugins
               ? "Low delay is on: plug-ins that have their own low-latency setting use it (Auto-Tune Pro: Latency Removal, about 3 ms instead of 61). The number is how late you hear yourself, mic to ears. Click to turn it off (best tracking quality, more delay)."
               : "Low delay is off: plug-ins use their normal (higher-quality, slower) settings. Click to turn it on.")
+    }
+}
+
+// MARK: - Live safety
+
+extension Studio {
+    /// Puts the saved master level and limiter settings into the output stage.
+    func applyOutputSettings() {
+        router.output.gainDB = masterDB
+        router.output.muted = masterMuted
+        router.output.limiterOn = limiterOn
+        router.output.ceilingDB = limiterCeilingDB
+        router.emergencyBypass = emergencyBypass
+    }
+
+    func setMasterDB(_ db: Double) {
+        masterDB = max(-60, min(12, db))
+        UserDefaults.standard.set(masterDB, forKey: "VE22MasterDB")
+        router.output.gainDB = masterDB <= -60 ? -80 : masterDB
+    }
+
+    func setMasterMuted(_ on: Bool) {
+        masterMuted = on
+        router.output.muted = on
+        record(on ? "Master mute on" : "Master mute off")
+    }
+
+    func setLimiter(on: Bool? = nil, ceilingDB: Double? = nil) {
+        if let on = on { limiterOn = on; UserDefaults.standard.set(on, forKey: "VE22Limiter") }
+        if let c = ceilingDB { limiterCeilingDB = max(-12, min(0, c)); UserDefaults.standard.set(limiterCeilingDB, forKey: "VE22LimiterCeiling") }
+        router.output.limiterOn = limiterOn
+        router.output.ceilingDB = limiterCeilingDB
+    }
+
+    /// Emergency bypass: the mic goes around every plug-in and the virtual VE-22 (20 ms crossfade),
+    /// and they stop being called, while the audio keeps running. With the real pedal in the path,
+    /// the pedal keeps processing; only the Mac's plug-ins are skipped.
+    func setEmergencyBypass(_ on: Bool) {
+        emergencyBypass = on
+        router.emergencyBypass = on
+        record(on ? "Emergency bypass on: plug-ins\(audioMode == .virtual ? " and the virtual VE-22" : "") skipped" : "Emergency bypass off: processing back in")
+    }
+
+    /// Reads the output stage twice a second: limiting, overs, and samples a plug-in broke.
+    func noteOutputStats() {
+        let s = router.output.take()
+        outputStats = s
+        outputOversTotal += s.overs
+        if s.broken > 0 {
+            outputBrokenTotal += s.broken
+            notice("A plug-in sent invalid audio (NaN or infinity) — it was replaced with silence to protect your ears and speakers. If it keeps happening, bypass the last plug-in you added, or use Emergency bypass.")
+        }
+    }
+
+    /// The input device's published controls (+48V, phase, high-pass, input source, level).
+    func refreshHardwareControls() {
+        hardwareControls = audioDevice(sourceUID).map { HardwareControls.list($0.id) } ?? []
+    }
+
+    /// Switches a boolean control. +48V: the output is muted first, the switch is made, and the
+    /// sound comes back after the mic has settled, so the switching thump never reaches the speakers.
+    func setHardware(_ c: HardwareControl, on: Bool) {
+        let name = audioDevice(sourceUID)?.name ?? "the interface"
+        guard c.kind == .phantom else {
+            if !HardwareControls.set(c, on: on) { notice("\(name) didn't accept the \(c.kind.rawValue.lowercased()) change. Set it on the hardware.") }
+            refreshHardwareControls()
+            return
+        }
+        router.output.muted = true
+        record("\(c.label) \(on ? "on" : "off") on \(name): output muted while it switches")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [self] in
+            if !HardwareControls.set(c, on: on) {
+                notice("\(name) didn't accept the +48V change from the Mac. Switch phantom power on the interface itself.")
+            }
+            // Condenser mics take a moment to charge and settle after +48V changes.
+            DispatchQueue.main.asyncAfter(deadline: .now() + (on ? 2.0 : 1.0)) { [self] in
+                router.output.muted = masterMuted
+                refreshHardwareControls()
+            }
+        }
+    }
+
+    func selectHardware(_ c: HardwareControl, item: UInt32) {
+        if !HardwareControls.select(c, item: item) { notice("The interface didn't accept the input source change.") }
+        refreshHardwareControls()
+    }
+
+    func setHardwareGain(_ c: HardwareControl, dB: Double) {
+        HardwareControls.setGain(c, dB: dB)
+        refreshHardwareControls()
+    }
+
+    /// A device was plugged in or out, or a device in use changed its sample rate.
+    func audioHardwareChanged(_ change: DeviceWatch.Change) {
+        switch change {
+        case .rate(let id):
+            guard audioRunning, Date().timeIntervalSince(lastAudioStart) > 3 else { return }
+            let name = audioDevices.first { $0.id == id }?.name ?? "A device"
+            record(String(format: "%@ changed its sample rate to %.0f Hz while monitoring; restarting audio", name, AudioDevices.currentRate(id)))
+            notice("\(name) changed its sample rate (another app or the device did it), so the audio restarted to match. Your chain and settings are unchanged.")
+            restartAudioIfRunning()
+        case .devices:
+            let present = AudioDevices.all().filter { DeviceWatch.isAlive($0.id) }
+            let uids = Set(present.map(\.uid))
+            if audioRunning {
+                var needed = [sourceUID, monitorUID]
+                if audioMode == .pedal { needed.append(pedalUID) }
+                let missing = needed.filter { !$0.isEmpty && !uids.contains($0) }
+                if !missing.isEmpty {
+                    let names = missing.map { uid in audioDevice(uid)?.name ?? "A device" }
+                    let setup = (source: sourceUID, monitor: monitorUID, pedal: pedalUID)
+                    stopAudio()
+                    waitingSetup = setup
+                    waitingForDevices = names
+                    record("Disconnected while monitoring: \(names.joined(separator: ", ")); audio stopped, waiting for it to return")
+                    notice("\(names.joined(separator: " and ")) disconnected, so monitoring stopped. Your chain and settings are kept — it starts again by itself when \(names.count == 1 ? "it's" : "they're") back.")
+                }
+            }
+            refreshDevices()
+            if let w = waitingSetup {
+                var needed = [w.source, w.monitor]
+                if audioMode == .pedal { needed.append(w.pedal) }
+                if needed.allSatisfy({ $0.isEmpty || uids.contains($0) }) {
+                    sourceUID = w.source; monitorUID = w.monitor
+                    if !w.pedal.isEmpty { pedalUID = w.pedal }
+                    let names = waitingForDevices
+                    record("Reconnected: \(names.joined(separator: ", ")); restarting monitoring")
+                    notice("\(names.joined(separator: " and ")) \(names.count == 1 ? "is" : "are") back — monitoring started again with the same chain.")
+                    startAudio()
+                }
+            }
+            refreshHardwareControls()
+        }
+    }
+
+    /// Plain-text diagnostics for the report: devices, routing, latency parts, output safety.
+    var liveDiagnostics: [String] {
+        var lines: [String] = ["Audio devices:"]
+        for d in audioDevices {
+            let roles = [(sourceUID, "input"), (monitorUID, "output"), (pedalUID, "VE-22")].filter { $0.0 == d.uid }.map { $0.1 }
+            let used = roles.isEmpty ? "" : " [" + roles.joined(separator: ", ") + "]"
+            lines.append(String(format: "  %@ — %@, %ld in / %ld out, %.0f Hz%@", d.name, DeviceWatch.transport(d.id), d.inputChannels, d.outputChannels, d.sampleRate, used))
+        }
+        let h = audioHealth
+        lines.append(audioRunning ? "Monitoring: \(audioStatus)" : "Monitoring: off")
+        if audioRunning {
+            lines.append(String(format: "Delay: hardware %.1f ms, buffering %.1f ms, plug-ins %.1f ms, total ≈ %.1f ms%@", h.hardware * 1000, h.buffering * 1000, h.plugins * 1000, h.total * 1000,
+                                h.measured.map { String(format: ", measured %.1f ms", $0 * 1000) } ?? ""))
+            lines.append(String(format: "Buffer %ld frames at %.0f Hz%@; dropouts %ld; CPU %.0f%% (peak %.0f%%)", h.bufferFrames, h.sampleRate, h.converting ? " (converting between devices)" : "", h.underruns, h.dspLoad * 100, h.dspPeak * 100))
+        }
+        lines.append(String(format: "Output: master %+.1f dB%@, limiter %@ at %.1f dBFS, overs this run %ld, invalid samples %ld, emergency bypass %@",
+                            masterDB, masterMuted ? " (MUTED)" : "", limiterOn ? "on" : "off", limiterCeilingDB, outputOversTotal, outputBrokenTotal, emergencyBypass ? "ON" : "off"))
+        let controls = hardwareControls.map { c -> String in
+            if let on = c.isOn { return "\(c.label): \(on ? "on" : "off")\(c.settable ? "" : " (read-only)")" }
+            if let db = c.dB { return String(format: "%@: %.1f dB", c.label, db) }
+            return "\(c.label): \(c.choices.first { $0.id == c.selected }?.name ?? "?")"
+        }
+        lines.append("Input hardware controls: " + (controls.isEmpty ? "none published (set +48V, pad and gain on the device)" : controls.joined(separator: "; ")))
+        if !waitingForDevices.isEmpty { lines.append("Waiting for: " + waitingForDevices.joined(separator: ", ")) }
+        return lines
+    }
+}
+
+/// Master level, mute, emergency bypass and the safety limiter (Audio page).
+struct OutputSafetyCard: View {
+    @ObservedObject var m: Studio
+
+    private var limiterText: String {
+        guard m.audioRunning else { return "" }
+        let s = m.outputStats
+        var t = s.reductionDB > 0.1 ? String(format: "limiting %.1f dB", s.reductionDB) : "not limiting"
+        if m.outputOversTotal > 0 { t += " · \(m.outputOversTotal) overs caught" }
+        return t
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Output safety").font(.headline)
+            HStack(spacing: 12) {
+                Button(action: { m.setMasterMuted(!m.masterMuted) }) {
+                    Text(m.masterMuted ? "MUTED" : "Mute").bold().frame(width: 70)
+                }
+                .tint(m.masterMuted ? .red : nil)
+                .help("Master mute: fades the output to silence in 10 ms. Processing keeps running, so unmuting is instant.")
+                Button(action: { m.setEmergencyBypass(!m.emergencyBypass) }) {
+                    Text(m.emergencyBypass ? "BYPASSED — dry mic" : "Emergency bypass").bold()
+                }
+                .tint(m.emergencyBypass ? .orange : nil)
+                .help("Routes your mic around every plug-in\(m.appMode == .software ? " and the virtual VE-22" : "") with a 20 ms crossfade and stops calling them, while the audio keeps running. Use it if a plug-in misbehaves on stage. It can't help if the Mac itself stops — keep a hardware backup path (a mic splitter or a direct line to the desk) for shows.")
+                Spacer()
+            }
+            HStack {
+                Text("Master").frame(width: 60, alignment: .leading)
+                Slider(value: Binding(get: { m.masterDB }, set: { m.setMasterDB(($0 * 2).rounded() / 2) }), in: -60...12).frame(width: 260)
+                Text(m.masterDB <= -60 ? "−∞" : String(format: "%+.1f dB", m.masterDB)).monospacedDigit().frame(width: 70)
+            }
+            HStack {
+                Toggle("Safety limiter", isOn: Binding(get: { m.limiterOn }, set: { m.setLimiter(on: $0) }))
+                    .help("A zero-delay peak limiter at the very end: nothing above the ceiling reaches your ears, the speakers or the front-of-house desk. It adds no delay.")
+                Stepper(String(format: "Ceiling %.1f dBFS", m.limiterCeilingDB), value: Binding(get: { m.limiterCeilingDB }, set: { m.setLimiter(ceilingDB: $0) }), in: -12...0, step: 0.5)
+                    .disabled(!m.limiterOn).fixedSize()
+                Text(limiterText).font(.caption).foregroundColor(m.outputStats.reductionDB > 3 ? .orange : .secondary)
+            }
+        }
+    }
+}
+
+/// Controls the input device publishes to the Mac: +48V phantom power, phase, high-pass,
+/// input source and level. Shown only when the device really has them.
+struct HardwareControlsCard: View {
+    @ObservedObject var m: Studio
+    @State private var confirmPhantom: HardwareControl?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Input hardware").font(.headline)
+                Text(m.audioDevice(m.sourceUID).map { "\($0.name) · \(DeviceWatch.transport($0.id))" } ?? "").font(.caption).foregroundColor(.secondary)
+                Spacer()
+                Button("Refresh") { m.refreshHardwareControls() }
+            }
+            if m.hardwareControls.isEmpty {
+                Text("This input doesn't let the Mac switch +48V phantom power, pads or preamp gain. Set them on the interface or mixer itself (the computer never makes phantom power — the interface does).")
+                    .font(.caption).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            ForEach(m.hardwareControls) { c in row(c) }
+            if !m.waitingForDevices.isEmpty {
+                Text("Waiting for \(m.waitingForDevices.joined(separator: " and ")) to come back…").font(.caption.bold()).foregroundColor(.orange)
+            }
+        }
+        .onAppear { m.refreshHardwareControls() }
+        .onChange(of: m.sourceUID) { _ in m.refreshHardwareControls() }
+        .alert(item: $confirmPhantom) { c in
+            Alert(title: Text("Turn on +48V phantom power?"),
+                  message: Text("Condenser mics need it. Ribbon mics can be damaged by it, and some older or unbalanced gear doesn't like it. The output is muted while it switches and comes back after 2 seconds."),
+                  primaryButton: .destructive(Text("Turn on +48V")) { m.setHardware(c, on: true) },
+                  secondaryButton: .cancel())
+        }
+    }
+
+    @ViewBuilder private func row(_ c: HardwareControl) -> some View {
+        if let on = c.isOn {
+            Toggle(c.label, isOn: Binding(get: { on }, set: { v in
+                if c.kind == .phantom && v { confirmPhantom = c } else { m.setHardware(c, on: v) }
+            }))
+            .disabled(!c.settable)
+            .foregroundColor(c.kind == .phantom && on ? .red : nil)
+        } else if !c.choices.isEmpty {
+            Picker(c.label, selection: Binding(get: { c.selected ?? 0 }, set: { m.selectHardware(c, item: $0) })) {
+                ForEach(c.choices.indices, id: \.self) { i in Text(c.choices[i].name).tag(c.choices[i].id) }
+            }
+            .frame(width: 360).disabled(!c.settable)
+        } else if let db = c.dB, let range = c.range {
+            HStack {
+                Text(c.label).frame(width: 220, alignment: .leading)
+                Slider(value: Binding(get: { db }, set: { m.setHardwareGain(c, dB: ($0 * 2).rounded() / 2) }), in: range).frame(width: 200).disabled(!c.settable)
+                Text(String(format: "%.1f dB", db)).monospacedDigit()
+            }
+        }
     }
 }

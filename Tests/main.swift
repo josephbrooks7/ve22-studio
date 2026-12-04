@@ -689,5 +689,10 @@ expect(VE22Names.value("PTC CRCT", block: "EFFECT") == "PTC CRCT", "pedal names 
 expect(VE22Names.label(VE22Catalog.byId["EFFECT/C:E.LEVEL"]!) == "C:E.LEVEL", "pedal labels in hardware mode")
 VE22Names.pedalNames = false
 
+// MARK: Live safety (output stage, emergency bypass)
+
+OutputStage.selfTest { ok, message in expect(ok, message) }
+DryBypass.selfTest { ok, message in expect(ok, message) }
+
 print("\(checks - failures)/\(checks) checks passed")
 exit(failures == 0 ? 0 : 1)

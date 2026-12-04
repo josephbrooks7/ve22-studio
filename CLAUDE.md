@@ -55,7 +55,7 @@ low-latency input monitoring, and automatic result sharing.
   `--freezetest` blocks the window 7 s to check it. Don't send the app signals to test crashes:
   macOS shows the user a "quit unexpectedly" window.
 - Unit tests (Foundation-only files):
-  `xcrun swiftc -O Catalog.swift Factory.swift Engine.swift AudioAnalysis.swift Probe.swift Controls.swift DSP.swift PluginScan.swift Names.swift Tests/main.swift -o /tmp/ve22-tests && /tmp/ve22-tests`
+  `xcrun swiftc -O Catalog.swift Factory.swift Engine.swift AudioAnalysis.swift Probe.swift Controls.swift DSP.swift PluginScan.swift Names.swift LiveSafety.swift Tests/main.swift -o /tmp/ve22-tests && /tmp/ve22-tests`
 - Older-Swift check (must pass; CI runs it): `python3 scripts/check-viewbuilder.py Studio.swift Interface.swift PlayUI.swift`
   — no more than 10 views in one SwiftUI builder block; no Swift 5.8-only APIs; macOS 12 target.
 

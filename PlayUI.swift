@@ -1353,6 +1353,7 @@ struct FaceOutput: View {
                     }
                 }
             }
+            LiveSafetyStrip(m: m)
             Spacer(minLength: 0)
         }
         .padding(12)
@@ -1750,6 +1751,46 @@ struct OutPairMeter: View {
             .buttonStyle(.plain)
             .help(m.monoCheck ? "Mono check is on: both ears get L+R, as a mono PA plays it. Click to go back to stereo."
                               : "Output, left and right as a linked pair. Click for the mono check (L+R in both ears).")
+        }
+    }
+}
+
+
+/// Stage controls under the output meters: master mute, emergency bypass, master level and
+/// what the safety limiter is doing. Mute: ⌘⇧M. Emergency bypass: ⌘⇧B.
+struct LiveSafetyStrip: View {
+    @ObservedObject var m: Studio
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Button(action: { m.setMasterMuted(!m.masterMuted) }) {
+                    Text(m.masterMuted ? "MUTED" : "MUTE").font(.system(size: 10, weight: .heavy))
+                        .foregroundColor(m.masterMuted ? .white : Face.ink)
+                        .frame(width: 58, height: 22)
+                        .background(RoundedRectangle(cornerRadius: 5).fill(m.masterMuted ? Color.red : Color.white.opacity(0.12)))
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut("m", modifiers: [.command, .shift])
+                .help("Master mute (⌘⇧M): fades the output out in 10 ms.")
+                Button(action: { m.setEmergencyBypass(!m.emergencyBypass) }) {
+                    Text(m.emergencyBypass ? "DRY" : "BYPASS").font(.system(size: 10, weight: .heavy))
+                        .foregroundColor(m.emergencyBypass ? .black : Face.ink)
+                        .frame(width: 58, height: 22)
+                        .background(RoundedRectangle(cornerRadius: 5).fill(m.emergencyBypass ? Color.orange : Color.white.opacity(0.12)))
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut("b", modifiers: [.command, .shift])
+                .help("Emergency bypass (⌘⇧B): your mic goes around every plug-in with a 20 ms crossfade, and the audio keeps running.")
+                Text(m.masterDB <= -60 ? "−∞" : String(format: "%+.0f dB", m.masterDB))
+                    .font(.system(size: 10, weight: .bold).monospacedDigit()).foregroundColor(Face.dim)
+            }
+            Slider(value: Binding(get: { m.masterDB }, set: { m.setMasterDB(($0 * 2).rounded() / 2) }), in: -60...12)
+                .controlSize(.mini)
+                .help("Master output level, after every effect (the limiter comes after it).")
+            Text(m.audioRunning && m.outputStats.reductionDB > 0.1 ? String(format: "Limiter −%.1f dB", m.outputStats.reductionDB)
+                 : (m.limiterOn ? String(format: "Limiter %.1f dBFS", m.limiterCeilingDB) : "Limiter off"))
+                .font(.system(size: 9, weight: .semibold)).foregroundColor(m.outputStats.reductionDB > 3 ? .orange : Face.dim)
         }
     }
 }
