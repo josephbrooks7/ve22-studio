@@ -978,6 +978,9 @@ final class FeedbackGuard {
     private var stateR = [Float](repeating: 0, count: FeedbackGuard.maxNotches * 4)
 
     func unmute() { muted = false; filled = 0 }
+    /// Frames left in which nothing counts as feedback: the first 1.5 s after the audio starts (or
+    /// the sample rate changes) bring clicks and settling that once muted the output by mistake.
+    private var graceFrames = -1
 
     /// Input side: the mic block's level, so feedback is only called while the mic hears it.
     func noteMic(_ p: UnsafePointer<Float>, _ n: Int) {
@@ -1029,6 +1032,8 @@ final class FeedbackGuard {
     /// Audio thread: checks and applies the protection to the output block.
     func process(_ l: UnsafeMutablePointer<Float>, _ r: UnsafeMutablePointer<Float>, _ n: Int, sampleRate: Double) {
         guard n > 1 else { return }
+        if graceFrames < 0 { graceFrames = Int(1.5 * sampleRate) }
+        if graceFrames > 0 { graceFrames = max(0, graceFrames - n); return }
         if notchCount > 0 { notch(l, n, &stateL); notch(r, n, &stateR) }
         var sum: Float = 0, crossings = 0
         for i in 0..<n {
@@ -1097,9 +1102,11 @@ extension FeedbackGuard {
         defer { l.deallocate(); r.deallocate() }
         var k = 0
         var last: Float = 0
-        let total = Int(seconds * rate)
+        // Quiet first through the guard's 1.5 s start-up grace, then the signal from its own time 0.
+        let pre = Int(1.5 * rate) / n * n + n
+        let total = Int(seconds * rate) + pre
         while k < total {
-            for i in 0..<n { let v = signal(k + i); l[i] = v; r[i] = v }
+            for i in 0..<n { let t = k + i; let v = t < pre ? 0 : signal(t - pre); l[i] = v; r[i] = v }
             g.micLevel = mic
             g.process(l, r, n, sampleRate: rate)
             var sum: Float = 0
@@ -1128,6 +1135,19 @@ extension FeedbackGuard {
                String(format: "%d notch(es), first at %.0f Hz, muted %@, ringing now %.1f dB", a.notchCount, a.notchFrequencies[0], a.muted ? "yes" : "no", 20 * log10(max(aOut, 1e-9))))
         let (b, _) = simulate(notch: false, seconds: 3, mic: 0.3) { sine(2100, $0) }
         report("normal mode: ringing mutes the output", b.muted, "muted \(b.muted)")
+        // The first 1.5 s after the audio starts (a device or sample-rate switch clicks) never mutes.
+        let g = FeedbackGuard()
+        let n = 256
+        let l = UnsafeMutablePointer<Float>.allocate(capacity: n), r = UnsafeMutablePointer<Float>.allocate(capacity: n)
+        var k = 0
+        while k < Int(1.4 * 44100) {
+            for i in 0..<n { let v = sine(2100, k + i, 1.5); l[i] = v; r[i] = v }
+            g.micLevel = 0.3
+            g.process(l, r, n, sampleRate: 44100)
+            k += n
+        }
+        l.deallocate(); r.deallocate()
+        report("a loud start (rate switch) doesn't mute", !g.muted && g.tripped == 0, "muted \(g.muted), tripped \(g.tripped)")
         // A long reverb tail on a held note: steady pitch fading 30 dB a second, the mic quiet.
         let (c, _) = simulate(notch: true, seconds: 3, mic: 0.005) { k in
             let fade: Float = pow(10, -1.5 * Float(k) / 44100)

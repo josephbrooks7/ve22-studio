@@ -372,6 +372,7 @@ struct Header: View {
             }
             MicModeSwitch(m: m, width: 160)
             NoiseQuickToggle(m: m)
+            LowDelayToggle(m: m)
             Picker("Mode", selection: Binding(get: { m.appMode }, set: { m.setAppMode($0) })) {
                 ForEach(AppMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
             }

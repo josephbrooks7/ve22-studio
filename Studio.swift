@@ -719,6 +719,22 @@ final class Studio: ObservableObject {
     @Published var slotActivity: [UUID: Float] = [:]
     /// Each plug-in's delay in ms (measured or reported, whichever is longer), for its tile.
     @Published var slotDelays: [UUID: Double] = [:]
+    /// "Low delay": switch on each plug-in's own low-latency setting when it has one (Auto-Tune Pro's
+    /// Latency Removal: 60.8 → 2.8 ms measured). On by default; applied when the plug-in loads.
+    @Published var lowDelayPlugins = UserDefaults.standard.object(forKey: "VE22LowDelayPlugins") as? Bool ?? true
+    func setLowDelayPlugins(_ on: Bool) {
+        lowDelayPlugins = on
+        PluginChain.lowDelayPlugins = on
+        UserDefaults.standard.set(on, forKey: "VE22LowDelayPlugins")
+        record("Low delay plug-in settings \(on ? "on" : "off")")
+        restartAudioIfRunning()
+    }
+    /// What you hear: mic to ears, in ms (devices, buffers and plug-ins), while monitoring.
+    var totalDelayMs: Double? {
+        guard audioRunning else { return nil }
+        let h = audioHealth
+        return (h.hardware + h.buffering) * 1000 + ((router.before?.latency ?? 0) + (router.after?.latency ?? 0)) * 1000
+    }
     /// The last delay measured for each plug-in (by plug-in id), kept between runs so the tile
     /// shows it before monitoring starts.
     @Published var knownDelays: [String: Double] = (UserDefaults.standard.dictionary(forKey: "VE22KnownDelays") as? [String: Double]) ?? [:]
@@ -733,6 +749,7 @@ final class Studio: ObservableObject {
     /// What the running audio does with the chain, 10 times a second (a timer, so it runs without a window too).
     func watchChain() {
         guard audioRunning else { return }
+        followPluginDelays()
         followSpeakerSetup()
         if let n = router.noise, noise.level != .off || noise.lowCut { noiseStats = n.left.stats }
         let slots = (router.before?.slots ?? []) + (router.after?.slots ?? [])
@@ -763,7 +780,7 @@ final class Studio: ObservableObject {
         }
         let total = ((router.before?.latency ?? 0) + (router.after?.latency ?? 0)) * 1000
         var live = hostable.isEmpty ? "" : processing == 0 ? "Chain: not in audio path" : "Chain: \(processing) plug-in\(processing == 1 ? "" : "s") processing"
-        if !live.isEmpty && total >= 0.5 { live += String(format: " · +%.1f ms delay, compensated", total) }
+        if !live.isEmpty && total >= 0.5 { live += String(format: " · plug-ins make you %.0f ms late", total) }
         if activity != slotActivity { slotActivity = activity }
         if notes != slotNotes { slotNotes = notes }
         if live != chainLive { chainLive = live }
@@ -786,6 +803,8 @@ final class Studio: ObservableObject {
         }
         let outDiff = router.finish.takeDiff()
         line += outDiff > 1e-7 ? String(format: " | at the output L/R differ %.0f dB", 20 * log10(outDiff)) : " | at the output L = R"
+        if router.feedback.muted { line += " | MUTED by the feedback guard" }
+        if let t = totalDelayMs { line += String(format: " | mic to ears %.0f ms", t) }
         print(line + " | " + (live.isEmpty ? "no plug-ins in the chain" : live))
         fflush(stdout)
     }
@@ -2719,6 +2738,8 @@ final class Studio: ObservableObject {
                 router.noiseProfile = noiseStore.profiles[sourceUID]
                 notchesSeen = 0
                 feedbackMuted = false
+                // A new start clears the mute: a feedback message left from before would say otherwise.
+                if protectionNotice.hasPrefix("Feedback detected") { protectionNotice = "" }
                 try router.start(route)
                 audioRunning = true
                 chainTimer?.invalidate()
@@ -5226,3 +5247,48 @@ struct PathLabelRow: View {
 
 
 
+
+
+extension Studio {
+    /// While monitoring: a plug-in whose reported delay changes (Auto-Tune's Low Latency button, a
+    /// look-ahead knob) gets its new delay — the click measured at load no longer applies.
+    func followPluginDelays() {
+        for c in [beforeChain, afterChain].compactMap({ $0 }) {
+            var changed = false
+            for slot in c.slots where abs(slot.unit.latency - slot.reportedAtLoad) > 0.0005 {
+                let was = Double(slot.delayFrames(sampleRate: c.sampleRate)) / c.sampleRate * 1000
+                slot.reportedAtLoad = slot.unit.latency
+                slot.measuredFrames = -1
+                changed = true
+                record(String(format: "%@ now delays %.1f ms (was %.1f ms)", slot.item.plugin.name,
+                              Double(slot.delayFrames(sampleRate: c.sampleRate)) / c.sampleRate * 1000, was))
+            }
+            if changed { c.updateCompensation() }
+        }
+    }
+}
+
+
+/// Next to the "I": your total delay (mic to ears) and the Low delay switch for plug-ins.
+struct LowDelayToggle: View {
+    @ObservedObject var m: Studio
+
+    private var delayText: String {
+        guard let ms = m.totalDelayMs else { return m.lowDelayPlugins ? "Low delay" : "Low delay off" }
+        return String(format: "%@ · %.0f ms", m.lowDelayPlugins ? "Low delay" : "Low delay off", ms)
+    }
+
+    var body: some View {
+        Button(action: { m.setLowDelayPlugins(!m.lowDelayPlugins) }) {
+            HStack(spacing: 4) {
+                Image(systemName: "bolt.fill")
+                Text(delayText).font(.caption.bold().monospacedDigit())
+            }
+            .foregroundColor(m.lowDelayPlugins ? ((m.totalDelayMs ?? 0) > 30 ? .orange : .green) : .secondary)
+        }
+        .buttonStyle(.plain)
+        .help(m.lowDelayPlugins
+              ? "Low delay is on: plug-ins that have their own low-latency setting use it (Auto-Tune Pro: Latency Removal, about 3 ms instead of 61). The number is how late you hear yourself, mic to ears. Click to turn it off (best tracking quality, more delay)."
+              : "Low delay is off: plug-ins use their normal (higher-quality, slower) settings. Click to turn it on.")
+    }
+}

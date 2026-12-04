@@ -136,6 +136,14 @@ Results are also uploaded to Supabase project `ihtmurlzfwlwzxrmwtqt`, table
   audience must hear every effect, so nothing is ever bypassed for its delay (not by Low Latency Mode
   either, and it never turns on by itself). Over 10 ms the tile turns orange and the status says "Late: …"
   with a tip to use the plug-in's own low-latency setting. GW MixCentric (m) 81.6 ms, Auto-Tune Pro 60.5 ms.
+- "Low delay" (next to the "I", on by default, `PluginChain.applyLowDelay`): before a plug-in starts, its own
+  low-latency parameter is switched on ("Latency Removal", "Low Latency"…). Auto-Tune Pro: 60.8 → 2.8 ms
+  measured, though it keeps reporting 60.5 — so the measured delay wins over the reported one. The switch
+  shows mic-to-ears delay (`totalDelayMs`). Compensation can't make a plug-in's output earlier: for live
+  monitoring only the plug-in's own low-latency mode removes the echo.
+- Feedback guard: ignores the first 1.5 s after audio starts (a sample-rate switch clicked loudly and muted
+  the output by mistake); a restart clears a leftover "Feedback detected" message. `--chainlog` shows
+  "MUTED by the feedback guard" and "mic to ears N ms".
 - Mono/stereo: the output ends in `OutputFinish` (mono-sum check, L/R meters, width); a pair whose right
   channel doesn't exist gets L+R; inputs are labelled Mono / Stereo (linked) / Dual mono (independent,
   own right-side gain).

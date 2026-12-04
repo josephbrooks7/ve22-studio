@@ -248,7 +248,9 @@ final class PluginChain {
         /// The plug-in's delay in frames: what it reports or what was measured, whichever is
         /// longer (some report none), plus silence it got at the start for reading ahead.
         func delayFrames(sampleRate: Double) -> Int {
-            max(Int((max(0, unit.latency) * sampleRate).rounded()), measuredFrames) + paddedFrames
+            // The measured delay when there is one (Auto-Tune keeps reporting 60.5 ms with Latency
+            // Removal on, measured 2.5); what it reports when it wasn't measured (delays, reverbs).
+            (measuredFrames >= 0 ? measuredFrames : Int((max(0, unit.latency) * sampleRate).rounded())) + paddedFrames
         }
         /// The dry signal, delayed to line up with the plug-in's output: bypassing or crossfading
         /// a plug-in with delay then neither jumps in time nor doubles the sound.
@@ -287,6 +289,23 @@ final class PluginChain {
     }()
     let sampleRate: Double
     private(set) var slots: [Slot]
+    /// Turn on plug-ins' own low-latency settings as they load (Studio.lowDelayPlugins).
+    static var lowDelayPlugins = UserDefaults.standard.object(forKey: "VE22LowDelayPlugins") as? Bool ?? true
+
+    /// A plug-in's own low-latency switches, by name (Auto-Tune Pro: "Latency Removal"). Set before
+    /// the plug-in starts: Auto-Tune only takes it when its resources are allocated.
+    static func applyLowDelay(_ unit: AUAudioUnit) -> [String] {
+        var set: [String] = []
+        for p in unit.parameterTree?.allParameters ?? [] {
+            let n = p.displayName.lowercased()
+            guard ["latency removal", "low latency", "zero latency", "low-latency", "realtime mode", "real-time mode"].contains(where: n.contains),
+                  p.maxValue <= 1.0001, p.minValue >= 0 else { continue }
+            let v: AUValue = lowDelayPlugins ? p.maxValue : p.minValue
+            if p.value != v { p.value = v }
+            set.append(p.displayName)
+        }
+        return set
+    }
     private var sampleTime: Double = 0
     private let dryL = UnsafeMutablePointer<Float>.allocate(capacity: 4096)
     private let dryR = UnsafeMutablePointer<Float>.allocate(capacity: 4096)
@@ -337,6 +356,7 @@ final class PluginChain {
                         // The layout the plug-in's name declares comes first: a Waves "(m)" can accept
                         // stereo, then fill only the left side (the right plays stale audio: a buzz).
                         var outFormat = format, lastError: Error?
+                        _ = PluginChain.applyLowDelay(unit)
                         let version = PluginLicenses.channelVersion(item.plugin)
                         let layouts: [(AVAudioFormat, AVAudioFormat)] =
                             version == "m" || version == "mono" ? [(mono, mono), (mono, format), (format, format)]

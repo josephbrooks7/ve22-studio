@@ -1651,6 +1651,7 @@ struct PluginTopBar: View {
             DeviceMenu(m: m)
             MicModeSwitch(m: m, width: 150)
             NoiseQuickToggle(m: m)
+            LowDelayToggle(m: m)
         }
     }
 
