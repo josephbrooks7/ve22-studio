@@ -1294,8 +1294,8 @@ struct FaceOutput: View {
         VStack(alignment: .leading, spacing: 12) {
             FaceHeader(title: "Output")
             HStack(alignment: .top, spacing: 10) {
-                if m.audioMode == .pedal { LevelMeter(level: m.sourceLevel, label: "IN").frame(height: 140) }
-                LevelMeter(level: m.audioMode == .pedal ? m.returnLevel : m.sourceLevel, label: "OUT").frame(height: 140)
+                LevelMeter(level: m.sourceLevel, label: "IN").frame(height: 140)
+                LevelMeter(level: m.returnLevel, label: "OUT").frame(height: 140)
                 Spacer(minLength: 0)
                 VStack(spacing: 4) {
                     ZStack {

@@ -287,7 +287,7 @@ final class Studio: ObservableObject {
     @Published var running = false
     @Published var checks = 0
     @Published var replies = 0
-    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.1"
+    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.2"
     let updateURL = "https://github.com/josephbrooks7/ve22-studio/releases/latest/download/manifest.json"
     @Published var updateStatus = "No release feed configured"
     private var connectionMonitor: AnyCancellable?
@@ -697,6 +697,8 @@ final class Studio: ObservableObject {
     @Published var feedbackProtection = UserDefaults.standard.object(forKey: "VE22FeedbackGuard") as? Bool ?? true
     /// Raise the buffer or bypass the heaviest plug-in instead of breaking up.
     @Published var cpuGuard = UserDefaults.standard.object(forKey: "VE22CPUGuard") as? Bool ?? true
+    /// The app's own input gain in dB, applied right after the mic.
+    @Published var inputTrimDB: Double = UserDefaults.standard.double(forKey: "VE22InputTrim")
     @Published var protectionNotice = ""
     @Published var feedbackMuted = false
     @Published var micClipping = false
@@ -1137,6 +1139,7 @@ final class Studio: ObservableObject {
                                    returnPair: returnPair, monitor: monitor, monitorPair: monitorPair, mode: audioMode, processor: processor,
                                    before: beforeChain, after: afterChain, bufferFrames: bufferChoice, adaptive: autoLatency)
             do {
+                router.inputGain = Float(pow(10, inputTrimDB / 20))
                 router.feedbackProtection = feedbackProtection
                 feedbackMuted = false
                 try router.start(route)
@@ -1220,6 +1223,12 @@ final class Studio: ObservableObject {
         if let cpu = cpu { cpuGuard = cpu; UserDefaults.standard.set(cpu, forKey: "VE22CPUGuard") }
     }
 
+    func setInputTrim(_ db: Double) {
+        inputTrimDB = max(-24, min(12, db))
+        UserDefaults.standard.set(inputTrimDB, forKey: "VE22InputTrim")
+        router.inputGain = Float(pow(10, inputTrimDB / 20))
+    }
+
     func unmuteFeedback() {
         router.feedback.unmute()
         feedbackMuted = false
@@ -1249,6 +1258,11 @@ final class Studio: ObservableObject {
             if autoGain, let id = audioDevice(sourceUID)?.id, let volume = AudioDevices.inputVolume(id), volume > 0.06,
                AudioDevices.setInputVolume(id, volume * 0.7) {
                 notice(String(format: "Your mic was clipping, so the Mac's input level went down to %.0f%%. If it still clips, turn down the gain knob on your interface or mic.", volume * 70))
+            } else if autoGain && inputTrimDB > -24 {
+                // The device has no input level the Mac can set: turn down the app's own input gain
+                // so the plug-ins and the VE-22 aren't driven into distortion.
+                setInputTrim(inputTrimDB - 3)
+                notice(String(format: "Your mic is clipping and this device's level can't be changed from the Mac, so the app's input gain went down to %.0f dB. That stops the distortion growing in the effects; for a clean sound also turn down the gain on the mic or interface.", inputTrimDB))
             } else {
                 notice("Your mic is clipping (peaks at \(peak >= 0.999 ? "0" : String(format: "%.0f", 20 * log10(Double(max(peak, 0.0001))))) dB). Turn down the gain knob on your interface or mic — clipping can't be undone after it happens.")
             }
@@ -1401,7 +1415,9 @@ final class Studio: ObservableObject {
         audioCheck = entry.report
         record("Audio check: " + entry.report.replacingOccurrences(of: "\n", with: " "))
         uploadResults("latency")
-        if checkStartedAudio { stopAudio() }
+        // The check is done: stop the audio, as asked.
+        stopAudio()
+        audioCheck += "\nAudio stopped. Press Listen (or Start) to play again."
     }
 
     /// Times a click from the output back into the input: through the VE-22
@@ -2439,7 +2455,14 @@ struct AudioView: View {
                 Button("Refresh") { m.refreshDevices() }.disabled(m.audioRunning)
             }
             meter("Mic", m.sourceLevel)
-            if m.audioMode == .pedal { meter("From VE-22", m.returnLevel) }
+            meter(m.audioMode == .pedal ? "From VE-22" : "Output", m.returnLevel)
+            HStack {
+                Text("Input gain").frame(width: 90, alignment: .leading)
+                Slider(value: Binding(get: { m.inputTrimDB }, set: { m.setInputTrim(($0 * 2).rounded() / 2) }), in: -24...12).frame(width: 260)
+                Text(String(format: "%+.1f dB", m.inputTrimDB)).monospacedDigit().frame(width: 70)
+                Button("0 dB") { m.setInputTrim(0) }.buttonStyle(.borderless)
+            }
+            .help("The app's own gain right after the mic. The mic's real gain is on your interface or in System Settings › Sound.")
             Text(m.audioStatus).font(.caption).foregroundColor(.secondary)
         }
     }
@@ -2689,6 +2712,9 @@ struct LatencyCard: View {
                 Text(String(format: "%@ adds %.1f ms (look-ahead). Its own low-latency setting or Low Latency Mode removes it.",
                             item.element.name, item.element.seconds * 1000))
                     .font(.caption).foregroundColor(.orange)
+            }
+            if !m.lowLatencyMode && h.plugins > 0.005 {
+                Button("Turn on Low Latency Mode (saves \(Int(h.plugins * 1000)) ms)") { m.setLowLatencyMode(true) }
             }
             Text(String(format: "%d Hz%@ • devices and buffers %.1f ms • between devices %.1f ms • plug-ins %.1f ms • %d dropouts • processing %.0f%% (peak %.0f%%)",
                         Int(h.sampleRate), h.converting ? " (converting)" : "", h.hardware * 1000, h.buffering * 1000, h.plugins * 1000, h.underruns,

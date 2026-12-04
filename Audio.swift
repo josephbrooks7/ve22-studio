@@ -156,10 +156,16 @@ enum AudioDevices {
         return total
     }
 
-    /// The Mac's own input level for the device (0–1), when it has one.
+    /// The Mac's own input level for the device (0–1), when it has one. Some
+    /// devices keep it on the whole device, others on each channel.
+    private static func volumeAddresses(_ id: AudioDeviceID) -> [AudioObjectPropertyAddress] {
+        [kAudioObjectPropertyElementMain, 1, 2].map {
+            AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyVolumeScalar, mScope: kAudioObjectPropertyScopeInput, mElement: $0)
+        }.filter { addr in var a = addr; return AudioObjectHasProperty(id, &a) }
+    }
+
     static func inputVolume(_ id: AudioDeviceID) -> Float? {
-        var addr = address(kAudioDevicePropertyVolumeScalar, kAudioObjectPropertyScopeInput)
-        guard AudioObjectHasProperty(id, &addr) else { return nil }
+        guard var addr = volumeAddresses(id).first else { return nil }
         var value = Float32(0)
         var size = UInt32(MemoryLayout<Float32>.size)
         guard AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &value) == noErr else { return nil }
@@ -168,11 +174,14 @@ enum AudioDevices {
 
     @discardableResult
     static func setInputVolume(_ id: AudioDeviceID, _ volume: Float) -> Bool {
-        var addr = address(kAudioDevicePropertyVolumeScalar, kAudioObjectPropertyScopeInput)
-        var settable: DarwinBoolean = false
-        guard AudioObjectHasProperty(id, &addr), AudioObjectIsPropertySettable(id, &addr, &settable) == noErr, settable.boolValue else { return false }
-        var value = Float32(max(0, min(1, volume)))
-        return AudioObjectSetPropertyData(id, &addr, 0, nil, UInt32(MemoryLayout<Float32>.size), &value) == noErr
+        var changed = false
+        for var addr in volumeAddresses(id) {
+            var settable: DarwinBoolean = false
+            guard AudioObjectIsPropertySettable(id, &addr, &settable) == noErr, settable.boolValue else { continue }
+            var value = Float32(max(0, min(1, volume)))
+            if AudioObjectSetPropertyData(id, &addr, 0, nil, UInt32(MemoryLayout<Float32>.size), &value) == noErr { changed = true }
+        }
+        return changed
     }
 
     /// Bluetooth adds a lot of delay that no setting can remove.
@@ -870,10 +879,18 @@ final class AudioRouter {
     private(set) var inputWatch = InputWatch()
     private(set) var feedback = FeedbackGuard()
     var feedbackProtection = true
+    /// The app's own input gain, applied right after the mic (1 = 0 dB).
+    private let gainBox = UnsafeMutablePointer<Float>.allocate(capacity: 1)
+    var inputGain: Float {
+        get { gainBox.pointee }
+        set { gainBox.pointee = max(0, min(4, newValue)) }
+    }
     /// Envelopes for measuring delay from the sound: mic in, pedal return, output.
     private(set) var inLog: EnvelopeLog?
     private(set) var backLog: EnvelopeLog?
     private(set) var outLog: EnvelopeLog?
+
+    init() { gainBox.initialize(to: 1) }
 
     /// The input device's sample rate, needed before starting the virtual pedal.
     static func sampleRate(of device: AudioDevice) -> Double { device.sampleRate > 0 ? device.sampleRate : 48000 }
@@ -881,6 +898,16 @@ final class AudioRouter {
     private static func seconds(_ device: AudioDevice, input: Bool) -> Double {
         let rate = max(1, AudioDevices.currentRate(device.id))
         return Double(AudioDevices.latencyFrames(device.id, input: input) + AudioDevices.bufferFrames(device.id)) / rate
+    }
+
+    /// Copies the mic into left and right with the app's input gain.
+    private static func copy(_ p: UnsafePointer<Float>, _ gain: Float, _ l: UnsafeMutablePointer<Float>, _ r: UnsafeMutablePointer<Float>, _ n: Int) {
+        if gain == 1 {
+            memcpy(l, p, n * 4)
+            memcpy(r, p, n * 4)
+        } else {
+            for i in 0..<n { let v = p[i] * gain; l[i] = v; r[i] = v }
+        }
     }
 
     /// Runs a block of audio through the plug-ins and the virtual pedal in
@@ -913,6 +940,7 @@ final class AudioRouter {
         feedback = FeedbackGuard()
         feedback.enabled = feedbackProtection
         let watch = inputWatch, guardian = feedback
+        let gain = gainBox
         var h = AudioHealth()
         h.bufferFrames = route.bufferFrames
         h.plugins = (route.before?.latency ?? 0) + (route.after?.latency ?? 0)
@@ -935,16 +963,17 @@ final class AudioRouter {
             let channel = min(route.sourceChannel, io.inputChannels - 1)
             let loadMeter = load
             let duplexRate = io.sampleRate
+            let outMeter = returnMeter
             io.process = { buffers, l, r, n, _ in
                 let began = mach_absolute_time()
                 defer { loadMeter.note(start: began, frames: n, sampleRate: duplexRate) }
                 guard let p = buffers[channel].mData?.assumingMemoryBound(to: Float.self) else { return }
                 meter.note(p, n)
                 watch.note(p, n)
-                memcpy(l, p, n * 4)
-                memcpy(r, p, n * 4)
+                AudioRouter.copy(p, gain.pointee, l, r, n)
                 AudioRouter.run(l, r, mono, n, before: before, processor: processor, after: after)
                 guardian.process(l, r, n, sampleRate: duplexRate)
+                outMeter.note(l, n)
             }
             units = [io]
             inputSampleRate = io.sampleRate
@@ -981,8 +1010,8 @@ final class AudioRouter {
                 guard let p = buffers[channel].mData?.assumingMemoryBound(to: Float.self) else { return }
                 inLog.add(p, frames: n, hostTime: host)
                 watch.note(p, n)
-                memcpy(left, p, n * 4)
-                memcpy(right, p, n * 4)
+                meter.note(p, n)
+                AudioRouter.copy(p, gain.pointee, left, right, n)
                 AudioRouter.run(left, right, mono, n, before: before, processor: processor, after: after)
                 ring.write(left: left, right: right, frames: n)
                 loadMeter.note(start: began, frames: n, sampleRate: captureRate)
@@ -1014,8 +1043,8 @@ final class AudioRouter {
                 guard let p = buffers[channel].mData?.assumingMemoryBound(to: Float.self) else { return }
                 inLog.add(p, frames: n, hostTime: host)
                 watch.note(p, n)
-                memcpy(left, p, n * 4)
-                memcpy(right, p, n * 4)
+                meter.note(p, n)
+                AudioRouter.copy(p, gain.pointee, left, right, n)
                 AudioRouter.run(left, right, mono, n, before: before, processor: nil, after: nil)
                 sendRing.write(left: left, right: right, frames: n)
                 loadMeter.note(start: began, frames: n, sampleRate: captureRate)
@@ -1073,9 +1102,12 @@ final class AudioRouter {
     }
 
     /// Peak levels since the last call: (source, pedal return).
+    /// (mic as it arrives, sound going to your ears or into the pedal's return).
     func levels() -> (Float, Float) {
-        let source = max(sourceRing?.takePeak() ?? 0, sourceMeter.take())
-        return (source, max(returnRing?.takePeak() ?? 0, returnMeter.take()))
+        let mic = sourceMeter.take()
+        let sent = sourceRing?.takePeak() ?? 0
+        let back = returnRing?.takePeak() ?? 0
+        return (mic, returnRing != nil ? back : max(sent, returnMeter.take()))
     }
 
     /// Current state, with the buffered delay averaged since the last call.
