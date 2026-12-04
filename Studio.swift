@@ -1391,7 +1391,25 @@ final class Studio: ObservableObject {
     /// Apple's voice processing runs: Voice mode, or echo cancellation in Performance.
     /// Never in Low Latency Mode or with the VE-22 pedal.
     var voiceProcessingActive: Bool {
-        audioMode != .pedal && (speakerEchoCancellation || (!lowLatencyMode && (micMode == .voice || echoCancellation)))
+        audioMode != .pedal && voiceDevicesMatch && (speakerEchoCancellation || (!lowLatencyMode && (micMode == .voice || echoCancellation)))
+    }
+
+    /// Apple's voice processing always uses the Mac's default input and output (System Settings ▸ Sound),
+    /// whatever the app picked. When those differ (Pro Tools Aggregate I/O as the default output, Dec 4)
+    /// it gives silence, so Voice mode only runs when they match the app's mic and output.
+    var voiceDevicesMatch: Bool {
+        guard let s = audioDevice(sourceUID), let o = audioDevice(monitorUID) else { return false }
+        return AudioDevices.defaultDevice(input: true) == s.id && AudioDevices.defaultDevice(input: false) == o.id
+    }
+
+    /// Why Voice mode can't run here (nil when it can).
+    var voiceModeProblem: String? {
+        guard !voiceDevicesMatch else { return nil }
+        let name = { (input: Bool) -> String in
+            let id = AudioDevices.defaultDevice(input: input)
+            return self.audioDevices.first { $0.id == id }?.name ?? "another device"
+        }
+        return "Voice mode uses the Mac's default sound devices, and they're \(name(true)) in / \(name(false)) out — not the mic and output chosen here. Staying in Performance mode. To use Voice mode, pick \(audioDevice(sourceUID)?.name ?? "your mic") and \(audioDevice(monitorUID)?.name ?? "your output") in System Settings ▸ Sound."
     }
 
     // MARK: Speaker mode
@@ -1453,6 +1471,7 @@ final class Studio: ObservableObject {
         micMode = mode
         UserDefaults.standard.set(mode.rawValue, forKey: "VE22MicMode")
         record("Mic mode: \(mode.rawValue)")
+        if (mode == .voice || echoCancellation), let problem = voiceModeProblem { notice(problem) }
         if audioRunning { stopAudio(); startAudio() }
     }
 
@@ -1461,6 +1480,7 @@ final class Studio: ObservableObject {
 
     /// A line about the mic mode for the current setup, shown under the switch.
     var micModeAdvice: String {
+        if micMode == .voice, let problem = voiceModeProblem { return problem }
         if lowLatencyMode && (micMode == .voice || echoCancellation) {
             return "Low Latency Mode is on, so voice processing is off: the mic is untouched, at 48 kHz when the devices allow it."
         }
@@ -2127,6 +2147,19 @@ final class Studio: ObservableObject {
     private func micGaveSilence() {
         micSilenced = true
         sendMicReport()
+        // Voice processing giving silence isn't the permission glitch: restarting the app can't help
+        // (it restarted itself on Dec 4 and looked like a crash). Back to Performance, and say why.
+        if router.path == "voice" {
+            micSilenced = false
+            let was = micMode
+            if micMode == .voice { micMode = .performance; UserDefaults.standard.set(MicMode.performance.rawValue, forKey: "VE22MicMode") }
+            echoCancellation = false
+            UserDefaults.standard.set(false, forKey: "VE22EchoCancel")
+            notice("\(was == .voice ? "Voice mode" : "Echo cancellation") got no sound from the mic (Apple's voice processing uses the Mac's default sound devices and input level), so the app switched back to Performance mode." + (voiceModeProblem.map { " " + $0 } ?? ""))
+            record("Voice processing gave silence: back to Performance")
+            if audioRunning { stopAudio(); startAudio() }
+            return
+        }
         let allowed = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
         let lastRestart = UserDefaults.standard.double(forKey: "VE22LastMicRestart")
         if allowed && !selfTesting && Date().timeIntervalSince1970 - lastRestart > 600 {
