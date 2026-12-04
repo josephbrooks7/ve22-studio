@@ -287,7 +287,7 @@ final class Studio: ObservableObject {
     @Published var running = false
     @Published var checks = 0
     @Published var replies = 0
-    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.9"
+    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.10"
     let updateURL = "https://github.com/josephbrooks7/ve22-studio/releases/latest/download/manifest.json"
     @Published var updateStatus = "No release feed configured"
     private var connectionMonitor: AnyCancellable?
@@ -1516,6 +1516,44 @@ final class Studio: ObservableObject {
         audioCheck += "\nInput monitoring is off again. Turn it on to hear yourself."
     }
 
+    /// A 15 ms, 1.5 kHz tone burst with soft edges: loud enough for laptop speakers.
+    static func toneBurst(sampleRate: Double) -> [Float] {
+        let n = Int(sampleRate * 0.015)
+        return (0..<n).map { i in
+            let window = 0.5 - 0.5 * cos(2 * Double.pi * Double(i) / Double(n - 1))
+            return Float(0.9 * window * sin(2 * Double.pi * 1500 * Double(i) / sampleRate))
+        }
+    }
+
+    /// Finds the tone burst in a recording by matching its shape. Returns the
+    /// delay in seconds from when it was sent, or nil if it clearly isn't there.
+    static func findBurst(in recording: [Float], sampleRate: Double) -> Double? {
+        let burst = toneBurst(sampleRate: sampleRate)
+        let sent = Int(sampleRate * VE22Analysis.clickAt)
+        let maxLag = min(recording.count - burst.count, sent + Int(sampleRate * 0.5))
+        guard maxLag > sent else { return nil }
+        var scores = [Float](repeating: 0, count: maxLag - sent)
+        let energy = burst.reduce(0) { $0 + $1 * $1 }
+        for k in 0..<scores.count {
+            let start = sent + k
+            var dot: Float = 0, power: Float = 0
+            var i = 0
+            while i < burst.count {
+                let x = recording[start + i]
+                dot += x * burst[i]
+                power += x * x
+                i += 1
+            }
+            scores[k] = power > 0 ? abs(dot) / (energy * power).squareRoot() : 0
+        }
+        guard let best = scores.indices.max(by: { scores[$0] < scores[$1] }) else { return nil }
+        let sorted = scores.sorted()
+        let typical = sorted[sorted.count / 2]
+        // The match must stand well clear of everything else.
+        guard scores[best] > 0.3, scores[best] > typical * 4 else { return nil }
+        return Double(best) / sampleRate
+    }
+
     /// Times a click from the output back into the input: through the VE-22
     /// in Hardware mode, from the speakers into the mic otherwise.
     func clickTest() {
@@ -1530,8 +1568,13 @@ final class Studio: ObservableObject {
             let wasRunning = audioRunning
             if wasRunning { stopAudio() }
             do {
-                let run = try AudioMeasurementRun(output: out, outputPair: monitorPair, input: input, inputChannel: sourceChannel) {
-                    VE22Analysis.clickSignal(sampleRate: $0, length: 1.0)
+                // Speakers can't play a tiny click well, so send a short, loud tone burst
+                // and find it in the recording by matching its shape.
+                let run = try AudioMeasurementRun(output: out, outputPair: monitorPair, input: input, inputChannel: sourceChannel) { rate in
+                    var signal = [Float](repeating: 0, count: Int(rate * 1.0))
+                    let start = Int(rate * VE22Analysis.clickAt)
+                    for (i, v) in Studio.toneBurst(sampleRate: rate).enumerated() where start + i < signal.count { signal[start + i] = v }
+                    return signal
                 }
                 measurementRun = run
                 measuring = true
@@ -1541,7 +1584,7 @@ final class Studio: ObservableObject {
                     let recording = run.finish()
                     measurementRun = nil
                     measuring = false
-                    if let l = VE22Analysis.latency(recording: recording, sampleRate: run.sampleRate) {
+                    if let l = Studio.findBurst(in: recording, sampleRate: run.sampleRate) {
                         audioCheck = String(format: "Click test: %.1f ms from %@ back into %@. This includes the air between speaker and mic (about 3 ms per metre).",
                                             l * 1000, out.name, input.name)
                         var r = AudioCheckRecord(setup: audioSetupKey, input: input.name, output: out.name, mode: "click test",
@@ -1553,7 +1596,10 @@ final class Studio: ObservableObject {
                         try? JSONEncoder().encode(audioChecks).write(to: folder.appendingPathComponent("latency-checks.json"), options: .atomic)
                         uploadResults("latency")
                     } else {
-                        audioCheck = "Click test: the mic didn't hear the click. Turn the speakers up (headphones won't reach the mic), or connect the output to the input with a cable."
+                        let heard = recording.map { abs($0) }.max() ?? 0
+                        audioCheck = heard < 0.002
+                            ? "Click test: the mic recorded silence. Check the mic's input level in System Settings › Sound and that the app is allowed to use the microphone."
+                            : "Click test: the mic didn't pick out the test tone. Turn the speakers up and keep the room quiet (headphones won't reach the mic), or connect the output to the input with a cable."
                     }
                     if wasRunning { startAudio() }
                 }
