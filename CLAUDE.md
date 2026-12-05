@@ -62,6 +62,16 @@ low-latency input monitoring, and automatic result sharing.
 
 For mono, stereo and dual-mono audio questions, read docs/audio/mono-vs-stereo.md.
 
+## The drawn pedal (PlayUI.swift, `PedalChassis`)
+
+- Drawn in Pedal.jpg's pixel coordinates (1236 × 791) and scaled by `Faceplate`; the Play page and the Pedal page
+  (`RenderedPedal`) show the same drawing. Endless encoders have no pointer; PHONES/LINE has its dot.
+  Rings glow cyan while a block is on. The printed BYPASS, MEMORY/MANUAL, WRITE and DYNAMICS are clickable
+  as their two-control combinations (a mouse can't press two). The BOSS logo is not reproduced.
+- PHONES/LINE lives only on the pedal; the Output panel's fader is the app's software master.
+- `--hovertest` also renders `ve22-pedal-off.png` / `ve22-pedal-on.png` (all blocks on, in memory only).
+- The Play top bar measures its width: below 1360 pt the logo hides and Noise / Low delay go into a ⋯ menu.
+
 ## Where the app keeps its data
 
 `~/Documents/VE22 Studio/`: `mic-report.json` (written when the mic goes silent),
