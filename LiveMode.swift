@@ -386,7 +386,11 @@ struct RecordingUI {
 }
 
 extension Studio {
-    var recordingsFolder: URL { folder.appendingPathComponent("Recordings") }
+    /// Test runs record into a temporary folder, never the user's Recordings.
+    var recordingsFolder: URL {
+        Self.silentTests ? FileManager.default.temporaryDirectory.appendingPathComponent("ve22-livetest-recordings")
+                         : folder.appendingPathComponent("Recordings")
+    }
 
     /// Outputs Live can use right now.
     var liveOutputs: [LiveOutput] { LiveDevices.outputs(audioDevices.isEmpty ? AudioDevices.all() : audioDevices) }
@@ -455,6 +459,7 @@ extension Studio {
     /// Routes to the output and sets Live's levels; the gate opens (ramping up) once the audio runs.
     private func applyLive(_ o: LiveOutput) {
         guard live.on else { return }
+        refreshDevices()
         live.output = o
         router.output.toneOn = false
         setMasterMuted(false)
@@ -494,7 +499,8 @@ extension Studio {
         guard live.on, let o = live.output, let locked = live.lockedVolume else { return }
         let c = CoreAudioVolume()
         var moved = false
-        if let v = c.volume(o.deviceUID), abs(v - locked) > 0.005 { c.setVolume(o.deviceUID, locked); moved = true }
+        // The Mac stores the volume in steps (0.80 reads back as 0.806): only a real move counts.
+        if let v = c.volume(o.deviceUID), abs(v - locked) > 0.02 { c.setVolume(o.deviceUID, locked); moved = true }
         if c.muted(o.deviceUID) == true { c.setMuted(o.deviceUID, false); moved = true }
         if moved { showLiveToast("Volume locked while Live") }
     }
@@ -903,5 +909,98 @@ extension TakeRecorder {
         }
         report("nothing dropped", rec.dryStream.dropped == 0 && rec.wetStream.dropped == 0,
                "\(rec.dryStream.dropped + rec.wetStream.dropped) frames dropped")
+    }
+}
+
+// MARK: - Live test on the real audio path (`--livetest`, silent: the output sends zeros)
+
+extension Studio {
+    func runLiveTest() {
+        LoopTest.startSilent = true   // every block sent to the device is zeros from the first one
+        func say(_ check: String, _ ok: Bool, _ detail: String) {
+            let line: [String: Any] = ["check": check, "pass": ok, "detail": detail]
+            if let d = try? JSONSerialization.data(withJSONObject: line, options: [.sortedKeys]), let t = String(data: d, encoding: .utf8) { print(t) }
+            fflush(stdout)
+        }
+        func after(_ s: Double, _ f: @escaping () -> Void) { DispatchQueue.main.asyncAfter(deadline: .now() + s, execute: f) }
+        try? FileManager.default.removeItem(at: recordingsFolder)
+        if audioDevices.isEmpty { refreshDevices() }
+        guard let jack = liveOutputs.first(where: { $0.kind == .jack }) else {
+            say("headphone jack", false, "no MacBook headphone jack among the outputs"); fflush(stdout); _exit(1)
+        }
+        let vol = CoreAudioVolume()
+        let before = (monitor: monitorUID, pair: monitorPair, buffer: bufferChoice, master: masterDB, trim: outputTrimDB, muted: masterMuted,
+                      mono: monoCheck, limiter: limiterOn, ceiling: limiterCeilingDB,
+                      volume: vol.volume(jack.deviceUID), mute: vol.muted(jack.deviceUID))
+        say("start", true, String(format: "jack %@, volume before %@, settable %@, cable %@", jack.deviceName,
+                                  before.volume.map { String(format: "%.2f", $0) } ?? "none", vol.canSetVolume(jack.deviceUID) ? "yes" : "no",
+                                  audioDevice(jack.deviceUID).map { LiveDevices.jackPlugged($0.id) ? "plugged in" : "not plugged in" } ?? "?"))
+        if !audioRunning { startAudio() }
+        after(2) { [self] in
+            startRecording()
+            startLive(jack)
+            after(2.5) { [self] in
+                let lock = live.lockedVolume
+                say("Live on", live.on && live.output == jack && audioRunning, "on \(live.on), output \(live.output?.name ?? "-"), audio \(audioRunning) (\(router.path))")
+                say("Live settings", masterDB == 0 && outputTrimDB == 0 && monoCheck && limiterOn && abs(limiterCeilingDB + 1) < 0.01 && bufferChoice <= 256
+                        && monitorUID == jack.deviceUID && monitorPair == jack.pair,
+                    "master \(masterDB), trim \(outputTrimDB), mono \(monoCheck), limiter \(limiterOn) \(limiterCeilingDB) dB, buffer \(bufferChoice), pair \(monitorPair)")
+                let now = vol.volume(jack.deviceUID)
+                if vol.canSetVolume(jack.deviceUID) {
+                    say("volume locked", lock == 0.8 && now.map { abs($0 - 0.8) < 0.02 } == true, "locked \(lock.map { "\($0)" } ?? "nil"), now \(now.map { "\($0)" } ?? "nil")")
+                } else {
+                    say("volume not settable", lock == nil && live.note != nil, "no lock, tip: \(live.note ?? "none")")
+                }
+                say("gate", live.warning != nil || router.output.gateOpen, live.warning.map { "muted: \($0)" } ?? "open (ramped up from silence)")
+                setOutputTrimDB(10)
+                let trimmed = outputTrimDB
+                setOutputTrimDB(0)
+                say("trim limited to ±6 while Live", trimmed == 6, "asked +10, got \(trimmed)")
+                toggleTestTone()
+                let toneOn = router.output.toneOn
+                toggleTestTone()
+                say("test tone", toneOn && !router.output.toneOn, "on \(toneOn), then off")
+                // The volume keys: move it, the listener must put it back.
+                if vol.canSetVolume(jack.deviceUID) { vol.setVolume(jack.deviceUID, 0.3) }
+                after(1) { [self] in
+                    if vol.canSetVolume(jack.deviceUID) {
+                        let v = vol.volume(jack.deviceUID) ?? -1
+                        say("volume keys put back", abs(v - 0.8) < 0.02 && live.toast == "Volume locked while Live", String(format: "set 0.30 → %.2f, toast: %@", v, live.toast ?? "none"))
+                    }
+                    stopRecording()
+                    let files = recording.lastFiles
+                    var details: [String] = []
+                    var ok = files.count == 2
+                    for url in files {
+                        if let f = try? AVAudioFile(forReading: url), let b = AVAudioPCMBuffer(pcmFormat: f.processingFormat, frameCapacity: AVAudioFrameCount(f.length)),
+                           (try? f.read(into: b)) != nil, let ch = b.floatChannelData {
+                            var peak: Float = 0
+                            for i in 0..<Int(b.frameLength) { peak = max(peak, abs(ch[0][i]), abs(ch[1][i])) }
+                            let secs = Double(f.length) / f.fileFormat.sampleRate
+                            ok = ok && secs > 3 && peak > 0 && peak.isFinite
+                            details.append(String(format: "%@ %.1f s, peak %.1f dBFS", url.lastPathComponent, secs, 20 * log10(Double(max(peak, 1e-9)))))
+                        } else { ok = false; details.append("\(url.lastPathComponent) unreadable") }
+                    }
+                    say("recording", ok, details.joined(separator: "; ") + ", \(recording.dropped) dropped")
+                    stopLive()
+                    after(1.5) { [self] in
+                        let v = vol.volume(jack.deviceUID), m = vol.muted(jack.deviceUID)
+                        say("Live off", !live.on && LiveStore.load(.standard) == nil, "on \(live.on), saved state cleared \(LiveStore.load(.standard) == nil)")
+                        say("settings back", monitorUID == before.monitor && monitorPair == before.pair && bufferChoice == before.buffer && masterDB == before.master
+                                && outputTrimDB == before.trim && masterMuted == before.muted && monoCheck == before.mono && limiterOn == before.limiter
+                                && limiterCeilingDB == before.ceiling,
+                            "monitor \(monitorUID == before.monitor), pair \(monitorPair), buffer \(bufferChoice), master \(masterDB), trim \(outputTrimDB), mono \(monoCheck), limiter \(limiterOn)")
+                        say("volume back", v.map { a in before.volume.map { abs(a - $0) < 0.01 } ?? true } ?? (before.volume == nil) && m == before.mute,
+                            "volume \(v.map { String(format: "%.2f", $0) } ?? "nil") (was \(before.volume.map { String(format: "%.2f", $0) } ?? "nil")), mute \(m.map { "\($0)" } ?? "nil") (was \(before.mute.map { "\($0)" } ?? "nil"))")
+                        let sent = router.loopTest.map { Double(20 * log10(max($0.sentPeak, 1e-12))) } ?? -240
+                        say("silent", sent < -200 && LoopTest.startSilent, String(format: "sent to the device %.0f dBFS (raw peak %g, silence switch %@, loop %@)", sent,
+                            Double(router.loopTest?.sentPeak ?? -1), LoopTest.startSilent ? "on" : "off", router.loopTest == nil ? "none" : "running"))
+                        try? FileManager.default.removeItem(at: recordingsFolder)
+                        stopAudio()
+                        after(0.5) { _exit(0) }
+                    }
+                }
+            }
+        }
     }
 }

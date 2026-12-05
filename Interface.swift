@@ -63,6 +63,10 @@ import UniformTypeIdentifiers
                 OutputFinish.selfTest(); fflush(stdout); _exit(0)
             }
         }
+        // `VE22Studio --livetest`: Live and Record on the real audio path, silent (needs `open` for the mic).
+        if CommandLine.arguments.contains("--livetest") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { Studio.shared.runLiveTest() }
+        }
         // `VE22Studio --recordtest`: the background recorder offline (no audio device), and the outputs Live would offer.
         if CommandLine.arguments.contains("--recordtest") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {

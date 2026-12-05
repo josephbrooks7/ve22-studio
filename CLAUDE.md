@@ -190,6 +190,9 @@ Results are also uploaded to Supabase project `ihtmurlzfwlwzxrmwtqt`, table
 - Record: dry mic (after input gain, before noise removal/plug-ins/pedal) and processed vocal (after the chain,
   before the fader/Live level) as two 32-bit float WAVs in `~/Documents/VE22 Studio/Recordings/`; lock-free buffer,
   written on a background queue. `--recordtest` checks it offline and lists the outputs Live would offer.
+- `--livetest` (app closed, through `open`): monitoring + Record + Live on the jack on the real path, silent; checks
+  settings, the volume lock (moves it to 0.30, expects 0.80 back; the Mac reads 0.80 as 0.806), the recording, and
+  that Live off restores everything. It changes the Mac volume briefly and puts it back.
 
 ## Testing checklist (before asking the user to try things)
 
