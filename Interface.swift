@@ -999,24 +999,33 @@ struct ChainRack: View {
                 HStack(spacing: 10) {
                     endPill("Input", "mic.fill")
                     arrow
-                    ForEach(Array(m.chainLayout.enumerated()), id: \.offset) { index, cell in
-                        RackCell(m: m, index: index, cell: cell, drag: drag)
+                    ForEach(visibleCells, id: \.self) { index in
+                        RackCell(m: m, index: index, cell: m.chainLayout[index], drag: drag)
                         arrow
                     }
-                    addSlotButton
-                    arrow
+                    if m.chainLayout.last?.isEmpty != true {
+                        addSlotButton
+                        arrow
+                    }
                     endPill("Output", "headphones")
                 }
                 .padding(.vertical, 8).padding(.horizontal, 4)
                 .coordinateSpace(name: RackDragState.space)
             }
-            Text("Click an empty slot to pick a plug-in, or drag plug-ins in from the library. Drag slots to reorder. Plug-ins left of the VE-22 run before it, right of it after.")
+            Text("Click Add plug-in to pick one, or drag plug-ins in from the library. Drag slots to reorder. Plug-ins left of the VE-22 run before it, right of it after.")
                 .font(.caption).foregroundColor(.secondary)
         }
         .onAppear {
             m.fixLayout()
             if m.plugins.isEmpty { m.scanPlugins() }
         }
+    }
+
+    /// The rack's cells, with each run of empty slots shown as one "Add plug-in" slot: filling it shows the
+    /// next one, so the chain grows as plug-ins are added. (The layout keeps its empty cells: they mark
+    /// where a plug-in goes before or after the VE-22.)
+    private var visibleCells: [Int] {
+        m.chainLayout.indices.filter { i in !m.chainLayout[i].isEmpty || i == 0 || !m.chainLayout[i - 1].isEmpty }
     }
 
     private var arrow: some View {

@@ -194,7 +194,7 @@ final class LiveWatch {
 
 /// Records while you perform: the dry mic (right after input gain, before noise removal, plug-ins and the
 /// pedal) and the processed vocal (after the chain, before the master fader and Live's level), each as a
-/// 32-bit float stereo WAV — a float file can't clip, so the recording level is always safe and the live
+/// 32-bit float stereo WAV — a float file keeps the app's headroom above 0 dBFS (it can't undo clipping that happened before the app — preamp or converter) and the live
 /// level never changes it. The audio thread only copies into a lock-free buffer (one writer, one reader:
 /// neither ever waits for the other); a background queue writes the files.
 final class TakeRecorder {
@@ -837,7 +837,7 @@ struct RecordPanel: View {
                 RecordLevel(label: "Dry", level: m.recording.dryPeak)
                 RecordLevel(label: "Processed", level: m.recording.wetPeak)
             }
-            Text(m.recording.message ?? "Dry mic + processed vocal · two WAV files (32-bit float, can't clip) in Documents ▸ VE22 Studio ▸ Recordings")
+            Text(m.recording.message ?? "Dry mic + processed vocal · 32-bit float WAVs in Documents ▸ VE22 Studio ▸ Recordings (no clipping inside the app; preamp clipping stays)")
                 .font(.system(size: 10)).foregroundColor(Face.dim).fixedSize(horizontal: false, vertical: true)
         }
         .padding(12)

@@ -1454,13 +1454,17 @@ struct Faceplate: View {
 
 struct PluginWindow: View {
     @ObservedObject var m: Studio
+    /// Panels the user hid (status line toggles); hiding a panel only removes the view, audio carries on.
+    @AppStorage("VE22HideSettings") private var hideSettings = false
+    @AppStorage("VE22HideOutput") private var hideOutput = false
+    @AppStorage("VE22HideChain") private var hideChain = false
     private let meters = Timer.publish(every: 0.1, on: .main, in: .common).autoconnect()
 
     var body: some View {
         VStack(spacing: 0) {
             PluginTopBar(m: m)
             HStack(alignment: .top, spacing: 12) {
-                SettingsSection(m: m).frame(width: 300)
+                if !hideSettings { SettingsSection(m: m).frame(width: 300) }
                 GeometryReader { g in
                     let s = min(g.size.width / Faceplate.width, g.size.height / Faceplate.height)
                     Faceplate(m: m)
@@ -1469,11 +1473,11 @@ struct PluginWindow: View {
                         .frame(width: Faceplate.width * s, height: Faceplate.height * s, alignment: .topLeading)
                         .frame(width: g.size.width, height: g.size.height, alignment: .top)
                 }
-                OutputSection(m: m).frame(width: 330)
+                if !hideOutput { OutputSection(m: m).frame(width: 330) }
             }
             .padding(14)
             ProtectionBanner(m: m).padding(.horizontal, 14)
-            if m.appMode == .software {
+            if m.appMode == .software && !hideChain {
                 ChainRack(m: m, title: "Your vocal chain")
                     .padding(.horizontal, 16).padding(.vertical, 10)
                     .background(RoundedRectangle(cornerRadius: 14).fill(Color.white.opacity(0.05)))
@@ -1492,6 +1496,9 @@ struct PluginWindow: View {
                 Divider().frame(height: 16)
                 Text(m.appMode == .software ? "Virtual VE-22" : "VE-22 pedal")
                 Divider().frame(height: 16)
+                panelToggle("sidebar.left", "Settings", $hideSettings)
+                panelToggle("rectangle.bottomthird.inset.filled", "Chain", $hideChain)
+                panelToggle("sidebar.right", "Output", $hideOutput)
             }
             Spacer(minLength: 8)
             if m.audioRunning {
@@ -1508,6 +1515,14 @@ struct PluginWindow: View {
         .font(.system(size: 11)).foregroundColor(Face.dim)
         .padding(.horizontal, 16).padding(.vertical, 5)
         .background(Color.black.opacity(0.5))
+    }
+
+    private func panelToggle(_ icon: String, _ title: String, _ hidden: Binding<Bool>) -> some View {
+        Button(action: { hidden.wrappedValue.toggle() }) {
+            Image(systemName: icon).foregroundColor(hidden.wrappedValue ? Face.dim : Face.ink)
+        }
+        .buttonStyle(.plain)
+        .help(hidden.wrappedValue ? "Show the \(title) panel" : "Hide the \(title) panel (the audio keeps running)")
     }
 
     private func stepper(_ title: String, _ value: String, _ id: String) -> some View {
