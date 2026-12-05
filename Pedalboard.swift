@@ -47,9 +47,51 @@ final class PluginArt: ObservableObject {
         return nil
     }
 
+    /// Drops a plug-in's picture (it was updated, or its profile was reset): taken again next time it's shown.
+    func forget(_ id: String) {
+        images[id] = nil
+        missing.remove(id)
+        taken.remove(id)
+        try? FileManager.default.removeItem(at: Self.folder.appendingPathComponent(Self.fileName(id)))
+        version += 1
+    }
+
+    /// Pictures kept in memory are let go when macOS runs short of memory (they're reloaded from disk when shown).
+    func dropMemory() { images = [:]; missing = [] }
+
+    /// Keeps the artwork folder under `limitMB`: the least recently used pictures go first. Off the main thread.
+    static func trim(limitMB: Int = 60) {
+        DispatchQueue.global(qos: .utility).async {
+            let fm = FileManager.default
+            let keys: [URLResourceKey] = [.contentAccessDateKey, .contentModificationDateKey, .fileSizeKey]
+            guard let files = try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: keys) else { return }
+            var entries = files.compactMap { u -> (URL, Date, Int)? in
+                guard let v = try? u.resourceValues(forKeys: Set(keys)) else { return nil }
+                return (u, v.contentAccessDate ?? v.contentModificationDate ?? .distantPast, v.fileSize ?? 0)
+            }.sorted { $0.1 < $1.1 }
+            var total = entries.reduce(0) { $0 + $1.2 }
+            var removed = 0
+            while total > limitMB * 1_000_000, let e = entries.first {
+                try? fm.removeItem(at: e.0); total -= e.2; entries.removeFirst(); removed += 1
+            }
+            if removed > 0 { PluginLog.note("artwork cache: removed \(removed) least-used pictures, now \(total / 1000) kB") }
+        }
+    }
+
+    static var sizeOnDisk: Int {
+        let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.fileSizeKey])) ?? []
+        return files.reduce(0) { $0 + ((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
+    }
+
+    func clearAll() {
+        try? FileManager.default.removeItem(at: Self.folder)
+        images = [:]; missing = []; taken = []
+        version += 1
+    }
+
     /// Keeps a picture of the plug-in's view as it looks now. Once per plug-in per launch.
     func capture(_ view: NSView, id: String) {
-        guard !Studio.silentTests, !taken.contains(id), view.window != nil,
+        guard !Studio.silentTests, GraphicsMode.allowsBackgroundGraphics, !taken.contains(id), view.window != nil,
               view.bounds.width > 40, view.bounds.height > 40, let cg = Self.picture(of: view) else { return }
         taken.insert(id)
         let small = Self.shrink(cg, maxSide: 520)

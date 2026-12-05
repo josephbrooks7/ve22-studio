@@ -65,6 +65,7 @@ final class Studio: ObservableObject {
     private var pendingSave: DispatchWorkItem?
 
     init() {
+        PluginGraphicsUpkeep.start()
         VE22Names.pedalNames = (UserDefaults.standard.string(forKey: "VE22AppMode") ?? AppMode.hardware.rawValue) == AppMode.hardware.rawValue
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         if let data = try? Data(contentsOf: stateURL), let saved = try? JSONDecoder().decode(VE22Device.self, from: data) {
@@ -2380,6 +2381,8 @@ final class Studio: ObservableObject {
     @Published var live = LiveUI() {
         didSet {
             if let n = live.note, n != oldValue.note { fadeOut("liveNote", after: 8) { m in if m.live.note == n { m.live.note = nil } } }
+            // Graphics step back while Live is on (Automatic mode): no background artwork or window checks.
+            if live.on != oldValue.on { GraphicsMode.liveOn = live.on }
         }
     }
     @Published var recording = RecordingUI() {
@@ -4579,7 +4582,7 @@ struct AudioView: View {
     @State private var setting = ""
     @State private var showSetup = false
     @State private var showMeasure = false
-    private let meters = Timer.publish(every: 0.1, on: .main, in: .common).autoconnect()
+    private let meters = Timer.publish(every: GraphicsMode.meterInterval, on: .main, in: .common).autoconnect()
 
     private var inputs: [AudioDevice] { m.audioDevices.filter { $0.inputChannels > 0 } }
     private var outputs: [AudioDevice] { m.audioDevices.filter { $0.outputChannels > 0 } }

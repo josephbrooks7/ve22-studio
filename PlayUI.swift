@@ -169,7 +169,7 @@ struct RenderedPedal: View {
 struct PlayView: View {
     @ObservedObject var m: Studio
     @State private var dropTargeted = false
-    private let meters = Timer.publish(every: 0.1, on: .main, in: .common).autoconnect()
+    private let meters = Timer.publish(every: GraphicsMode.meterInterval, on: .main, in: .common).autoconnect()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -1458,7 +1458,7 @@ struct PluginWindow: View {
     @AppStorage("VE22HideSettings") private var hideSettings = false
     @AppStorage("VE22HideOutput") private var hideOutput = false
     @AppStorage("VE22HideChain") private var hideChain = false
-    private let meters = Timer.publish(every: 0.1, on: .main, in: .common).autoconnect()
+    private let meters = Timer.publish(every: GraphicsMode.meterInterval, on: .main, in: .common).autoconnect()
 
     var body: some View {
         VStack(spacing: 0) {

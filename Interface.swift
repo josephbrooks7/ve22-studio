@@ -270,6 +270,7 @@ enum Navigation {
             NavItem(page: "USB", title: "USB", icon: "cable.connector"),
             NavItem(page: "Pedal", title: "Pedal controls", icon: "slider.horizontal.3"),
             NavItem(page: "Learn Device", title: "Learn the pedal", icon: "antenna.radiowaves.left.and.right"),
+            NavItem(page: "Graphics", title: "Graphics & plug-in windows", icon: "rectangle.on.rectangle"),
             NavItem(page: "Updates", title: "Updates", icon: "arrow.down.circle")
         ])
     ]
@@ -355,6 +356,7 @@ struct Dashboard: View {
         case "Chain": ChainView(m: m)
         case "Learn Device": LearnView(m: m)
         case "Updates": UpdatesView(m: m)
+        case "Graphics": GraphicsSettingsView(m: m)
         default: BlockEditor(m: m, block: m.page)
         }
     }
@@ -1460,6 +1462,7 @@ struct SettingsView: View {
             ControlSurface(m: m)
         case "Learn Device": LearnView(m: m)
         case "Updates": UpdatesView(m: m)
+        case "Graphics": GraphicsSettingsView(m: m)
         default: BlockEditor(m: m, block: m.page)
         }
     }

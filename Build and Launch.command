@@ -17,7 +17,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 PLIST
 OBJ="$BUILD_DIR/MIDI.o"
 xcrun clang -c MIDI.c -o "$OBJ" -target "$ARCH-apple-macos12.0"
-xcrun swiftc -O -parse-as-library -import-objc-header MIDI.h Catalog.swift Factory.swift Engine.swift AudioAnalysis.swift Audio.swift Probe.swift Controls.swift DSP.swift PluginScan.swift PluginHost.swift PluginWindows.swift Pedalboard.swift NoiseSuppression.swift LiveSafety.swift LiveMode.swift Hardware.swift ChainTest.swift CrashWatch.swift Names.swift Studio.swift Interface.swift PlayUI.swift "$OBJ" -framework CoreMIDI -framework CoreFoundation -framework CoreAudio -framework AudioToolbox -framework AVFoundation -framework CoreAudioKit -target "${ARCH}-apple-macos12.0" -o "$APP/Contents/MacOS/VE22Studio"
+xcrun swiftc -O -parse-as-library -import-objc-header MIDI.h Catalog.swift Factory.swift Engine.swift AudioAnalysis.swift Audio.swift Probe.swift Controls.swift DSP.swift PluginScan.swift PluginHost.swift PluginWindows.swift PluginProfiles.swift Pedalboard.swift NoiseSuppression.swift LiveSafety.swift LiveMode.swift Hardware.swift ChainTest.swift CrashWatch.swift Names.swift Studio.swift Interface.swift PlayUI.swift "$OBJ" -framework CoreMIDI -framework CoreFoundation -framework CoreAudio -framework AudioToolbox -framework AVFoundation -framework CoreAudioKit -target "${ARCH}-apple-macos12.0" -o "$APP/Contents/MacOS/VE22Studio"
 if [ "${1:-}" = --build-only ]; then exit 0; fi
 mkdir -p "$HOME/Applications"
 if [ -d "$DEST" ]; then
