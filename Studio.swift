@@ -1452,6 +1452,7 @@ final class Studio: ObservableObject {
     /// switches speaker mode on or off by itself.
     private var speakerChecked = Date.distantPast
     private var notchesSeen = 0
+    private var loopStepsSeen = 0
     private var speakerSwitchTried: (voice: Bool, notch: Bool, at: Date)?
     func followSpeakerSetup() {
         guard audioRunning, Date().timeIntervalSince(speakerChecked) >= 1 else { return }
@@ -1463,6 +1464,13 @@ final class Studio: ObservableObject {
                         hz >= 1000 ? String(format: "%.1f kHz", hz / 1000) : String(format: "%.0f Hz", hz), count, count == 1 ? "" : "es"), key: "notch")
         }
         notchesSeen = count
+        let steps = router.feedback.loopSteps
+        if steps > loopStepsSeen {
+            notice(router.feedback.muted
+                   ? "A feedback loop (the mic hearing the speakers) kept going, so the output was muted. Use headphones, turn the volume down, or switch the mic to Voice, then unmute."
+                   : String(format: "A feedback loop (the mic hearing the speakers) was turned down %.0f dB. Headphones stop it; so does a lower volume.", -router.feedback.loopDB))
+        }
+        loopStepsSeen = steps
         guard !checking, !measuring, !selfTesting, deviceTest == .idle, !chainTesting else { return }
         let wantVoice = voiceProcessingActive, wantNotch = speakerModeActive
         guard wantVoice != (router.path == "voice") || wantsFeedbackNotches != router.feedback.notchMode else { return }
@@ -2952,6 +2960,8 @@ final class Studio: ObservableObject {
                 // The built-in mic hears headphones too (a howl at +6 dB input gain, Dec 4): cut ringing
                 // pitches instead of muting whenever it's the input, whatever the output.
                 router.notchFeedback = wantsFeedbackNotches
+                router.loopGuard = wantsFeedbackNotches || outputIsBuiltInSpeakers
+                loopStepsSeen = 0
                 router.noiseSettings = noise
                 router.noiseProfile = noiseStore.profiles[sourceUID]
                 notchesSeen = 0
@@ -3314,7 +3324,7 @@ final class Studio: ObservableObject {
     static let silentTests: Bool = {
         let args = CommandLine.arguments
         let testFlags = ["--selftest", "--checklist", "--chaintest", "--plugintest", "--plugintest-all", "--plugintest-one",
-                         "--plugintest-chain", "--plugintest-list", "--freezetest", "--hovertest", "--feedbacktest", "--noisetest", "--outputtest", "--livetest"]
+                         "--plugintest-chain", "--plugintest-list", "--freezetest", "--hovertest", "--plugwintest", "--feedbacktest", "--noisetest", "--outputtest", "--livetest"]
         return testFlags.contains(where: args.contains) && !args.contains("--with-sound")
     }()
 

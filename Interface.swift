@@ -32,8 +32,13 @@ import UniformTypeIdentifiers
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { Studio.shared.runChainTest(parts: parts, names: names, quit: true) }
         }
         // One plug-in or chain per launch, with no window (scripts/plugin-sweep.py runs these).
-        if ["--plugintest-one", "--plugintest-chain", "--plugintest-list", "--hovertest", "--feedbacktest", "--noisetest", "--recordtest"].contains(where: CommandLine.arguments.contains) {
+        if ["--plugintest-one", "--plugintest-chain", "--plugintest-list", "--hovertest", "--plugwintest", "--feedbacktest", "--noisetest", "--recordtest"].contains(where: CommandLine.arguments.contains) {
             NSApplication.shared.setActivationPolicy(.prohibited)
+        }
+        // `VE22Studio --plugwintest`: opens Apple plug-ins' windows through `PluginWindows.makeWindow`, prints
+        // built-in size, zoom and window size, checks a resize keeps the zoom, and saves snapshots. Saves no zoom.
+        if CommandLine.arguments.contains("--plugwintest") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { PluginWindows.selfTest() }
         }
         if CommandLine.arguments.contains("--plugintest-list") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { Studio.shared.runPluginSweep(maxPlugins: nil, listOnly: true) }

@@ -1000,6 +1000,18 @@ final class FeedbackGuard {
     /// The latest mic block's level (input side); feedback only counts while the mic hears it.
     var micLevel: Float = 0
     static let maxNotches = 8
+    /// The loop check (built-in speakers or built-in mic in use): a loop through a pitch shifter, chorus or a
+    /// compressor doesn't ring at one steady pitch and is held below full scale, so neither ringing check sees
+    /// it — it swirls on forever (Dec 5). What it can't hide: it never stops. A voice has breaths and gaps.
+    var loopGuard = false
+    /// Seconds of output with the mic hearing it all the time, no gap, before the first step down.
+    static let loopSeconds = 4.0
+    /// Output turn-down by the loop check, dB (0, −6, −12, −18; −24 mutes). Read for the notice.
+    private(set) var loopDB: Float = 0
+    /// How many times the loop check turned the output down (main thread reads it for the notice).
+    private(set) var loopSteps = 0
+    private var loopRun = 0.0
+    private var sinceStep = 1e9
     /// Pitches notched so far (Hz), in order; read from the main thread for the notice.
     private(set) var notchFrequencies = [Float](repeating: 0, count: FeedbackGuard.maxNotches)
     private(set) var notchCount = 0
@@ -1011,7 +1023,7 @@ final class FeedbackGuard {
     private var stateL = [Float](repeating: 0, count: FeedbackGuard.maxNotches * 4)
     private var stateR = [Float](repeating: 0, count: FeedbackGuard.maxNotches * 4)
 
-    func unmute() { muted = false; filled = 0 }
+    func unmute() { muted = false; filled = 0; loopDB = 0; loopRun = 0 }
     /// Frames left in which nothing counts as feedback: the first 1.5 s after the audio starts (or
     /// the sample rate changes) bring clicks and settling that once muted the output by mistake.
     private var graceFrames = -1
@@ -1061,6 +1073,24 @@ final class FeedbackGuard {
         filled = 0
         if notchMode && addNotch(pitch, sampleRate: sampleRate) { return }
         muted = true
+    }
+
+    /// Loop check, per block: output above −26 dBFS with the mic above −40 dB the whole time. After
+    /// `loopSeconds` without a gap: −6 dB, then −6 dB more each further second; at −24 dB, mute (Unmute button).
+    /// Once there are gaps again (the loop died), back up by 1 dB a second after 5 s.
+    private func checkLoop(_ outLevel: Float, _ n: Int, _ sampleRate: Double) {
+        let seconds = Double(n) / sampleRate
+        if outLevel > 0.05 && micLevel > 0.01 { loopRun += seconds } else { loopRun = 0 }
+        sinceStep += seconds
+        let due = loopDB < 0 ? 1.0 : Self.loopSeconds
+        if loopRun >= due && sinceStep >= 1 {
+            loopDB -= 6
+            loopSteps += 1
+            sinceStep = 0
+            if loopDB <= -24 { tripped += 1; muted = true; loopDB = 0 }
+        } else if loopDB < 0 && loopRun == 0 && sinceStep > 5 {
+            loopDB = min(0, loopDB + Float(seconds))
+        }
     }
 
     /// Audio thread: checks and applies the protection to the output block.
@@ -1119,7 +1149,8 @@ final class FeedbackGuard {
             }
             if over { stop(pitch: zMean / Float(quarter) * Float(sampleRate) / 2, sampleRate: sampleRate) }
         }
-        let target: Float = muted ? 0 : 1
+        if loopGuard && enabled && !muted { checkLoop(rms[(index - 1 + rms.count) % rms.count], n, sampleRate) }
+        let target: Float = muted ? 0 : pow(10, loopDB / 20)
         let step: Float = 1 / Float(n)
         for i in 0..<n {
             gain += (target - gain) * step * 4
@@ -1168,10 +1199,12 @@ extension AudioRing {
 
 extension FeedbackGuard {
     /// Runs a guard over a made-up signal; returns it and the last block's level.
-    private static func simulate(notch: Bool, seconds: Double, mic: Float, signal: (Int) -> Float) -> (FeedbackGuard, Float) {
+    private static func simulate(notch: Bool, seconds: Double, mic: Float, loop: Bool = false, micAt: ((Int) -> Float)? = nil,
+                                 signal: (Int) -> Float) -> (FeedbackGuard, Float) {
         let rate = 44100.0, n = 256
         let g = FeedbackGuard()
         g.notchMode = notch
+        g.loopGuard = loop
         let l = UnsafeMutablePointer<Float>.allocate(capacity: n), r = UnsafeMutablePointer<Float>.allocate(capacity: n)
         defer { l.deallocate(); r.deallocate() }
         var k = 0
@@ -1181,7 +1214,7 @@ extension FeedbackGuard {
         let total = Int(seconds * rate) + pre
         while k < total {
             for i in 0..<n { let t = k + i; let v = t < pre ? 0 : signal(t - pre); l[i] = v; r[i] = v }
-            g.micLevel = mic
+            g.micLevel = k < pre ? mic : (micAt?(k - pre) ?? mic)
             g.process(l, r, n, sampleRate: rate)
             var sum: Float = 0
             for i in 0..<n { sum += l[i] * l[i] }
@@ -1249,6 +1282,33 @@ extension FeedbackGuard {
         let (e, _) = simulate(notch: true, seconds: 5, mic: 0.3) { k in k < 88200 ? sine(2100, k) : sine(3300, k) }
         report("a second ringing pitch gets its own notch", e.notchCount >= 2 && !e.muted,
                String(format: "%d notches: %.0f Hz, %.0f Hz; muted %@", e.notchCount, e.notchFrequencies[0], e.notchFrequencies[1], e.muted ? "yes" : "no"))
+        // The swirl (Dec 5): a loop through harmony/chorus and a compressor — pitch gliding up and down,
+        // level held at −10 dBFS, the mic hearing it all the time. It must be turned down, then stopped.
+        var swirl: Float = 0
+        let swirlSignal: (Int) -> Float = { k in
+            let t = Float(k) / 44100
+            swirl += 2 * Float.pi * 700 * (1 + 0.3 * sin(2 * Float.pi * 0.7 * t)) / 44100
+            return 0.45 * sin(swirl) * (1 + 0.1 * sin(2 * Float.pi * 2.3 * t))
+        }
+        let (sw5, sw5Out) = simulate(notch: true, seconds: 5, mic: 0.2, loop: true, signal: swirlSignal)
+        swirl = 0
+        let (sw, swOut) = simulate(notch: true, seconds: 10, mic: 0.2, loop: true, signal: swirlSignal)
+        report("a swirling loop (moving pitch, compressed level) is turned down, then stopped", sw5.loopSteps >= 1 && sw5Out < 0.2 && sw.muted && swOut < 0.001,
+               String(format: "after 5 s: %d step(s), %.1f dB; after 10 s: muted %@, %.1f dB",
+                      sw5.loopSteps, 20 * log10(max(sw5Out, 1e-9)), sw.muted ? "yes" : "no", 20 * log10(max(swOut, 1e-9))))
+        swirl = 0
+        let (old, _) = simulate(notch: true, seconds: 10, mic: 0.2, signal: swirlSignal)
+        report("(the same swirl without the loop check goes on: the bug)", old.tripped == 0 && !old.muted, "tripped \(old.tripped)")
+        // Singing on the speakers: 2.5 s phrases and a 3 s held note, each followed by a breath (mic quiet 0.3 s).
+        var sung: Float = 0
+        let phrase: (Int) -> Bool = { k in let t = Double(k).truncatingRemainder(dividingBy: 44100 * 3.3) / 44100; return t < 3.0 }
+        let (sing, _) = simulate(notch: true, seconds: 20, mic: 0.2, loop: true, micAt: { phrase($0) ? 0.2 : 0.003 }) { k in
+            let t = Float(k) / 44100
+            sung += 2 * Float.pi * 330 * (1 + 0.03 * sin(2 * Float.pi * 5.5 * t)) / 44100
+            return phrase(k) ? 0.35 * sin(sung) : 0.01 * sin(sung)
+        }
+        report("singing with breaths (3 s held notes) is never turned down", sing.loopSteps == 0 && !sing.muted,
+               "steps \(sing.loopSteps), muted \(sing.muted)")
     }
 }
 
@@ -1653,6 +1713,8 @@ final class AudioRouter {
     var feedbackProtection = true
     /// Speaker mode: the feedback guard notches ringing pitches instead of muting.
     var notchFeedback = false
+    /// The loop check: on with the built-in speakers or the built-in mic (`FeedbackGuard.loopGuard`).
+    var loopGuard = false
     /// Noise removal for the next start, and the running one (right after the mic and input gain).
     var noiseSettings = NoiseSettings()
     var noiseProfile: NoiseProfile?
@@ -1767,6 +1829,7 @@ final class AudioRouter {
         feedback = FeedbackGuard()
         feedback.enabled = feedbackProtection
         feedback.notchMode = notchFeedback
+        feedback.loopGuard = loopGuard
         output.reset()
         let stage = output, flag = bypassFlag, rec = recorder
         let loop = LoopTest(sampleRate: route.mode == .pedal ? route.monitor.sampleRate : AudioRouter.sampleRate(of: route.source))
