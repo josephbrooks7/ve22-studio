@@ -32,7 +32,7 @@ import UniformTypeIdentifiers
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { Studio.shared.runChainTest(parts: parts, names: names, quit: true) }
         }
         // One plug-in or chain per launch, with no window (scripts/plugin-sweep.py runs these).
-        if ["--plugintest-one", "--plugintest-chain", "--plugintest-list", "--hovertest", "--plugwintest", "--feedbacktest", "--noisetest", "--recordtest"].contains(where: CommandLine.arguments.contains) {
+        if ["--plugintest-one", "--plugintest-chain", "--plugintest-list", "--hovertest", "--feedbacktest", "--noisetest", "--recordtest"].contains(where: CommandLine.arguments.contains) {
             NSApplication.shared.setActivationPolicy(.prohibited)
         }
         // `VE22Studio --plugwintest`: opens Apple plug-ins' windows through `PluginWindows.makeWindow`, prints
@@ -993,6 +993,9 @@ struct ChainRack: View {
                 ChainLiveLabel(m: m)
                 if !m.chainStatus.isEmpty { Text(m.chainStatus).font(.caption).foregroundColor(.secondary).lineLimit(1) }
                 Spacer()
+                Button(action: { m.openAllPlugins() }) { Label("Show all", systemImage: "rectangle.split.3x1") }
+                    .disabled(m.chain.isEmpty)
+                    .help("Open every plug-in's window together, side by side in chain order, all the same height")
                 Button(action: { m.blankPreset() }) { Label("Blank preset", systemImage: "doc") }
                     .help("New preset with every block off and an empty chain")
                 Button(action: { m.clearAllSlots() }) { Label("Clear all", systemImage: "xmark.circle") }

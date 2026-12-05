@@ -322,7 +322,7 @@ final class Studio: ObservableObject {
     @Published var running = false
     @Published var checks = 0
     @Published var replies = 0
-    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.29"
+    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.30"
     let updateURL = "https://github.com/josephbrooks7/ve22-studio/releases/latest/download/manifest.json"
     @Published var updateStatus = "No release feed configured"
     private var connectionMonitor: AnyCancellable?
@@ -2769,6 +2769,20 @@ final class Studio: ObservableObject {
         }
         beforeChain?.updateCompensation(); afterChain?.updateCompensation()
         persistChain()
+    }
+
+    /// Every plug-in's own window in one row, in chain order, with the VE-22 where it sits ("Show all").
+    func openAllPlugins() {
+        let byID = Dictionary(uniqueKeysWithValues: chain.map { ($0.id.uuidString, $0) })
+        var items: [VE22ChainItem] = [], pedalAt: Int?
+        for cell in chainLayout {
+            if cell == Self.pedalCell { pedalAt = items.count } else if let item = byID[cell] { items.append(item) }
+        }
+        for item in chain where !items.contains(where: { $0.id == item.id }) { items.append(item) }
+        guard !items.isEmpty else { chainStatus = "No plug-ins in the chain yet."; return }
+        var units: [UUID: AUAudioUnit] = [:]
+        for item in items { if let slot = beforeChain?.slot(for: item.id) ?? afterChain?.slot(for: item.id) { units[item.id] = slot.unit } }
+        PluginWindows.showAll(items: items, units: units, pedalAt: pedalInChain ? pedalAt : nil) { [weak self] in self?.chainStatus = $0 }
     }
 
     func openPlugin(_ id: UUID) {
