@@ -244,3 +244,10 @@ Results are also uploaded to Supabase project `ihtmurlzfwlwzxrmwtqt`, table
   own size steps (AU view configurations) get the largest step that fits.
 - Log: Console category "PluginWindow" and `~/Documents/VE22 Studio/plugin-windows.log`.
 - `--plugwintest`: open/close ×10, self-resize, re-init, removal, standard size; FabFilter + Klanghelm only.
+- Profiles (PluginProfiles.swift): one record per plug-in in `~/Documents/VE22 Studio/plugin-profiles.json` (window mode,
+  own size, size steps, shape, version learnt with, open times, problems); a plug-in update (component version) makes
+  them be learnt again. Moved once from the old UserDefaults keys (VE22PluginMode2…). Test runs use their own file
+  (`overrideURL`, which also drops anything loaded) and never save yours; "Remember sizes" changes in memory only in tests.
+- Settings ▸ "Graphics & plug-in windows": graphics mode (meter rate; Live performance / Automatic while Live skips
+  artwork and window checks), remember sizes, artwork cache (trimmed past 60 MB, dropped from memory under pressure),
+  forget all window settings, a report.

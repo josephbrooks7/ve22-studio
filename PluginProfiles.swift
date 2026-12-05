@@ -27,8 +27,11 @@ enum PluginProfiles {
     static let format = 1
     private struct File: Codable { var format: Int; var profiles: [String: PluginProfile] }
 
-    /// Test runs use their own file, so your profiles are never touched by a test.
-    static var overrideURL: URL?
+    /// Test runs use their own file, so your profiles are never touched by a test. Switching files forgets
+    /// anything already loaded, so a test never sees (or writes back) your profiles.
+    static var overrideURL: URL? {
+        didSet { cache = nil }
+    }
     static var url: URL {
         overrideURL ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Documents/VE22 Studio/plugin-profiles.json")
     }
@@ -139,7 +142,8 @@ enum PluginProfiles {
 
     /// Written at most twice a second, off the main thread.
     private static func save() {
-        guard !saveQueued else { return }
+        // A test run writes only its own file, never yours.
+        guard !saveQueued, overrideURL != nil || !Studio.silentTests else { return }
         saveQueued = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
             saveQueued = false
@@ -156,9 +160,16 @@ enum PluginProfiles {
 
     /// For Diagnostics: one line per plug-in that has a profile.
     static func report() -> String {
-        all.sorted { $0.value.name < $1.value.name }.map { key, p in
+        // Profiles moved from the old store have no name until the plug-in opens: take it from the library.
+        let library = Dictionary(Studio.shared.plugins.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        func title(_ key: String, _ p: PluginProfile) -> String {
+            let name = p.name.isEmpty ? library[key]?.name ?? key : p.name
+            let vendor = p.vendor.isEmpty ? library[key]?.vendor ?? "" : p.vendor
+            return vendor.isEmpty ? name : "\(name) (\(vendor))"
+        }
+        return all.sorted { title($0.key, $0.value) < title($1.key, $1.value) }.map { key, p in
             let v = p.values
-            var line = "\(p.name.isEmpty ? key : p.name) (\(p.vendor)): \(v["mode"] ?? "not checked yet")"
+            var line = "\(title(key, p)): \(v["mode"] ?? "not checked yet")"
             if let n = v["native"] { line += ", own size \(n)" }
             if let b = v["base"] { line += ", own size steps from \(b)" }
             if v["shape"] == "free" { line += ", shape unlocked" }
@@ -216,9 +227,13 @@ enum GraphicsMode: String, CaseIterable {
 
 /// Whether a plug-in window keeps the size you gave it after it closes (off: it reopens at the standard size).
 enum PluginWindowPrefs {
+    /// Test runs change this in memory only, so a test that stops halfway never leaves your setting changed.
+    private static var testValue: Bool?
     static var rememberSizes: Bool {
-        get { UserDefaults.standard.bool(forKey: "VE22RememberPluginSizes") }
-        set { UserDefaults.standard.set(newValue, forKey: "VE22RememberPluginSizes") }
+        get { testValue ?? UserDefaults.standard.bool(forKey: "VE22RememberPluginSizes") }
+        set {
+            if Studio.silentTests { testValue = newValue } else { UserDefaults.standard.set(newValue, forKey: "VE22RememberPluginSizes") }
+        }
     }
 }
 

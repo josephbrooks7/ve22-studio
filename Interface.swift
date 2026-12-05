@@ -126,6 +126,7 @@ import UniformTypeIdentifiers
                     ScrollSteps.frames = [:]
                 }
                 draw(OutputSection(m: m), CGSize(width: 330, height: 360), "output")
+                draw(GraphicsSettingsView(m: m).padding(20).background(Color(NSColor.windowBackgroundColor)), CGSize(width: 760, height: 640), "graphics")
                 // The right column with Live and Record on (display only: no audio, no device settings).
                 m.live.on = true
                 m.live.output = LiveOutput(deviceUID: "x", deviceName: "Built-in Output", pair: 0, name: "MacBook headphone jack", kind: .jack)
