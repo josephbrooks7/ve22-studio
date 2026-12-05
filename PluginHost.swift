@@ -575,6 +575,179 @@ enum PluginEditors {
     }
 }
 
+/// How big plug-in windows open. Built-in plug-in sizes vary a lot (and many are small), so each opens
+/// zoomed to about the same height — 62 % of the screen's height, 480…760 pt — never wider than the screen,
+/// unless the user picked a zoom for that plug-in (`VE22PluginZoom`, saved when a window is resized).
+enum PluginZoom {
+    static let key = "VE22PluginZoom"
+    static let choices: [CGFloat] = [1, 1.25, 1.5, 2]
+
+    static func saved(_ plugin: String) -> CGFloat? {
+        (UserDefaults.standard.dictionary(forKey: key)?[plugin] as? Double).map { CGFloat($0) }
+    }
+
+    static func save(_ plugin: String, _ scale: CGFloat) {
+        var d = UserDefaults.standard.dictionary(forKey: key) ?? [:]
+        d[plugin] = Double((scale * 100).rounded() / 100)
+        UserDefaults.standard.set(d, forKey: key)
+    }
+
+    static func forget(_ plugin: String) {
+        var d = UserDefaults.standard.dictionary(forKey: key) ?? [:]
+        d[plugin] = nil
+        UserDefaults.standard.set(d, forKey: key)
+    }
+
+    /// The plug-in view's own size (some report 0 × 0 until laid out: then 800 × 500).
+    static func nativeSize(_ controller: NSViewController) -> NSSize {
+        var s = controller.preferredContentSize
+        if s.width < 50 || s.height < 50 { s = controller.view.frame.size }
+        if s.width < 50 || s.height < 50 { s = controller.view.fittingSize }
+        if s.width < 50 || s.height < 50 { s = NSSize(width: 800, height: 500) }
+        return s
+    }
+
+    /// Visible area of the main screen (minus a margin for the title bar and Dock).
+    static var screen: NSSize {
+        let f = NSScreen.main?.visibleFrame.size ?? NSSize(width: 1440, height: 860)
+        return NSSize(width: f.width * 0.92, height: f.height - 60)
+    }
+
+    /// The zoom that fits the screen; at most 2.5 ×.
+    static func fitScale(_ native: NSSize) -> CGFloat {
+        min(2.5, screen.width / native.width, screen.height / native.height)
+    }
+
+    /// The default: the uniform height, kept on screen; never smaller than built-in unless it doesn't fit.
+    static func defaultScale(_ native: NSSize) -> CGFloat {
+        let target = min(760, max(480, screen.height * 0.62))
+        return min(fitScale(native), max(1, target / native.height))
+    }
+
+    static func scale(for plugin: String, native: NSSize) -> CGFloat {
+        if let s = saved(plugin) { return min(s, max(0.5, fitScale(native))) }
+        return defaultScale(native)
+    }
+}
+
+/// Shows a plug-in's view at its built-in size, scaled to fill this view (bounds stay the built-in size,
+/// so AppKit scales drawing and turns clicks back into the plug-in's own coordinates). If the plug-in
+/// changes its own size, the window follows at the same zoom.
+final class PluginZoomHost: NSView {
+    let plugin: NSView
+    private(set) var native: NSSize
+    var onResize: (() -> Void)?
+    private var observer: NSObjectProtocol?
+    private var adjusting = false
+
+    init(plugin: NSView, native: NSSize) {
+        self.plugin = plugin
+        self.native = native
+        super.init(frame: NSRect(origin: .zero, size: native))
+        autoresizesSubviews = false
+        plugin.autoresizingMask = []
+        plugin.setFrameOrigin(.zero)
+        plugin.setFrameSize(native)
+        addSubview(plugin)
+        plugin.postsFrameChangedNotifications = true
+        observer = NotificationCenter.default.addObserver(forName: NSView.frameDidChangeNotification, object: plugin, queue: .main) { [weak self] _ in
+            self?.pluginResized()
+        }
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+    deinit { if let o = observer { NotificationCenter.default.removeObserver(o) } }
+
+    var scale: CGFloat { frame.width / max(1, native.width) }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        setBoundsSize(native)
+        onResize?()
+    }
+
+    private func pluginResized() {
+        guard !adjusting, plugin.frame.size != native, plugin.frame.width > 50, plugin.frame.height > 50, let window = window else { return }
+        adjusting = true
+        let s = scale
+        native = plugin.frame.size
+        plugin.setFrameOrigin(.zero)
+        window.contentAspectRatio = native
+        window.contentMinSize = NSSize(width: native.width * 0.5, height: native.height * 0.5)
+        window.setContentSize(NSSize(width: (native.width * s).rounded(), height: (native.height * s).rounded()))
+        setBoundsSize(native)
+        adjusting = false
+    }
+
+    func zoom(to s: CGFloat) {
+        window?.setContentSize(NSSize(width: (native.width * s).rounded(), height: (native.height * s).rounded()))
+    }
+}
+
+/// The size menu in a plug-in window's title bar: Fit, 100–200 %, and Default. Picking one, or resizing the
+/// window, is remembered for that plug-in.
+final class PluginZoomMenu: NSTitlebarAccessoryViewController {
+    private weak var host: PluginZoomHost?
+    private let key: String
+    private let popup = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 92, height: 22), pullsDown: true)
+    private var resizeObserver: NSObjectProtocol?
+
+    init(window: NSWindow, host: PluginZoomHost, key: String) {
+        self.host = host
+        self.key = key
+        super.init(nibName: nil, bundle: nil)
+        layoutAttribute = .trailing
+        popup.controlSize = .small
+        popup.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        popup.bezelStyle = .texturedRounded
+        popup.toolTip = "Plug-in size (remembered for this plug-in). Drag the window's corner to zoom freely."
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 100, height: 28))
+        popup.frame.origin = NSPoint(x: 4, y: 3)
+        container.addSubview(popup)
+        view = container
+        rebuild()
+        resizeObserver = NotificationCenter.default.addObserver(forName: NSWindow.didEndLiveResizeNotification, object: window, queue: .main) { [weak self] _ in
+            guard let self = self, let h = self.host else { return }
+            PluginZoom.save(self.key, h.scale)
+            self.update()
+        }
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+    deinit { if let o = resizeObserver { NotificationCenter.default.removeObserver(o) } }
+
+    private func rebuild() {
+        popup.removeAllItems()
+        popup.addItem(withTitle: "")
+        let items: [(String, Int)] = [("Fit screen", -1)] + PluginZoom.choices.map { ("\(Int($0 * 100)) %", Int($0 * 100)) } + [("Default size", 0)]
+        for (title, tag) in items {
+            let item = NSMenuItem(title: title, action: #selector(pick(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = tag
+            popup.menu?.addItem(item)
+        }
+        update()
+    }
+
+    func update() {
+        guard let h = host else { return }
+        popup.item(at: 0)?.title = "Size \(Int((h.scale * 100).rounded())) %"
+    }
+
+    @objc private func pick(_ item: NSMenuItem) {
+        guard let h = host else { return }
+        let s: CGFloat
+        switch item.tag {
+        case -1: s = PluginZoom.fitScale(h.native)
+        case 0: s = PluginZoom.defaultScale(h.native); PluginZoom.forget(key)
+        default: s = min(CGFloat(item.tag) / 100, PluginZoom.fitScale(h.native))
+        }
+        h.zoom(to: s)
+        if item.tag != 0 { PluginZoom.save(key, s) }
+        update()
+    }
+}
+
 enum PluginWindows {
     static var open: [UUID: NSWindow] = [:]
 
@@ -593,16 +766,8 @@ enum PluginWindows {
         if let window = open[item.id] { window.makeKeyAndOrderFront(nil); return }
         unit.requestViewController { controller in
             DispatchQueue.main.async {
-                let content: NSViewController
-                if let controller = controller {
-                    content = controller
-                } else {
-                    content = NSHostingController(rootView: GenericPluginView(name: item.plugin.name,
-                                                                              parameters: unit.parameterTree?.allParameters ?? []))
-                }
-                let window = NSWindow(contentViewController: content)
-                window.title = "\(item.plugin.name) — \(item.plugin.vendor)"
-                window.isReleasedWhenClosed = false
+                let window = makeWindow(title: "\(item.plugin.name) — \(item.plugin.vendor)", key: item.plugin.id, controller: controller,
+                                        generic: { GenericPluginView(name: item.plugin.name, parameters: unit.parameterTree?.allParameters ?? []) })
                 window.makeKeyAndOrderFront(nil)
                 open[item.id] = window
                 // Keep the plug-in's settings when its window closes.
@@ -611,6 +776,84 @@ enum PluginWindows {
                     Studio.shared.captureChainStates()
                     open[item.id] = nil
                     if let token = token { NotificationCenter.default.removeObserver(token) }
+                }
+            }
+        }
+    }
+
+    /// A plug-in's window. Its own view is shown zoomed (`PluginZoomHost`): plug-ins open at about the same
+    /// height whatever their built-in size, resizing the window scales the plug-in (aspect kept), and the zoom
+    /// is remembered per plug-in (`PluginZoom`). Plug-ins without a view get the generic parameter list.
+    static func makeWindow<G: View>(title: String, key: String, controller: NSViewController?, generic: () -> G) -> NSWindow {
+        let style: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable]
+        guard let controller = controller else {
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 640), styleMask: style, backing: .buffered, defer: false)
+            window.contentViewController = NSHostingController(rootView: generic())
+            window.setContentSize(NSSize(width: 560, height: 640))
+            window.title = title
+            window.isReleasedWhenClosed = false
+            window.center()
+            return window
+        }
+        let native = PluginZoom.nativeSize(controller)
+        let wrapper = NSViewController()
+        wrapper.addChild(controller)
+        let host = PluginZoomHost(plugin: controller.view, native: native)
+        wrapper.view = host
+        let scale = PluginZoom.scale(for: key, native: native)
+        let size = NSSize(width: (native.width * scale).rounded(), height: (native.height * scale).rounded())
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: style, backing: .buffered, defer: false)
+        window.contentViewController = wrapper
+        window.setContentSize(size)
+        window.contentAspectRatio = native
+        window.contentMinSize = NSSize(width: native.width * 0.5, height: native.height * 0.5)
+        window.title = title
+        window.isReleasedWhenClosed = false
+        let menu = PluginZoomMenu(window: window, host: host, key: key)
+        window.addTitlebarAccessoryViewController(menu)
+        host.onResize = { [weak menu] in menu?.update() }
+        window.center()
+        return window
+    }
+
+    /// `--plugwintest`. Uses a throwaway zoom key per plug-in, so the user's saved sizes are untouched.
+    static func selfTest() {
+        let apple: [(String, OSType, OSType)] = [("AUDelay", kAudioUnitType_Effect, kAudioUnitSubType_Delay),
+                                                  ("AUGraphicEQ", kAudioUnitType_Effect, kAudioUnitSubType_GraphicEQ),
+                                                  ("AUNBandEQ", kAudioUnitType_Effect, kAudioUnitSubType_NBandEQ)]
+        var pending = apple.count
+        func done() { pending -= 1; if pending == 0 { fflush(stdout); _exit(0) } }
+        for (name, type, sub) in apple {
+            let d = AudioComponentDescription(componentType: type, componentSubType: sub, componentManufacturer: kAudioUnitManufacturer_Apple,
+                                              componentFlags: 0, componentFlagsMask: 0)
+            AVAudioUnit.instantiate(with: d, options: []) { avUnit, error in
+                guard let unit = avUnit?.auAudioUnit else { print("{\"plugin\": \"\(name)\", \"error\": \"\(error?.localizedDescription ?? "no unit")\"}"); done(); return }
+                unit.requestViewController { controller in
+                    DispatchQueue.main.async {
+                        let key = "selftest-\(name)"
+                        PluginZoom.forget(key)
+                        let w = makeWindow(title: name, key: key, controller: controller, generic: { Text(name) })
+                        w.orderFront(nil)
+                        RunLoop.current.run(until: Date().addingTimeInterval(0.5))
+                        let host = w.contentView as? PluginZoomHost
+                        let native = host?.native ?? .zero, opened = w.contentLayoutRect.size, scale = host?.scale ?? 0
+                        // A user resize (wider by 30 %): the aspect ratio holds and the zoom follows.
+                        w.setContentSize(NSSize(width: opened.width * 1.3, height: opened.height * 1.3))
+                        RunLoop.current.run(until: Date().addingTimeInterval(0.3))
+                        let after = host?.scale ?? 0
+                        var snap = ""
+                        if let v = w.contentView, let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) {
+                            v.cacheDisplay(in: v.bounds, to: rep)
+                            let url = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("ve22-plugwin-\(name).png")
+                            if (try? rep.representation(using: .png, properties: [:])?.write(to: url)) != nil { snap = url.path }
+                        }
+                        print(String(format: "{\"plugin\": \"%@\", \"view\": %@, \"native\": \"%.0fx%.0f\", \"zoom\": %.2f, \"window\": \"%.0fx%.0f\", \"zoomAfterResize\": %.2f, \"boundsStayNative\": %@, \"snapshot\": \"%@\"}",
+                                     name, controller == nil ? "false" : "true", native.width, native.height, scale, opened.width, opened.height, after,
+                                     host.map { abs($0.bounds.width - $0.native.width) < 1 ? "true" : "false" } ?? "null", snap))
+                        PluginZoom.forget(key)
+                        w.close()
+                        done()
+                    }
                 }
             }
         }
