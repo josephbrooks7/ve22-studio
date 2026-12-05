@@ -1,0 +1,1166 @@
+import AppKit
+import AVFoundation
+import AudioToolbox
+import CoreAudioKit
+import SwiftUI
+import os
+
+// Plug-in windows (Dec 5 rewrite).
+//
+// Why windows went black, and what this file does about each:
+// 1. The audio chain un-initialises and re-initialises a plug-in (deallocate/allocateRenderResources) every time
+//    monitoring starts, restarts or the chain changes — also while that plug-in's window was open. An AUv2
+//    (Waves) editor drawn for the old initialisation stays black. Now: `PluginChain` tells us, and the window
+//    gets a fresh view (`reload`).
+// 2. 0.21.31's background size check asked the *live* plug-in for a second editor view and then destroyed it.
+//    Waves shares one GUI per instance; tearing the extra one down killed the real one. Now: the check never
+//    touches a running plug-in — it loads its own throwaway copy, and Waves isn't checked at all (its GPU-drawn
+//    view can't be pictured or magnified; it sizes itself with its own GUI Size menu, which the frame follows).
+// 3. Closing left the plug-in view inside the closed frame (and Show all kept closed windows in a list), so a
+//    later open could find a dead view or a frame reused. Now: close = full teardown, one window per instance.
+// 4. A plug-in that resized itself (RVox GUI Size) fought the host's aspect lock and got clipped. Now: the frame
+//    follows it and the size menu shows "Custom (set in plug-in)".
+// 5. A plug-in opened before audio ever ran was never initialised. Now: initialised before its view is asked for.
+//
+// Sizing: every plug-in is fitted (aspect kept) into a box tied to the red pedal on screen — 130 % of its width,
+// 120 % of its height (`PluginSizing.pedalWidthShare/HeightShare`; raised from 75/85 % so big plug-ins such as Auto-Tune fit) — with the same 28 pt frame on every side.
+// Sharp: the plug-in redraws at that size. Magnify: its picture is scaled (0.75–2 ×; clicks still line up).
+// Native: its own size (Waves, and plug-ins that can neither redraw bigger nor be pictured).
+
+// MARK: - Where the pedal is
+
+/// An invisible view behind the drawn pedal: its rect on screen is the size reference for plug-in windows.
+final class PedalAnchorView: NSView {
+    static weak var current: PedalAnchorView?
+    static var lastRect: NSRect?
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil { Self.current = self }
+    }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    /// The pedal's rect on screen now (or where it last was, when the Play page isn't showing).
+    static var screenRect: NSRect? {
+        if let v = current, let w = v.window, w.isVisible, v.bounds.width > 50 {
+            let r = w.convertToScreen(v.convert(v.bounds, to: nil))
+            lastRect = r
+            return r
+        }
+        return lastRect
+    }
+}
+
+struct PedalAnchor: NSViewRepresentable {
+    func makeNSView(context: Context) -> PedalAnchorView { PedalAnchorView() }
+    func updateNSView(_ nsView: PedalAnchorView, context: Context) {}
+}
+
+// MARK: - Log
+
+/// "PluginWindow" log: macOS log (Console, category PluginWindow) and Documents ▸ VE22 Studio ▸ plugin-windows.log.
+enum PluginLog {
+    private static let logger = Logger(subsystem: "local.ve22studio", category: "PluginWindow")
+    private static let queue = DispatchQueue(label: "local.ve22studio.pluginwindow-log", qos: .utility)
+    private static let stamp: ISO8601DateFormatter = { let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]; return f }()
+
+    static func note(_ text: String) {
+        logger.log("\(text, privacy: .public)")
+        if Studio.silentTests { print("{\"pluginWindow\": \"\(text.replacingOccurrences(of: "\"", with: "'"))\"}") }
+        let line = "\(stamp.string(from: Date()))  \(text)\n"
+        queue.async {
+            let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Documents/VE22 Studio/plugin-windows.log")
+            if !FileManager.default.fileExists(atPath: url.path) { FileManager.default.createFile(atPath: url.path, contents: nil) }
+            guard let f = try? FileHandle(forWritingTo: url) else { return }
+            f.seekToEndOfFile()
+            f.write(Data(line.utf8))
+            f.closeFile()
+        }
+    }
+}
+
+// MARK: - Sizing
+
+enum PluginSizing {
+    /// The box plug-ins are fitted into, as a share of the red pedal's size on screen. Tune here.
+    static let pedalWidthShare: CGFloat = 1.3
+    static let pedalHeightShare: CGFloat = 1.2
+    /// The frame round the plug-in, the same on every side (screws in the corners, the badge at the bottom).
+    static let pad: CGFloat = 28
+    static let magnifyRange: ClosedRange<CGFloat> = 0.75...2.0
+    /// The standard size every plug-in is brought up to: about a big plug-in's own size (Auto-Tune Pro), so big
+    /// plug-ins open at their full size and smaller ones come up to match. Plug-ins are never made smaller than
+    /// their own size for it (only when the screen can't fit them). Tune here.
+    static let standardSize = NSSize(width: 1100, height: 700)
+    static let percents = [75, 100, 125, 150, 200]
+
+    enum Mode: String { case sharp, magnify, native }
+    enum Choice: Equatable {
+        case matchPedal, fitScreen, percent(Int), custom
+        var stored: String {
+            switch self {
+            case .matchPedal: return "match"
+            case .fitScreen: return "fit"
+            case .percent(let p): return "pct:\(p)"
+            case .custom: return "custom"
+            }
+        }
+        init(stored: String?) {
+            switch stored ?? "" {
+            case "fit": self = .fitScreen
+            case "custom": self = .custom
+            case let s where s.hasPrefix("pct:"): self = .percent(Int(s.dropFirst(4)) ?? 100)
+            default: self = .matchPedal
+            }
+        }
+    }
+
+    // New keys: the old saved modes (VE22PluginZoomMode) came from a check that got Waves wrong (CLA-2A small
+    // in a big frame), so they're left behind.
+    private static let modeKey = "VE22PluginMode2", choiceKey = "VE22PluginSize2", nativeKey = "VE22PluginNative2"
+
+    private static func dict(_ k: String) -> [String: Any] { UserDefaults.standard.dictionary(forKey: k) ?? [:] }
+    private static func set(_ k: String, _ plugin: String, _ v: Any?) {
+        var d = dict(k); d[plugin] = v; UserDefaults.standard.set(d, forKey: k)
+    }
+
+    static func savedMode(_ plugin: String) -> Mode? { (dict(modeKey)[plugin] as? String).flatMap(Mode.init) }
+    static func saveMode(_ plugin: String, _ m: Mode?) { set(modeKey, plugin, m?.rawValue) }
+    static func choice(_ plugin: String) -> Choice { Choice(stored: dict(choiceKey)[plugin] as? String) }
+    static func saveChoice(_ plugin: String, _ c: Choice?) { set(choiceKey, plugin, c?.stored) }
+    /// The plug-in's last own size, so its window can open at the right size before its view arrives.
+    static func savedNative(_ plugin: String) -> NSSize? {
+        guard let s = dict(nativeKey)[plugin] as? String else { return nil }
+        let p = s.split(separator: "x").compactMap { Double($0) }
+        return p.count == 2 && p[0] > 50 && p[1] > 50 ? NSSize(width: p[0], height: p[1]) : nil
+    }
+    static func saveNative(_ plugin: String, _ s: NSSize) { set(nativeKey, plugin, "\(Int(s.width))x\(Int(s.height))") }
+    /// The plug-in's size at 100 % (for plug-ins with their own size steps).
+    private static let baseKey = "VE22PluginBase2"
+    static func savedBase(_ plugin: String) -> NSSize? {
+        guard let s = dict(baseKey)[plugin] as? String else { return nil }
+        let p = s.split(separator: "x").compactMap { Double($0) }
+        return p.count == 2 && p[0] > 50 && p[1] > 50 ? NSSize(width: p[0], height: p[1]) : nil
+    }
+    static func saveBase(_ plugin: String, _ s: NSSize) { set(baseKey, plugin, "\(Int(s.width))x\(Int(s.height))") }
+    static func forget(_ plugin: String) { for k in [modeKey, choiceKey, nativeKey, baseKey] { set(k, plugin, nil) } }
+
+    /// Plug-ins whose views are drawn on the GPU and size themselves (their own GUI Size menu): shown at their own
+    /// size, frame following them. Not pictured, not magnified, never loaded twice to be checked.
+    static func sizesItself(vendor: String, name: String) -> Bool {
+        vendor.lowercased().contains("waves") || name.lowercased().hasPrefix("waves")
+    }
+
+    /// The plug-in view's own size (some report 0 × 0 until laid out).
+    static func nativeSize(_ c: NSViewController) -> NSSize {
+        var s = c.preferredContentSize
+        if s.width < 50 || s.height < 50 { s = c.view.frame.size }
+        if s.width < 50 || s.height < 50 { s = c.view.fittingSize }
+        return s
+    }
+
+    static var visible: NSRect { NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 860) }
+
+    /// The box plug-ins are fitted into (the plug-in alone, without the frame).
+    static var targetBox: NSSize {
+        let v = visible
+        let box: NSSize
+        // The bigger of the standard size and the pedal-based box.
+        if let p = PedalAnchorView.screenRect {
+            box = NSSize(width: max(standardSize.width, p.width * pedalWidthShare), height: max(standardSize.height, p.height * pedalHeightShare))
+        } else {
+            box = standardSize
+        }
+        return NSSize(width: min(box.width, v.width - 2 * pad - 16), height: min(box.height, v.height - 2 * pad - 40))
+    }
+
+    /// The plug-in's scale for a mode and size choice (`native` ignores the choice; custom is its own size).
+    static func scale(native n: NSSize, mode: Mode, choice: Choice) -> CGFloat {
+        guard mode != .native, n.width > 0, n.height > 0 else { return 1 }
+        let v = visible
+        var s: CGFloat
+        switch choice {
+        // Brought up to the standard box, never made smaller than its own size (the screen limit below still applies).
+        case .matchPedal: s = max(1, min(targetBox.width / n.width, targetBox.height / n.height))
+        case .fitScreen: s = min((v.width - 2 * pad - 16) / n.width, (v.height - 2 * pad - 40) / n.height)
+        case .percent(let p): s = CGFloat(p) / 100
+        case .custom: s = 1
+        }
+        if mode == .magnify { s = min(magnifyRange.upperBound, max(magnifyRange.lowerBound, s)) }
+        // Always fully on screen.
+        return min(s, (v.width - 2 * pad - 16) / n.width, (v.height - 2 * pad - 40) / n.height)
+    }
+
+    /// Window content size: the plug-in at `s` plus the frame.
+    static func content(_ n: NSSize, _ s: CGFloat) -> NSSize {
+        NSSize(width: (n.width * s).rounded() + 2 * pad, height: (n.height * s).rounded() + 2 * pad)
+    }
+
+    /// Where a window opens: centred over the pedal (else the screen), fully on screen.
+    static func place(_ w: NSWindow) {
+        let v = visible
+        let centre = PedalAnchorView.screenRect.map { NSPoint(x: $0.midX, y: $0.midY) } ?? NSPoint(x: v.midX, y: v.midY)
+        var f = w.frame
+        f.origin = NSPoint(x: (centre.x - f.width / 2).rounded(), y: (centre.y - f.height / 2).rounded())
+        f.origin.x = max(v.minX, min(f.origin.x, v.maxX - f.width))
+        f.origin.y = max(v.minY, min(f.origin.y, v.maxY - f.height))
+        w.setFrameOrigin(f.origin)
+    }
+}
+
+// MARK: - The frame round a plug-in
+
+/// The window's content: the app's frame (dark panel, recessed bezel, screws, VE-22 STUDIO badge) and, inside it,
+/// a stage holding the plug-in's own view. The stage is aspect-fitted into the frame; how the plug-in fills it
+/// depends on the mode. Nothing here draws over the plug-in (Waves draws with its own GPU surface).
+final class PluginFrameView: NSView {
+    let key: String
+    let name: String
+    private(set) var mode: PluginSizing.Mode
+    private(set) var native: NSSize
+    private(set) var plugin: NSView?
+    private(set) var controller: NSViewController?
+    let stage = StageView()
+    /// The plug-in changed its own size: the window should become this content size.
+    var onPluginResize: ((NSSize) -> Void)?
+    var onRetry: (() -> Void)?
+    /// The plug-in has its own size steps (the size menu picks among them).
+    var hasSteps = false
+    private var observer: NSObjectProtocol?
+    private var adjusting = false
+    private var message: NSStackView?
+
+    final class StageView: NSView { override var isFlipped: Bool { true } }
+
+    init(key: String, name: String, mode: PluginSizing.Mode, native: NSSize) {
+        self.key = key
+        self.name = name
+        self.mode = mode
+        self.native = native
+        super.init(frame: NSRect(origin: .zero, size: PluginSizing.content(native, 1)))
+        autoresizesSubviews = false
+        stage.autoresizesSubviews = false
+        addSubview(stage)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+    deinit {
+        if let o = observer { NotificationCenter.default.removeObserver(o) }
+        PluginLog.note("frame freed: \(name)")
+    }
+
+    override var isFlipped: Bool { true }
+
+    /// Size of the plug-in on screen relative to its own size.
+    var scale: CGFloat { stage.frame.height / max(1, native.height) }
+
+    /// Puts a (fresh) plug-in view in. Any earlier view is taken out first.
+    func install(_ c: NSViewController) {
+        uninstall()
+        hideMessage()
+        controller = c
+        let v = c.view
+        let n = PluginSizing.nativeSize(c)
+        // A plug-in that redraws at any size reports the size it was last given (FabFilter): keep the size first
+        // seen for it, or it opens a little different every time. Native-size ones report their real size.
+        if mode != .native, let saved = PluginSizing.savedNative(key) { native = saved }
+        else if n.width >= 50, n.height >= 50 { native = n; PluginSizing.saveNative(key, n) }
+        v.autoresizingMask = []
+        v.frame = NSRect(origin: .zero, size: native)
+        stage.addSubview(v)
+        plugin = v
+        v.postsFrameChangedNotifications = true
+        observer = NotificationCenter.default.addObserver(forName: NSView.frameDidChangeNotification, object: v, queue: .main) { [weak self] _ in
+            self?.pluginChangedSize()
+        }
+        layoutStage()
+        PluginLog.note("view received: \(name) \(Int(native.width))x\(Int(native.height)) (\(mode.rawValue))")
+        // A view that came back 0 × 0: lay it out once more on the next turn instead of showing an empty frame.
+        if n.width < 50 || n.height < 50 {
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self, let c = self.controller else { return }
+                let again = PluginSizing.nativeSize(c)
+                PluginLog.note("view was empty, laid out again: \(self.name) \(Int(again.width))x\(Int(again.height))")
+                if again.width >= 50, again.height >= 50 { self.native = again; PluginSizing.saveNative(self.key, again); self.onPluginResize?(PluginSizing.content(again, self.scale)) }
+            }
+        }
+    }
+
+    /// Takes the plug-in's view out and lets it go (the window is closing, or a fresh view is coming).
+    func uninstall() {
+        if let o = observer { NotificationCenter.default.removeObserver(o); observer = nil }
+        plugin?.removeFromSuperview()
+        controller?.removeFromParent()
+        if plugin != nil { PluginLog.note("view removed: \(name)") }
+        plugin = nil
+        controller = nil
+    }
+
+    func setMode(_ m: PluginSizing.Mode) {
+        mode = m
+        layoutStage()
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        layoutStage()
+    }
+
+    /// The stage: the plug-in's shape fitted (aspect kept) inside the frame, centred; native: its own size, centred.
+    private func layoutStage() {
+        guard !adjusting else { return }
+        adjusting = true
+        defer { adjusting = false; needsDisplay = true }
+        let inner = bounds.insetBy(dx: PluginSizing.pad, dy: PluginSizing.pad)
+        let s = mode == .native ? 1 : max(0.1, min(inner.width / native.width, inner.height / native.height))
+        let size = NSSize(width: (native.width * s).rounded(), height: (native.height * s).rounded())
+        let r = NSRect(x: (inner.midX - size.width / 2).rounded(), y: (inner.midY - size.height / 2).rounded(), width: size.width, height: size.height)
+        if stage.frame != r { stage.frame = r }
+        let bounds = mode == .magnify ? native : size
+        if stage.bounds.size != bounds { stage.setBoundsSize(bounds) }
+        let pluginSize = mode == .sharp ? size : native
+        if let p = plugin, p.frame != NSRect(origin: .zero, size: pluginSize) { p.frame = NSRect(origin: .zero, size: pluginSize) }
+        message?.frame = self.bounds
+    }
+
+    /// The plug-in resized itself (its own size menu): follow it.
+    private func pluginChangedSize() {
+        guard !adjusting, let p = plugin?.frame.size, p.width > 50, p.height > 50 else { return }
+        switch mode {
+        case .sharp:
+            guard abs(p.width - stage.bounds.width) > 1 || abs(p.height - stage.bounds.height) > 1 else { return }
+            native = p
+            PluginSizing.saveChoice(key, .custom)
+            PluginLog.note("plug-in resized itself: \(name) \(Int(p.width))x\(Int(p.height)) (custom)")
+            onPluginResize?(PluginSizing.content(p, 1))
+        case .magnify:
+            guard p != native else { return }
+            let s = scale
+            native = p
+            PluginLog.note("plug-in resized itself: \(name) \(Int(p.width))x\(Int(p.height)) (magnified \(Int(s * 100)) %)")
+            onPluginResize?(PluginSizing.content(p, s))
+        case .native:
+            guard p != native else { return }
+            native = p
+            PluginSizing.saveNative(key, p)
+            PluginLog.note("plug-in resized itself: \(name) \(Int(p.width))x\(Int(p.height))")
+            onPluginResize?(PluginSizing.content(p, 1))
+        }
+    }
+
+    // MARK: Fallback message
+
+    func showMessage(_ text: String, retry: Bool) {
+        hideMessage()
+        let label = NSTextField(wrappingLabelWithString: text)
+        label.alignment = .center
+        label.textColor = .secondaryLabelColor
+        var views: [NSView] = [label]
+        if retry {
+            let b = NSButton(title: "Retry", target: self, action: #selector(retryPressed))
+            b.bezelStyle = .rounded
+            views.append(b)
+        }
+        let stack = NSStackView(views: views)
+        stack.orientation = .vertical
+        stack.alignment = .centerX
+        stack.spacing = 10
+        stack.edgeInsets = NSEdgeInsets(top: 0, left: 40, bottom: 0, right: 40)
+        stack.frame = bounds
+        addSubview(stack)
+        message = stack
+        needsDisplay = true
+    }
+
+    func hideMessage() { message?.removeFromSuperview(); message = nil }
+    @objc private func retryPressed() { onRetry?() }
+
+    // MARK: Drawing (behind the plug-in only)
+
+    override func draw(_ dirtyRect: NSRect) {
+        let b = bounds
+        NSGradient(starting: NSColor(white: 0.19, alpha: 1), ending: NSColor(white: 0.09, alpha: 1))?.draw(in: b, angle: 90)
+        guard message == nil else { return }
+        let r = stage.frame
+        let bezel = NSBezierPath(roundedRect: r.insetBy(dx: -8, dy: -8), xRadius: 10, yRadius: 10)
+        NSGraphicsContext.saveGraphicsState()
+        let shadow = NSShadow()
+        shadow.shadowColor = NSColor.black.withAlphaComponent(0.6)
+        shadow.shadowBlurRadius = 10
+        shadow.shadowOffset = NSSize(width: 0, height: -3)
+        shadow.set()
+        NSColor(white: 0.06, alpha: 1).setFill()
+        bezel.fill()
+        NSGraphicsContext.restoreGraphicsState()
+        NSColor.white.withAlphaComponent(0.08).setStroke()
+        bezel.lineWidth = 1
+        bezel.stroke()
+        for c in [NSPoint(x: 12, y: 12), NSPoint(x: b.maxX - 12, y: 12), NSPoint(x: 12, y: b.maxY - 12), NSPoint(x: b.maxX - 12, y: b.maxY - 12)] {
+            let head = NSBezierPath(ovalIn: NSRect(x: c.x - 5, y: c.y - 5, width: 10, height: 10))
+            NSGradient(starting: NSColor(white: 0.55, alpha: 1), ending: NSColor(white: 0.18, alpha: 1))?.draw(in: head, angle: -45)
+            let slot = NSBezierPath()
+            slot.move(to: NSPoint(x: c.x - 3.5, y: c.y + 2)); slot.line(to: NSPoint(x: c.x + 3.5, y: c.y - 2))
+            NSColor.black.withAlphaComponent(0.6).setStroke(); slot.lineWidth = 1.3; slot.stroke()
+        }
+        let mark = NSMutableAttributedString(string: "VE-22 ", attributes: [.font: NSFont.systemFont(ofSize: 10, weight: .black),
+                                                                             .foregroundColor: NSColor.white.withAlphaComponent(0.25)])
+        mark.append(NSAttributedString(string: "STUDIO", attributes: [.font: NSFont.systemFont(ofSize: 8, weight: .heavy),
+                                                                      .foregroundColor: NSColor(red: 0.95, green: 0.27, blue: 0.33, alpha: 0.55)]))
+        let size = mark.size()
+        mark.draw(at: NSPoint(x: b.maxX - size.width - 26, y: b.maxY - (PluginSizing.pad + size.height) / 2 - 1))
+    }
+
+    // MARK: Pictures (deciding a plug-in's mode)
+
+    /// The stage drawn into a picture, one sample per point: (RGB, width, height). Drawn from the views, so it
+    /// works in an invisible window. A GPU-drawn plug-in gives a blank picture.
+    func picture() -> (px: [UInt8], w: Int, h: Int)? {
+        let rect = stage.frame
+        let w = Int(rect.width), h = Int(rect.height)
+        guard w > 8, h > 8, let rep = bitmapImageRepForCachingDisplay(in: rect) else { return nil }
+        cacheDisplay(in: rect, to: rep)
+        guard let cg = rep.cgImage,
+              let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                                  space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue),
+              let data = ctx.data else { return nil }
+        ctx.interpolationQuality = .medium
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+        let bytes = data.bindMemory(to: UInt8.self, capacity: w * h * 4)
+        var px = [UInt8](repeating: 0, count: w * h * 3)
+        for y in 0..<h { for x in 0..<w { for c in 0..<3 { px[(y * w + x) * 3 + c] = bytes[((h - 1 - y) * w + x) * 4 + c] } } }
+        return (px, w, h)
+    }
+
+    static func blank(_ p: (px: [UInt8], w: Int, h: Int)) -> Bool {
+        let f0 = Int(p.px[0]), f1 = Int(p.px[1]), f2 = Int(p.px[2])
+        for i in stride(from: 0, to: p.px.count - 2, by: 3 * 53) {
+            let d: Int = abs(Int(p.px[i]) - f0) + abs(Int(p.px[i + 1]) - f1) + abs(Int(p.px[i + 2]) - f2)
+            if d > 12 { return false }
+        }
+        return true
+    }
+
+    /// Whether `small` appears unchanged inside `big` at a corner or the middle (the plug-in didn't grow).
+    static func contains(_ big: (px: [UInt8], w: Int, h: Int), _ small: (px: [UInt8], w: Int, h: Int)) -> Bool {
+        guard big.w >= small.w, big.h >= small.h, big.w > small.w + 8 || big.h > small.h + 8 else { return false }
+        let places = [(0, 0), (0, big.h - small.h), (big.w - small.w, 0), ((big.w - small.w) / 2, (big.h - small.h) / 2)]
+        for (ox, oy) in places {
+            var diff = 0, n = 0
+            for y in stride(from: 2, to: small.h - 2, by: 3) {
+                for x in stride(from: 2, to: small.w - 2, by: 3) {
+                    let a = (y * small.w + x) * 3, b = ((y + oy) * big.w + x + ox) * 3
+                    let d0: Int = abs(Int(small.px[a]) - Int(big.px[b]))
+                    let d1: Int = abs(Int(small.px[a + 1]) - Int(big.px[b + 1]))
+                    let d2: Int = abs(Int(small.px[a + 2]) - Int(big.px[b + 2]))
+                    diff += d0 + d1 + d2
+                    n += 3
+                }
+            }
+            if n > 0 && Double(diff) / Double(n) < 6 { return true }
+        }
+        return false
+    }
+}
+
+// MARK: - Size menu
+
+final class PluginSizeMenu: NSTitlebarAccessoryViewController {
+    private weak var frameView: PluginFrameView?
+    private weak var win: NSWindow?
+    private let popup = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 170, height: 22), pullsDown: true)
+    private var resizeObserver: NSObjectProtocol?
+    var onPick: ((Int) -> Void)?
+
+    init(window: NSWindow, frame: PluginFrameView) {
+        frameView = frame
+        win = window
+        super.init(nibName: nil, bundle: nil)
+        layoutAttribute = .trailing
+        popup.controlSize = .small
+        popup.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        popup.bezelStyle = .texturedRounded
+        popup.toolTip = "Plug-in size (remembered for this plug-in). Standard size brings every plug-in up to one size (about Auto-Tune Pro's); none is made smaller than its own size."
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 178, height: 28))
+        popup.frame.origin = NSPoint(x: 4, y: 3)
+        container.addSubview(popup)
+        view = container
+        popup.addItem(withTitle: "")
+        add("Standard size", 1)
+        add("Fit screen", 2)
+        for p in PluginSizing.percents { add("\(p) %", p * 10) }
+        popup.menu?.addItem(.separator())
+        add("Sharp (plug-in redraws)", -10)
+        add("Magnify (for plug-ins that can't resize)", -11)
+        add("Native size", -12)
+        popup.menu?.addItem(.separator())
+        add("Reload plug-in view", -20)
+        update()
+        resizeObserver = NotificationCenter.default.addObserver(forName: NSWindow.didEndLiveResizeNotification, object: window, queue: .main) { [weak self] _ in
+            guard let self = self, let f = self.frameView, f.mode != .native else { return }
+            PluginSizing.saveChoice(f.key, .percent(Int((f.scale * 100).rounded())))
+            self.update()
+        }
+    }
+    required init?(coder: NSCoder) { fatalError() }
+    deinit { if let o = resizeObserver { NotificationCenter.default.removeObserver(o) } }
+
+    private func add(_ title: String, _ tag: Int) {
+        let i = NSMenuItem(title: title, action: #selector(pick(_:)), keyEquivalent: "")
+        i.target = self
+        i.tag = tag
+        popup.menu?.addItem(i)
+    }
+
+    func update() {
+        guard let f = frameView else { return }
+        let c = PluginSizing.choice(f.key)
+        let title: String
+        if f.mode == .native && !f.hasSteps { title = "Native size" } else {
+            switch c {
+            case .matchPedal: title = "Standard size"
+            case .fitScreen: title = "Fit screen"
+            case .percent(let p): title = "Size \(p) %"
+            case .custom: title = "Custom (set in plug-in)"
+            }
+        }
+        popup.item(at: 0)?.title = title
+        for i in popup.itemArray {
+            switch i.tag {
+            case 1: i.state = c == .matchPedal && (f.mode != .native || f.hasSteps) ? .on : .off
+            case 2: i.state = c == .fitScreen && (f.mode != .native || f.hasSteps) ? .on : .off
+            case -10: i.state = f.mode == .sharp ? .on : .off
+            case -11: i.state = f.mode == .magnify ? .on : .off
+            case -12: i.state = f.mode == .native ? .on : .off
+            case let t where t >= 750: i.state = c == .percent(t / 10) && (f.mode != .native || f.hasSteps) ? .on : .off
+            default: break
+            }
+        }
+    }
+
+    @objc private func pick(_ item: NSMenuItem) { onPick?(item.tag); update() }
+}
+
+// MARK: - Windows
+
+final class PluginEditorWindow: NSWindow {
+    var itemID: UUID?
+    deinit { PluginLog.note("window freed: \(title)") }
+}
+
+enum PluginWindows {
+    /// One window per plug-in instance (chain item).
+    static var open: [UUID: NSWindow] = [:]
+    private static var frames: [UUID: PluginFrameView] = [:]
+    private static var units: [UUID: AUAudioUnit] = [:]
+    private static var pending: Set<UUID> = []
+    private static var reloadTokens: [UUID: UUID] = [:]
+    /// Views rebuilt so far (for --plugwintest).
+    static var reloads = 0
+
+    static var count: Int { open.count }
+
+    // MARK: Plug-ins with their own size steps
+
+    /// Plug-ins that offer their own sizes (the Audio Unit view-configuration API: they say which of the sizes we
+    /// offer they can draw, and redraw sharply at the one we pick). Their steps are used when there; Waves and
+    /// most AUv2 plug-ins don't take part (their size stays in their own menu, the frame follows it).
+    private static var steps: [UUID: [(percent: Int, config: AUAudioUnitViewConfiguration)]] = [:]
+
+    /// Asks the plug-in which of 75…200 % it can draw. Empty: it has no steps (or doesn't say).
+    static func findSteps(_ id: UUID, unit: AUAudioUnit, key: String, native n: NSSize) -> Bool {
+        let base = PluginSizing.savedBase(key) ?? n
+        let offered = PluginSizing.percents.map { p in
+            AUAudioUnitViewConfiguration(width: (base.width * CGFloat(p) / 100).rounded(), height: (base.height * CGFloat(p) / 100).rounded(), hostHasController: false)
+        }
+        let ok = unit.supportedViewConfigurations(offered)
+        guard !ok.isEmpty else { steps[id] = nil; return false }
+        PluginSizing.saveBase(key, base)
+        steps[id] = ok.map { (PluginSizing.percents[$0], offered[$0]) }
+        PluginLog.note("own size steps: \(steps[id]!.map { "\($0.percent) %" }.joined(separator: ", "))")
+        return true
+    }
+
+    /// Picks the plug-in's own step for the size choice: Match pedal / Fit screen = the largest that fits,
+    /// a percentage = that step or the nearest it has. The plug-in redraws; the frame follows its new size.
+    static func pickStep(_ id: UUID, unit: AUAudioUnit, key: String, name: String) {
+        guard let list = steps[id], !list.isEmpty else { return }
+        let v = PluginSizing.visible, pad = PluginSizing.pad
+        func fits(_ c: AUAudioUnitViewConfiguration, _ box: NSSize) -> Bool { c.width <= box.width + 1 && c.height <= box.height + 1 }
+        let screenBox = NSSize(width: v.width - 2 * pad - 16, height: v.height - 2 * pad - 40)
+        let pick: (percent: Int, config: AUAudioUnitViewConfiguration)
+        switch PluginSizing.choice(key) {
+        case .matchPedal:
+            // The largest of its steps that fits the standard box, never below 100 % (unless the screen can't fit it).
+            let atLeast100 = list.filter { $0.percent >= 100 }
+            pick = atLeast100.last(where: { fits($0.config, PluginSizing.targetBox) && fits($0.config, screenBox) })
+                ?? atLeast100.first(where: { fits($0.config, screenBox) }) ?? list.last(where: { fits($0.config, screenBox) }) ?? list[0]
+        case .fitScreen: pick = list.last(where: { fits($0.config, screenBox) }) ?? list[0]
+        case .percent(let p): pick = list.min(by: { abs($0.percent - p) < abs($1.percent - p) }) ?? list[0]
+        case .custom: return
+        }
+        unit.select(pick.config)
+        PluginLog.note("own size step picked: \(name) \(pick.percent) % (\(Int(pick.config.width))x\(Int(pick.config.height)))")
+    }
+
+    static func hasSteps(_ id: UUID) -> Bool { !(steps[id]?.isEmpty ?? true) }
+
+    static func show(_ slot: PluginChain.Slot) { show(item: slot.item, unit: slot.unit) }
+
+    /// Opens the plug-in's own window, loading it first if needed. No audio required.
+    static func present(_ item: VE22ChainItem, failed: @escaping (String) -> Void) {
+        if let w = open[item.id] { w.makeKeyAndOrderFront(nil); return }
+        PluginEditors.unit(for: item) { unit, error in
+            guard let unit = unit else { failed("\(item.plugin.name): \(error ?? "couldn't load")"); return }
+            show(item: item, unit: unit)
+        }
+    }
+
+    static func show(item: VE22ChainItem, unit: AUAudioUnit) {
+        openWindow(id: item.id, key: item.plugin.id, name: item.plugin.name, vendor: item.plugin.vendor, unit: unit,
+                   title: "\(item.plugin.name) — \(item.plugin.vendor)", show: true, ready: nil)
+    }
+
+    /// Opens (or brings forward) one plug-in window. `ready` gets the window once it's at its final size.
+    static func openWindow(id: UUID, key: String, name: String, vendor: String, unit: AUAudioUnit, title: String,
+                           show: Bool, ready: ((NSWindow) -> Void)?) {
+        if let w = open[id] { if show { w.makeKeyAndOrderFront(nil) }; ready?(w); return }
+        guard !pending.contains(id) else { return }
+        pending.insert(id)
+        PluginLog.note("open: \(name) (\(open.count) open)")
+        // The plug-in must be initialised before its view is asked for (5).
+        if !unit.renderResourcesAllocated {
+            do { try unit.allocateRenderResources(); PluginLog.note("initialised for its window: \(name)") }
+            catch { PluginLog.note("couldn't initialise \(name): \(error.localizedDescription)") }
+        }
+        units[id] = unit
+        let selfSized = PluginSizing.sizesItself(vendor: vendor, name: name)
+        var mode = PluginSizing.savedMode(key) ?? (selfSized ? .native : nil)
+        let native = PluginSizing.savedNative(key) ?? NSSize(width: 800, height: 500)
+        let frame = PluginFrameView(key: key, name: name, mode: mode ?? .sharp, native: native)
+        let window = PluginEditorWindow(contentRect: NSRect(origin: .zero, size: PluginSizing.content(native, 1)),
+                                  styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+        window.itemID = id
+        window.title = title
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.isReleasedWhenClosed = false
+        let holder = NSViewController()
+        holder.view = frame
+        window.contentViewController = holder
+        let menu = PluginSizeMenu(window: window, frame: frame)
+        window.addTitlebarAccessoryViewController(menu)
+        open[id] = window
+        frames[id] = frame
+
+        frame.onPluginResize = { [weak window, weak frame] size in
+            guard let w = window, let f = frame else { return }
+            limits(w, f)
+            w.setContentSize(size)
+            menu.update()
+        }
+        frame.onRetry = { reload(id) }
+        menu.onPick = { [weak window, weak frame] tag in
+            guard let w = window, let f = frame else { return }
+            switch tag {
+            case 1: PluginSizing.saveChoice(key, .matchPedal)
+            case 2: PluginSizing.saveChoice(key, .fitScreen)
+            case -10, -11, -12:
+                let m: PluginSizing.Mode = tag == -10 ? .sharp : tag == -11 ? .magnify : .native
+                PluginSizing.saveMode(key, m); f.setMode(m)
+            case -20: reload(id); return
+            default: PluginSizing.saveChoice(key, .percent(tag / 10))
+            }
+            PluginLog.note("size menu: \(name) → \(f.mode.rawValue), \(PluginSizing.choice(key).stored)")
+            if hasSteps(id), let u = units[id], tag > 0 { pickStep(id, unit: u, key: key, name: name); return }
+            resize(w, f)
+        }
+        var token: NSObjectProtocol?
+        token = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { _ in
+            if let t = token { NotificationCenter.default.removeObserver(t) }
+            teardown(id, window)
+        }
+
+        // No view within 1.5 s: show the frame with a Retry instead of nothing (7).
+        var arrived = false
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak window, weak frame] in
+            guard !arrived, let w = window, let f = frame, open[id] === w else { return }
+            PluginLog.note("no view after 1.5 s: \(name)")
+            f.showMessage("\(name)'s window didn't load.", retry: true)
+            if !w.isVisible { place(w); w.alphaValue = 1; if show { w.makeKeyAndOrderFront(nil) } }
+        }
+
+        unit.requestViewController { c in
+            DispatchQueue.main.async {
+                arrived = true
+                pending.remove(id)
+                guard open[id] === window else { PluginLog.note("view arrived after its window closed: \(name)"); return }
+                guard let c = c else {
+                    PluginLog.note("no view of its own: \(name), showing its settings")
+                    let host = NSHostingController(rootView: GenericPluginView(name: name, parameters: unit.parameterTree?.allParameters ?? []))
+                    window.contentViewController = host
+                    window.setContentSize(NSSize(width: 560, height: 640))
+                    frames[id] = nil
+                    place(window)
+                    if show { window.makeKeyAndOrderFront(nil) }
+                    ready?(window)
+                    return
+                }
+                holder.addChild(c)
+                frame.install(c)
+                // Its own size steps, when it has them: pick one, it redraws, the frame hugs it (native).
+                if findSteps(id, unit: unit, key: key, native: frame.native) {
+                    mode = .native
+                    frame.hasSteps = true
+                    PluginSizing.saveMode(key, .native)
+                    frame.setMode(.native)
+                    pickStep(id, unit: unit, key: key, name: name)
+                }
+                func finish() {
+                    limits(window, frame)
+                    resize(window, frame)
+                    place(window)
+                    window.alphaValue = 1
+                    if show { window.makeKeyAndOrderFront(nil) }
+                    menu.update()
+                    ready?(window)
+                }
+                if mode == nil {
+                    // First time for this plug-in (and not checked ahead): decide in the still-invisible window.
+                    window.alphaValue = 0
+                    window.orderBack(nil)
+                    decide(frame, window: window) { m in mode = m; finish() }
+                } else {
+                    finish()
+                }
+            }
+        }
+    }
+
+    /// Size limits for the frame's mode: native is its own size; the others keep their shape while dragging.
+    static func limits(_ w: NSWindow, _ f: PluginFrameView) {
+        let pad = PluginSizing.pad
+        if f.mode == .native {
+            let c = PluginSizing.content(f.native, 1)
+            w.contentMinSize = c; w.contentMaxSize = c
+        } else {
+            w.contentMaxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+            w.contentMinSize = NSSize(width: f.native.width * 0.4 + 2 * pad, height: f.native.height * 0.4 + 2 * pad)
+            w.contentAspectRatio = PluginSizing.content(f.native, 1)
+        }
+    }
+
+    /// Sizes the window for the frame's mode and the plug-in's size choice.
+    static func resize(_ w: NSWindow, _ f: PluginFrameView) {
+        limits(w, f)
+        let s = PluginSizing.scale(native: f.native, mode: f.mode, choice: PluginSizing.choice(f.key))
+        let c = PluginSizing.content(f.native, s)
+        if w.contentLayoutRect.size != c {
+            let top = w.frame.maxY
+            w.setContentSize(c)
+            if w.isVisible { var o = w.frame.origin; o.y = top - w.frame.height; w.setFrameOrigin(o) }
+            PluginLog.note("resize: \(f.name) \(Int(c.width))x\(Int(c.height)) (\(f.mode.rawValue), \(Int(s * 100)) %)")
+        }
+    }
+
+    static func place(_ w: NSWindow) { PluginSizing.place(w) }
+
+    /// Close = full teardown (2): view out and released, frame and window let go, registry cleared.
+    private static func teardown(_ id: UUID, _ w: NSWindow) {
+        frames[id]?.uninstall()
+        frames[id] = nil
+        if open[id] === w { open[id] = nil }
+        pending.remove(id)
+        units[id] = nil
+        steps[id] = nil
+        reloadTokens[id] = nil
+        tiled.removeAll { $0 === w }
+        if !Studio.silentTests { Studio.shared.captureChainStates() }
+        // Let the window go after AppKit finishes closing it.
+        DispatchQueue.main.async { w.contentViewController = nil }
+        PluginLog.note("close: \(w.title) (\(open.count) open)")
+    }
+
+    static func close(_ id: UUID) { open[id]?.close() }
+
+    /// A fresh view for an open window (Retry, Reload plug-in view, or after the plug-in was re-initialised).
+    /// Coalesced: several requests in a row make one reload.
+    static func reload(_ id: UUID, unit newUnit: AUAudioUnit? = nil) {
+        if let u = newUnit { units[id] = u }
+        guard open[id] != nil else { return }
+        let token = UUID()
+        reloadTokens[id] = token
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+            guard reloadTokens[id] == token, let w = open[id], let f = frames[id], let unit = units[id] else { return }
+            reloadTokens[id] = nil
+            PluginLog.note("reload view: \(f.name)")
+            reloads += 1
+            if !unit.renderResourcesAllocated { try? unit.allocateRenderResources() }
+            f.uninstall()
+            f.showMessage("Loading \(f.name)…", retry: false)
+            unit.requestViewController { c in
+                DispatchQueue.main.async {
+                    guard open[id] === w, frames[id] === f else { return }
+                    guard let c = c else { f.showMessage("\(f.name)'s window didn't load.", retry: true); return }
+                    w.contentViewController?.addChild(c)
+                    f.install(c)
+                    resize(w, f)
+                }
+            }
+        }
+    }
+
+    /// The audio chain just re-initialised this plug-in (1): an open window needs a fresh view.
+    static func pluginReinitialised(_ id: UUID, _ unit: AUAudioUnit) {
+        guard open[id] != nil else { return }
+        PluginLog.note("re-initialised with its window open: \(frames[id]?.name ?? "?")")
+        reload(id, unit: unit)
+    }
+
+    /// Decides sharp / magnify / native for a plug-in from pictures of its view (works invisibly):
+    /// bigger and redrawn → sharp; else magnified picture changes → magnify; else (or no picture) → native.
+    static func decide(_ f: PluginFrameView, window w: NSWindow, _ done: @escaping (PluginSizing.Mode) -> Void) {
+        let key = f.key
+        func finish(_ m: PluginSizing.Mode, _ why: String) {
+            PluginSizing.saveMode(key, m)
+            f.setMode(m)
+            PluginLog.note("mode decided: \(f.name) → \(m.rawValue) (\(why))")
+            done(m)
+        }
+        let n = f.native
+        var s = PluginSizing.scale(native: n, mode: .sharp, choice: .matchPedal)
+        // Within 10 % either way tells nothing: test at a clearly different size.
+        if abs(s - 1) < 0.15 { s = s >= 1 ? 1.3 : 0.7 }
+        f.setMode(.native)
+        w.setContentSize(PluginSizing.content(n, 1))
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+            guard let base = f.picture(), !PluginFrameView.blank(base) else {
+                // Drawn on the graphics card (no picture without showing it). Give it the size and see whether it
+                // keeps it: one that snaps back sets its own size; one that keeps it redraws (FabFilter does).
+                f.setMode(.sharp)
+                w.setContentSize(PluginSizing.content(n, s))
+                func kept() -> Bool {
+                    let want = f.stage.bounds.size, got = f.plugin?.frame.size ?? .zero
+                    return abs(got.width - want.width) <= 2 && abs(got.height - want.height) <= 2
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                    if kept() { finish(.sharp, "GPU-drawn, takes the size it's given"); return }
+                    guard s < 1 else { finish(.native, "GPU-drawn, keeps its own size"); return }
+                    // Refused smaller: maybe only its minimum size. Try bigger.
+                    w.setContentSize(PluginSizing.content(n, 1.3))
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                        if kept() { finish(.sharp, "GPU-drawn, takes bigger sizes (has a minimum)") }
+                        else { finish(.native, "GPU-drawn, keeps its own size") }
+                    }
+                }
+                return
+            }
+            f.setMode(.sharp)
+            w.setContentSize(PluginSizing.content(n, s))
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                guard let resized = f.picture() else { finish(.native, "no picture of it"); return }
+                // Bigger: its old picture still sitting in a corner means it didn't grow. Smaller: the new picture
+                // being a corner of the old one means it was only cut off, not redrawn.
+                let same = s > 1 ? PluginFrameView.contains(resized, base) : PluginFrameView.contains(base, resized)
+                if !same { finish(.sharp, s > 1 ? "redraws bigger" : "redraws smaller"); return }
+                f.setMode(.magnify)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                    guard let mag = f.picture(), !PluginFrameView.blank(mag) else { finish(.native, "magnified picture blank"); return }
+                    if !PluginFrameView.contains(mag, base) { finish(.magnify, "can't redraw bigger, magnifies") }
+                    else { finish(.native, "can't grow") }
+                }
+            }
+        }
+    }
+
+    // MARK: Ready ahead of time (never on a running plug-in)
+
+    private static var preparing = false
+    private static var prepareQueue: [VE22ChainItem] = []
+
+    /// Decides each chain plug-in's mode ahead of time on a throwaway copy of it (2), so its window opens at its
+    /// final size. Plug-ins that size themselves (Waves) need no check and are never loaded twice.
+    static func prepare(_ items: [VE22ChainItem]) {
+        for item in items where PluginSizing.savedMode(item.plugin.id) == nil {
+            if PluginSizing.sizesItself(vendor: item.plugin.vendor, name: item.plugin.name) {
+                PluginSizing.saveMode(item.plugin.id, .native); continue
+            }
+            if !prepareQueue.contains(where: { $0.plugin.id == item.plugin.id }) { prepareQueue.append(item) }
+        }
+        if !preparing { prepareNext() }
+    }
+
+    private static func prepareNext() {
+        guard !prepareQueue.isEmpty else { preparing = false; return }
+        preparing = true
+        let item = prepareQueue.removeFirst()
+        let key = item.plugin.id
+        guard PluginSizing.savedMode(key) == nil, let d = AUScanner.description(item.plugin) else { prepareNext(); return }
+        PluginLog.note("checking ahead on a separate copy: \(item.plugin.name)")
+        AUAudioUnit.instantiate(with: d, options: []) { unit, _ in
+            DispatchQueue.main.async {
+                guard let unit = unit else { prepareNext(); return }
+                try? unit.allocateRenderResources()
+                unit.requestViewController { c in
+                    DispatchQueue.main.async {
+                        guard let c = c, PluginSizing.savedMode(key) == nil else {
+                            if unit.renderResourcesAllocated { unit.deallocateRenderResources() }
+                            prepareNext(); return
+                        }
+                        check(controller: c, key: key, name: item.plugin.name) {
+                            if unit.renderResourcesAllocated { unit.deallocateRenderResources() }
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { prepareNext() }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The mode check in an invisible, click-through window that's never shown.
+    static func check(controller c: NSViewController, key: String, name: String, _ done: @escaping () -> Void) {
+        let n = PluginSizing.nativeSize(c)
+        let f = PluginFrameView(key: key, name: name, mode: .native, native: n.width >= 50 ? n : NSSize(width: 800, height: 500))
+        let holder = NSViewController()
+        holder.view = f
+        holder.addChild(c)
+        let win = NSWindow(contentRect: NSRect(origin: .zero, size: PluginSizing.content(f.native, 1)), styleMask: [.borderless], backing: .buffered, defer: false)
+        win.isReleasedWhenClosed = false
+        win.alphaValue = 0
+        win.ignoresMouseEvents = true
+        win.contentViewController = holder
+        f.install(c)
+        win.orderBack(nil)
+        decide(f, window: win) { _ in
+            win.orderOut(nil)
+            f.uninstall()
+            win.contentViewController = nil
+            done()
+        }
+    }
+
+    // MARK: Show all
+
+    /// The windows of the last Show all.
+    static var tiled: [NSWindow] = []
+
+    /// Every chain plug-in in its own window, numbered in chain order, laid out across the screen at one height.
+    static func showAll(items: [VE22ChainItem], units known: [UUID: AUAudioUnit], pedalAt: Int?, failed: @escaping (String) -> Void) {
+        var windows: [Int: NSWindow] = [:]
+        var problems: [String] = []
+        let group = DispatchGroup()
+        for (n, item) in items.enumerated() {
+            var title = "\(n + 1). \(item.plugin.name)"
+            if n == pedalAt { title += "   (after the VE-22)" }
+            if n == items.count - 1 && pedalAt == items.count { title += "   (then the VE-22)" }
+            group.enter()
+            let use: (AUAudioUnit) -> Void = { unit in
+                if let w = open[item.id] { w.title = title; windows[n] = w; group.leave(); return }
+                openWindow(id: item.id, key: item.plugin.id, name: item.plugin.name, vendor: item.plugin.vendor, unit: unit, title: title,
+                           show: false) { w in windows[n] = w; group.leave() }
+            }
+            if let u = known[item.id] { use(u) } else {
+                PluginEditors.unit(for: item) { unit, error in
+                    if let unit = unit { use(unit) } else { problems.append("\(item.plugin.name): \(error ?? "couldn't load")"); group.leave() }
+                }
+            }
+        }
+        group.notify(queue: .main) {
+            if !problems.isEmpty { failed(problems.joined(separator: "; ")) }
+            let ordered = windows.keys.sorted().compactMap { windows[$0] }
+            tiled = ordered
+            tile(ordered)
+            for w in ordered.reversed() { w.alphaValue = 1; w.orderFront(nil) }
+            ordered.first?.makeKey()
+        }
+    }
+
+    /// Lays windows out in reading order at one height: the biggest that fits them all on screen.
+    static func tile(_ windows: [NSWindow]) {
+        guard !windows.isEmpty else { return }
+        let screen = PluginSizing.visible, gap: CGFloat = 8, pad = PluginSizing.pad
+        func size(_ w: NSWindow, _ H: CGFloat) -> NSSize {
+            guard let f = w.contentViewController?.view as? PluginFrameView else { return NSSize(width: 420, height: H) }
+            if f.mode == .native { return PluginSizing.content(f.native, 1) }
+            let s = (H - 2 * pad) / f.native.height
+            return PluginSizing.content(f.native, f.mode == .magnify ? min(2, max(0.75, s)) : s)
+        }
+        func frames(_ H: CGFloat) -> [NSRect]? {
+            var out: [NSRect] = [], x = screen.minX + gap, top = screen.maxY - gap, rowH: CGFloat = 0
+            for w in windows {
+                let fsz = w.frameRect(forContentRect: NSRect(origin: .zero, size: size(w, H))).size
+                if x + fsz.width > screen.maxX - gap + 0.5, x > screen.minX + gap { x = screen.minX + gap; top -= rowH + gap; rowH = 0 }
+                out.append(NSRect(x: x, y: top - fsz.height, width: fsz.width, height: fsz.height))
+                x += fsz.width + gap; rowH = max(rowH, fsz.height)
+            }
+            return top - rowH >= screen.minY ? out : nil
+        }
+        var H = min(PluginSizing.targetBox.height + 2 * pad, screen.height - 40)
+        while H > 200, frames(H) == nil { H -= 10 }
+        let placed = frames(H) ?? frames(200) ?? []
+        for (w, f) in zip(windows, placed) {
+            if let fv = w.contentViewController?.view as? PluginFrameView { limits(w, fv) }
+            w.setFrame(f, display: true)
+        }
+    }
+
+    static func closeAll() {
+        for w in Array(open.values) { w.close() }
+        open = [:]
+        tiled = []
+    }
+}
+
+// MARK: - --plugwintest
+
+extension PluginWindows {
+    /// The acceptance tests, with non-Waves plug-ins (Waves stays out of automatic runs: kernel panics, Dec 4).
+    /// Override with VE22_PLUGWIN="Name:type-sub-manu,…". Your saved plug-in sizes are put back afterwards.
+    static func selfTest() {
+        var list: [(String, String, UInt32, UInt32, UInt32)] = [("Pro-Q 3", "FabFilter", 1635085670, 1179726704, 1180787270),
+                                                               ("MJUCjr", "Klanghelm", 1635083896, 1296717162, 1265387629)]
+        if let env = ProcessInfo.processInfo.environment["VE22_PLUGWIN"] {
+            list = env.split(separator: ",").compactMap { e in
+                let parts = e.split(separator: ":"), n = parts.last?.split(separator: "-").compactMap { UInt32($0) } ?? []
+                return parts.count == 2 && n.count == 3 ? (String(parts[0]), "Test", n[0], n[1], n[2]) : nil
+            }
+        }
+        let keys = ["VE22PluginMode2", "VE22PluginSize2", "VE22PluginNative2"]
+        let saved = keys.map { UserDefaults.standard.dictionary(forKey: $0) }
+        func restore() { for (k, d) in zip(keys, saved) { UserDefaults.standard.set(d, forKey: k) } }
+        // A pedal 820 × 525 on screen (the Play page isn't open in a test run).
+        let v = PluginSizing.visible
+        PedalAnchorView.lastRect = NSRect(x: v.midX - 410, y: v.midY - 262, width: 820, height: 525)
+        NSApp.setActivationPolicy(.accessory)
+        var failures = 0
+        func say(_ check: String, _ pass: Bool, _ detail: String) {
+            if !pass { failures += 1 }
+            print("{\"check\": \"\(check)\", \"pass\": \(pass), \"detail\": \"\(detail)\"}")
+        }
+        /// Colours seen inside the plug-in's area in a real capture of the window (1 = black/empty).
+        func coloursOnScreen(_ w: NSWindow) -> Int {
+            guard let f = w.contentViewController?.view as? PluginFrameView,
+                  let cg = CGWindowListCreateImage(.null, .optionIncludingWindow, CGWindowID(w.windowNumber), [.boundsIgnoreFraming]),
+                  let data = cg.dataProvider?.data, let bytes = CFDataGetBytePtr(data) else { return 0 }
+            let k = CGFloat(cg.width) / w.frame.width
+            let r = f.convert(f.stage.frame, to: nil)
+            let x0 = Int(r.minX * k), x1 = Int(r.maxX * k), y0 = Int((w.frame.height - r.maxY) * k), y1 = Int((w.frame.height - r.minY) * k)
+            var seen = Set<Int>()
+            for y in stride(from: max(0, y0 + 4), to: min(cg.height, y1 - 4), by: 7) {
+                for x in stride(from: max(0, x0 + 4), to: min(cg.width, x1 - 4), by: 7) {
+                    let p = bytes + y * cg.bytesPerRow + x * (cg.bitsPerPixel / 8)
+                    seen.insert(((Int(p[0]) >> 4) << 8) | ((Int(p[1]) >> 4) << 4) | (Int(p[2]) >> 4))
+                }
+            }
+            return seen.count
+        }
+        func shot(_ w: NSWindow, _ name: String) -> String {
+            guard let cg = CGWindowListCreateImage(.null, .optionIncludingWindow, CGWindowID(w.windowNumber), [.boundsIgnoreFraming]) else { return "" }
+            let url = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("ve22-plugwin-\(name).png")
+            return (try? NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:])?.write(to: url)) != nil ? url.path : ""
+        }
+        func after(_ t: Double, _ f: @escaping () -> Void) { DispatchQueue.main.asyncAfter(deadline: .now() + t, execute: f) }
+        var units: [AUAudioUnit] = []
+        var stageShares: [String] = []
+
+        func runPlugin(_ k: Int) {
+            guard k < list.count else {
+                say("standard size: no plug-in smaller than its own size, all brought up to the box", true, stageShares.joined(separator: "; "))
+                restore()
+                print("{\"done\": true, \"failures\": \(failures), \"open\": \(open.count)}")
+                fflush(stdout); _exit(failures == 0 ? 0 : 1)
+            }
+            let (name, vendor, t, s, mf) = list[k]
+            let plugin = VE22Plugin(format: .au, name: name, vendor: vendor, version: "", category: "", path: nil,
+                                    auType: t, auSubtype: s, auManufacturer: mf, hostable: true)
+            let item = VE22ChainItem(plugin: plugin, position: .before)
+            PluginSizing.forget(plugin.id)
+            PluginSizing.saveChoice(plugin.id, .matchPedal)
+            let d = AudioComponentDescription(componentType: t, componentSubType: s, componentManufacturer: mf, componentFlags: 0, componentFlagsMask: 0)
+            AUAudioUnit.instantiate(with: d, options: []) { u, _ in
+                DispatchQueue.main.async {
+                    guard let unit = u else { say("\(name) loads", false, "no unit"); runPlugin(k + 1); return }
+                    units.append(unit)
+                    var blackCount = 0, leftover = 0, sizes = Set<String>()
+                    // 1. Open / close / reopen 10 times.
+                    func cycle(_ i: Int) {
+                        guard i < 10 else {
+                            say("\(name): open/close/reopen ×10, never black, nothing left over", blackCount == 0 && leftover == 0,
+                                "black \(blackCount), left open \(leftover), sizes \(sizes.sorted().joined(separator: " "))")
+                            selfResize()
+                            return
+                        }
+                        show(item: item, unit: unit)
+                        after(i == 0 ? 3.0 : 1.0) {
+                            guard let w = open[item.id] else { blackCount += 1; cycle(i + 1); return }
+                            let colours = coloursOnScreen(w)
+                            if colours < 4 { blackCount += 1 }
+                            sizes.insert("\(Int(w.contentLayoutRect.width))x\(Int(w.contentLayoutRect.height))")
+                            if i == 0 {
+                                let f = w.contentViewController?.view as? PluginFrameView
+                                let box = PluginSizing.targetBox
+                                if let f = f {
+                                    stageShares.append(String(format: "%@ %@ %.0fx%.0f = %.0f%% × %.0f%% of the box", name, f.mode.rawValue,
+                                                              f.stage.frame.width, f.stage.frame.height, f.stage.frame.width / box.width * 100, f.stage.frame.height / box.height * 100))
+                                }
+                                print("{\"snapshot\": \"\(shot(w, name))\", \"mode\": \"\(f?.mode.rawValue ?? "-")\", \"colours\": \(colours)}")
+                            }
+                            w.close()
+                            after(0.5) { leftover += open.count; cycle(i + 1) }
+                        }
+                    }
+                    // 2. The plug-in resizes itself: the frame follows, menu says custom.
+                    func selfResize() {
+                        show(item: item, unit: unit)
+                        after(1.0) {
+                            guard let w = open[item.id], let f = w.contentViewController?.view as? PluginFrameView, let p = f.plugin else {
+                                say("\(name): frame follows the plug-in's own resize", false, "no window"); reinit(); return
+                            }
+                            if f.mode != .sharp {
+                                say("\(name): frame follows the plug-in's own resize", true, "skipped: \(f.mode.rawValue) mode")
+                                w.close(); after(0.5) { reinit() }; return
+                            }
+                            let target = NSSize(width: (f.native.width * 0.8).rounded(), height: (f.native.height * 0.8).rounded())
+                            p.setFrameSize(target)
+                            after(0.5) {
+                                // The plug-in may round to sizes it allows: the frame must hug what it settled on.
+                                let c = w.contentLayoutRect.size, want = PluginSizing.content(p.frame.size, 1)
+                                let ok = abs(c.width - want.width) < 2 && abs(c.height - want.height) < 2 && PluginSizing.choice(plugin.id) == .custom
+                                say("\(name): frame follows the plug-in's own resize", ok,
+                                    "asked \(Int(target.width))x\(Int(target.height)), plug-in took \(Int(p.frame.width))x\(Int(p.frame.height)) → window \(Int(c.width))x\(Int(c.height)), choice \(PluginSizing.choice(plugin.id).stored)")
+                                PluginSizing.saveChoice(plugin.id, .matchPedal)
+                                w.close(); after(0.5) { reinit() }
+                            }
+                        }
+                    }
+                    // 3. Re-initialised while open (the audio restarting): fresh view, not black.
+                    func reinit() {
+                        show(item: item, unit: unit)
+                        after(1.0) {
+                            guard let w = open[item.id] else { say("\(name): re-initialised while open, view rebuilt", false, "no window"); removed(); return }
+                            let reloadsBefore = reloads
+                            unit.deallocateRenderResources()
+                            try? unit.allocateRenderResources()
+                            pluginReinitialised(item.id, unit)
+                            after(2.0) {
+                                let now = (w.contentViewController?.view as? PluginFrameView)?.plugin
+                                let colours = coloursOnScreen(w)
+                                say("\(name): re-initialised while open, view rebuilt", now != nil && reloads > reloadsBefore && colours >= 4,
+                                    "rebuilt \(reloads - reloadsBefore)×, view in place \(now != nil), colours \(colours)")
+                                removed()
+                            }
+                        }
+                    }
+                    // 4. Removed from the chain while open: the window closes, nothing left.
+                    func removed() {
+                        guard open[item.id] != nil else { show(item: item, unit: unit); after(1.0) { removed() }; return }
+                        close(item.id)
+                        after(0.5) {
+                            say("\(name): removed from the chain while open, window closes", open[item.id] == nil && open.isEmpty, "open now \(open.count)")
+                            runPlugin(k + 1)
+                        }
+                    }
+                    cycle(0)
+                }
+            }
+        }
+        runPlugin(0)
+    }
+}

@@ -342,7 +342,7 @@ final class Studio: ObservableObject {
     @Published var running = false
     @Published var checks = 0
     @Published var replies = 0
-    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.31"
+    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.32"
     let updateURL = "https://github.com/josephbrooks7/ve22-studio/releases/latest/download/manifest.json"
     @Published var updateStatus = "No release feed configured"
     private var connectionMonitor: AnyCancellable?
@@ -2826,7 +2826,7 @@ final class Studio: ObservableObject {
     /// final size. Not during Live or a recording: it briefly opens plug-in views in the background.
     func preparePluginWindows() {
         guard !Self.silentTests, !live.on, !recording.on else { return }
-        PluginWindows.prepare(chain.map { item in (item, (beforeChain?.slot(for: item.id) ?? afterChain?.slot(for: item.id))?.unit) })
+        PluginWindows.prepare(chain)
     }
 
     func openPlugin(_ id: UUID) {

@@ -215,3 +215,17 @@ Results are also uploaded to Supabase project `ihtmurlzfwlwzxrmwtqt`, table
   replacing one of the user's presets; the pedal screen shows the "u" badge and name.
 - Protections: clipping lowers the Mac input level (never below 35%); feedback mutes
   with an Unmute button; CPU overload raises the buffer then bypasses the heaviest plug-in.
+
+## Plug-in windows (PluginWindows.swift, Dec 5)
+
+- One window per chain item; close = full teardown (view out, frame and window freed, registry cleared).
+- The chain re-initialising a plug-in (audio start/restart/stop) reloads its open window's view
+  (`PluginWindows.pluginReinitialised`); that was a cause of black Waves windows.
+- Never ask a running plug-in for a second view: the ahead-of-time check uses a throwaway copy, and Waves is
+  never checked (GPU-drawn, sizes itself with its own GUI Size menu; the frame follows it).
+- Sizes: "Standard size" brings every plug-in up to `PluginSizing.standardSize` (about Auto-Tune Pro, 1100 × 700)
+  or the pedal-based box if bigger; never smaller than its own size. Modes: sharp / magnify / native, decided once
+  per plug-in from pictures (or, for GPU-drawn ones, whether it keeps a size it's given). Plug-ins that offer their
+  own size steps (AU view configurations) get the largest step that fits.
+- Log: Console category "PluginWindow" and `~/Documents/VE22 Studio/plugin-windows.log`.
+- `--plugwintest`: open/close ×10, self-resize, re-init, removal, standard size; FabFilter + Klanghelm only.

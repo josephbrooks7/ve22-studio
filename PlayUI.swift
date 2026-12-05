@@ -1471,6 +1471,8 @@ struct PluginWindow: View {
                         .frame(width: Faceplate.width, height: Faceplate.height)
                         .scaleEffect(s, anchor: .topLeading)
                         .frame(width: Faceplate.width * s, height: Faceplate.height * s, alignment: .topLeading)
+                        // Plug-in windows are sized from where the pedal is on screen.
+                        .background(PedalAnchor())
                         .frame(width: g.size.width, height: g.size.height, alignment: .top)
                 }
                 if !hideOutput { OutputSection(m: m).frame(width: 330) }
