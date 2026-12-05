@@ -133,6 +133,10 @@ import UniformTypeIdentifiers
                 m.live = LiveUI(); m.recording = RecordingUI()
                 draw(PluginWindow(m: m), CGSize(width: 1040, height: 720), "play-1040x720")
                 draw(PluginWindow(m: m), CGSize(width: 1440, height: 900), "play-1440x900")
+                // The pedal alone at the photo's size, with all three blocks on (lit rings) — in memory only, never saved.
+                draw(Faceplate(m: m), CGSize(width: Faceplate.width, height: Faceplate.height), "pedal-off")
+                for b in ["HARMONY", "EFFECT", "ECHO"] { m.device.set("\(b)/SW", 1) }
+                draw(Faceplate(m: m), CGSize(width: Faceplate.width, height: Faceplate.height), "pedal-on")
                 fflush(stdout)
                 _exit(0)
             }

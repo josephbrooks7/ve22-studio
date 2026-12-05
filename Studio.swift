@@ -1437,6 +1437,10 @@ final class Studio: ObservableObject {
         return AudioDevices.isBuiltIn(s.id) && outputIsBuiltInSpeakers
     }
     var speakerModeActive: Bool { speakerMode && speakerSetup }
+    /// The feedback guard notches ringing pitches (instead of muting) in speaker mode and whenever the
+    /// built-in mic is the input (headphones leak into it too). The audio start and the speaker-mode
+    /// watcher both use this, so they agree (they didn't: the audio restarted every 30 s, Dec 5).
+    var wantsFeedbackNotches: Bool { speakerModeActive || (audioDevice(sourceUID).map { AudioDevices.isBuiltIn($0.id) } ?? false) }
     /// Voice processing runs on the Mac's default input and output, so speaker mode's echo
     /// cancellation needs those to be the built-in mic and speakers too (the notches work regardless).
     var speakerEchoCancellation: Bool {
@@ -1455,22 +1459,27 @@ final class Studio: ObservableObject {
         let count = router.feedback.notchCount
         if count > notchesSeen {
             let hz = router.feedback.notchFrequencies[count - 1]
-            notice(String(format: "Feedback at %@ was notched out, so the sound carries on (speaker mode, %d notch%@ in use).",
-                          hz >= 1000 ? String(format: "%.1f kHz", hz / 1000) : String(format: "%.0f Hz", hz), count, count == 1 ? "" : "es"))
+            info(String(format: "Feedback at %@ was notched out, so the sound carries on (speaker mode, %d notch%@ in use).",
+                        hz >= 1000 ? String(format: "%.1f kHz", hz / 1000) : String(format: "%.0f Hz", hz), count, count == 1 ? "" : "es"), key: "notch")
         }
         notchesSeen = count
         guard !checking, !measuring, !selfTesting, deviceTest == .idle, !chainTesting else { return }
         let wantVoice = voiceProcessingActive, wantNotch = speakerModeActive
-        guard wantVoice != (router.path == "voice") || wantNotch != router.feedback.notchMode else { return }
+        guard wantVoice != (router.path == "voice") || wantsFeedbackNotches != router.feedback.notchMode else { return }
         // One try per change: if voice processing can't start, don't restart the audio every second.
         if let last = speakerSwitchTried, last.voice == wantVoice, last.notch == wantNotch, Date().timeIntervalSince(last.at) < 30 { return }
         speakerSwitchTried = (wantVoice, wantNotch, Date())
         record(wantNotch ? "Speaker mode on: built-in mic and speakers" : "Speaker mode off: headphones or another output")
         stopAudio()
         startAudio()
-        notice(wantNotch ? (wantVoice ? "Playing through the speakers: speaker mode is on — echo cancellation and feedback notches. Headphones still sound best."
-                                      : "Playing through the speakers: feedback notches are on. Make the built-in mic and speakers the Mac's defaults for echo cancellation too.")
-                         : "Headphones or another output: Performance mode — your mic untouched, lowest delay.")
+        // Going back to normal (headphones or another output) needs no message; speaker mode is mentioned once.
+        if wantNotch {
+            info(wantVoice ? "Playing through the speakers: speaker mode is on — echo cancellation and feedback notches. Headphones still sound best."
+                           : "Playing through the speakers: feedback notches are on. Make the built-in mic and speakers the Mac's defaults for echo cancellation too.",
+                 key: "speaker mode")
+        } else if protectionNotice.hasPrefix("Playing through the speakers") {
+            protectionNotice = ""
+        }
     }
 
     func setMicMode(_ mode: MicMode) {
@@ -2942,7 +2951,7 @@ final class Studio: ObservableObject {
                 router.feedbackProtection = feedbackProtection
                 // The built-in mic hears headphones too (a howl at +6 dB input gain, Dec 4): cut ringing
                 // pitches instead of muting whenever it's the input, whatever the output.
-                router.notchFeedback = speakerModeActive || (audioDevice(sourceUID).map { AudioDevices.isBuiltIn($0.id) } ?? false)
+                router.notchFeedback = wantsFeedbackNotches
                 router.noiseSettings = noise
                 router.noiseProfile = noiseStore.profiles[sourceUID]
                 notchesSeen = 0
@@ -2969,7 +2978,7 @@ final class Studio: ObservableObject {
                 else if speakerModeActive { audioStatus += " · feedback notches" }
                 if stereoActive { audioStatus += " · stereo" }
                 if !voiceProcessingActive && !speakerModeActive && outputIsBuiltInSpeakers {
-                    notice("Use headphones to hear yourself. The built-in mic hears the speakers and can feed back — or switch the mic to Voice for talking.")
+                    info("Use headphones to hear yourself. The built-in mic hears the speakers and can feed back — or switch the mic to Voice for talking.", key: "use headphones")
                 }
             } catch {
                 router.stop()
@@ -3067,6 +3076,21 @@ final class Studio: ObservableObject {
         protectionNotice = text
         lastNotice = Date()
         record("Protection: " + text)
+    }
+
+    /// A passing note, not a problem: shown once per launch and gone after 8 s. Warnings (clipping,
+    /// feedback mute, mic permission) use `notice` and stay until they're dealt with.
+    private var infoShown: Set<String> = []
+    func info(_ text: String, key: String? = nil) {
+        let k = key ?? text
+        record("Note: " + text)
+        guard !infoShown.contains(k) else { return }
+        infoShown.insert(k)
+        protectionNotice = text
+        lastNotice = Date()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
+            if self?.protectionNotice == text { self?.protectionNotice = "" }
+        }
     }
 
     /// Watches the processing load, the mic level and the output twice a
@@ -3175,7 +3199,7 @@ final class Studio: ObservableObject {
             return
         }
         if bufferChoice < 512 {
-            notice("The Mac was close to its limit (\(percent)%), so the buffer went up to \(bufferChoice * 2) frames to keep the audio running.")
+            info("The Mac was close to its limit (\(percent)%), so the buffer went up to \(bufferChoice * 2) frames to keep the audio running.")
             setBuffer(bufferChoice * 2)
             return
         }
@@ -4023,54 +4047,6 @@ final class Studio: ObservableObject {
 /// The pedal photo with a live screen and clickable controls. Every hotspot
 /// sends a VE22Input, so a rendered pedal can replace the photo later
 /// without changing how controls work.
-struct Pedal: View {
-    @ObservedObject var m: Studio
-    private let photo = Bundle.main.url(forResource: "Pedal", withExtension: "jpg").flatMap { NSImage(contentsOf: $0) }
-
-    var body: some View {
-        GeometryReader { g in
-            let w = g.size.width, h = g.size.height
-            ZStack {
-                if let photo = photo {
-                    Image(nsImage: photo).resizable().frame(width: w, height: h)
-                } else {
-                    RoundedRectangle(cornerRadius: 18).fill(Color(red: 0.78, green: 0.12, blue: 0.12))
-                }
-                LCD(device: m.device).frame(width: w * 0.232, height: h * 0.275).position(x: w * 0.371, y: h * 0.267)
-                KnobHotspot(m: m, knob: .phones).frame(width: w * 0.07, height: w * 0.07).position(x: w * 0.146, y: h * 0.145)
-                KnobHotspot(m: m, knob: .memory).frame(width: w * 0.07, height: w * 0.07).position(x: w * 0.595, y: h * 0.164)
-                KnobHotspot(m: m, knob: .harmony).frame(width: w * 0.085, height: w * 0.085).position(x: w * 0.603, y: h * 0.316)
-                KnobHotspot(m: m, knob: .effect).frame(width: w * 0.085, height: w * 0.085).position(x: w * 0.727, y: h * 0.316)
-                KnobHotspot(m: m, knob: .echo).frame(width: w * 0.085, height: w * 0.085).position(x: w * 0.862, y: h * 0.316)
-                PressHotspot(help: "EXIT • hold: lock") { m.button(.exit, released: $0) }
-                    .frame(width: w * 0.045, height: w * 0.045).position(x: w * 0.755, y: h * 0.177)
-                PressHotspot(help: "MENU • press twice: DYNAMICS") { m.button(.menu, released: $0) }
-                    .frame(width: w * 0.045, height: w * 0.045).position(x: w * 0.829, y: h * 0.177)
-                ForEach(Array(VE22Footswitch.allCases.enumerated()), id: \.offset) { index, f in
-                    FootswitchHotspot(m: m, footswitch: f, lit: footswitchLit(f))
-                        .frame(width: w * 0.145, height: w * 0.145)
-                        .position(x: w * [0.150, 0.508, 0.859][index], y: h * 0.79)
-                }
-            }
-        }
-        .aspectRatio(1236.0 / 791.0, contentMode: .fit)
-    }
-
-    private func footswitchLit(_ f: VE22Footswitch) -> Bool {
-        let d = m.device
-        if d.bypass { return false }
-        if d.mode == .manual {
-            let function = d.choice("MANUAL PEDAL/\(f.rawValue.uppercased()) FUNCTION")
-            return ["HARMONY", "EFFECT", "ECHO"].contains(function) && d.value("\(function)/SW") == 1
-        }
-        if f == .harmony {
-            let function = d.choice("MEMORY PEDAL/FUNCTION")
-            return ["HARMONY", "EFFECT", "ECHO"].contains(function) && d.value("\(function)/SW") == 1
-        }
-        return false
-    }
-}
-
 /// Drag up/down to turn. Click to push, double-click to push twice.
 /// Option-drag turns while pushed.
 struct KnobHotspot: View {
@@ -4186,10 +4162,10 @@ struct LCD: View {
                 Text(device.message).font(.system(size: 10, weight: .bold, design: .monospaced)).foregroundColor(.yellow)
             }
         }
-        .foregroundColor(.cyan)
+        .foregroundColor(PedalHomeScreen.ink)
         .padding(6)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(Color.black)
+        .background(PedalHomeScreen.glass)
     }
 
     private var lines: [String] {
@@ -5490,9 +5466,10 @@ extension Studio {
 /// Next to the "I": your total delay (mic to ears) and the Low delay switch for plug-ins.
 struct LowDelayToggle: View {
     @ObservedObject var m: Studio
+    var showDelay = true
 
     private var delayText: String {
-        guard let ms = m.totalDelayMs else { return m.lowDelayPlugins ? "Low delay" : "Low delay off" }
+        guard showDelay, let ms = m.totalDelayMs else { return m.lowDelayPlugins ? "Low delay" : "Low delay off" }
         return String(format: "%@ · %.0f ms", m.lowDelayPlugins ? "Low delay" : "Low delay off", ms)
     }
 
@@ -5615,7 +5592,7 @@ extension Studio {
             guard audioRunning, Date().timeIntervalSince(lastAudioStart) > 3 else { return }
             let name = audioDevices.first { $0.id == id }?.name ?? "A device"
             record(String(format: "%@ changed its sample rate to %.0f Hz while monitoring; restarting audio", name, AudioDevices.currentRate(id)))
-            notice("\(name) changed its sample rate (another app or the device did it), so the audio restarted to match. Your chain and settings are unchanged.")
+            info("\(name) changed its sample rate (another app or the device did it), so the audio restarted to match. Your chain and settings are unchanged.")
             restartAudioIfRunning()
         case .devices:
             let present = AudioDevices.all().filter { DeviceWatch.isAlive($0.id) }
@@ -5643,7 +5620,7 @@ extension Studio {
                     if !w.pedal.isEmpty { pedalUID = w.pedal }
                     let names = waitingForDevices
                     record("Reconnected: \(names.joined(separator: ", ")); restarting monitoring")
-                    notice("\(names.joined(separator: " and ")) \(names.count == 1 ? "is" : "are") back — monitoring started again with the same chain.")
+                    info("\(names.joined(separator: " and ")) \(names.count == 1 ? "is" : "are") back — monitoring started again with the same chain.")
                     startAudio()
                 }
             }
