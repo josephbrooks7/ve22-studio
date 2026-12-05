@@ -1476,7 +1476,8 @@ struct PluginWindow: View {
                 if !hideOutput { OutputSection(m: m).frame(width: 330) }
             }
             .padding(14)
-            ProtectionBanner(m: m).padding(.horizontal, 14)
+            // Messages float over the top of the pedal area as one small line, and go away by themselves.
+            .overlay(ProtectionBanner(m: m, compact: true).padding(.top, 6), alignment: .top)
             if m.appMode == .software && !hideChain {
                 ChainRack(m: m, title: "Your vocal chain")
                     .padding(.horizontal, 16).padding(.vertical, 10)

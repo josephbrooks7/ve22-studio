@@ -32,7 +32,27 @@ final class Studio: ObservableObject {
     /// Saved local presets that are not stored in a pedal memory.
     @Published var library: [VE22Patch] = []
     /// Result of the last import or export.
-    @Published var fileStatus = ""
+    @Published var fileStatus = "" { didSet { if !fileStatus.isEmpty { fadeOut("file") { $0.fileStatus = "" } } } }
+
+    // MARK: Messages go away by themselves (Dec 5: "they keep lingering")
+
+    /// How long a passing message stays on screen.
+    static let messageSeconds = 6.0
+    private var fadeTokens: [String: UUID] = [:]
+    /// Whether the warning on screen is waiting for you (Unmute, or the microphone fix buttons): those stay.
+    var noticeNeedsAction: Bool {
+        feedbackMuted || micSilenced || protectionNotice.hasPrefix("Microphone permission reset")
+    }
+    /// Clears a message after `messageSeconds` (or `after`), unless a newer one replaced it meanwhile.
+    func fadeOut(_ slot: String, after seconds: Double = Studio.messageSeconds, _ clear: @escaping (Studio) -> Void) {
+        let token = UUID()
+        fadeTokens[slot] = token
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in
+            guard let self = self, self.fadeTokens[slot] == token else { return }
+            self.fadeTokens[slot] = nil
+            clear(self)
+        }
+    }
     /// Set by the header's Save button so the Presets page prepares saving.
     @Published var presetAction = PresetAction.none
     /// What happened when the last control or parameter was offered to the hardware.
@@ -905,7 +925,16 @@ final class Studio: ObservableObject {
     @Published var cpuGuard = UserDefaults.standard.object(forKey: "VE22CPUGuard") as? Bool ?? true
     /// The app's own input gain in dB, applied right after the mic.
     @Published var inputTrimDB: Double = UserDefaults.standard.double(forKey: "VE22InputTrim")
-    @Published var protectionNotice = ""
+    /// Warnings fade after a few seconds too, except the ones waiting for you: the feedback mute (Unmute) and
+    /// a microphone that macOS silenced (its fix buttons). A warning that's still true is shown again when it recurs.
+    @Published var protectionNotice = "" {
+        didSet {
+            guard !protectionNotice.isEmpty, protectionNotice != oldValue else { return }
+            fadeOut("protection", after: 8) { m in
+                if !m.feedbackMuted, !m.micSilenced, !m.protectionNotice.hasPrefix("Microphone permission reset") { m.protectionNotice = "" }
+            }
+        }
+    }
     @Published var feedbackMuted = false
     @Published var micClipping = false
     private var overloadStreak = 0
@@ -2348,8 +2377,16 @@ final class Studio: ObservableObject {
     @Published var masterDB = UserDefaults.standard.object(forKey: "VE22MasterDB") as? Double ?? 0
     @Published var masterMuted = false
     /// Live mode and the background recorder (LiveMode.swift).
-    @Published var live = LiveUI()
-    @Published var recording = RecordingUI()
+    @Published var live = LiveUI() {
+        didSet {
+            if let n = live.note, n != oldValue.note { fadeOut("liveNote", after: 8) { m in if m.live.note == n { m.live.note = nil } } }
+        }
+    }
+    @Published var recording = RecordingUI() {
+        didSet {
+            if let t = recording.message, t != oldValue.message { fadeOut("recording", after: 8) { m in if m.recording.message == t { m.recording.message = nil } } }
+        }
+    }
     let liveWatch = LiveWatch()
     /// Output trim (−20…+20 dB), before the master fader: the level is trim + fader.
     @Published var outputTrimDB = UserDefaults.standard.object(forKey: "VE22OutputTrimDB") as? Double ?? 0
@@ -2659,7 +2696,7 @@ final class Studio: ObservableObject {
         let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Documents/VE22 Studio/chain.json")
         return (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode([VE22ChainItem].self, from: $0) } ?? []
     }()
-    @Published var chainStatus = ""
+    @Published var chainStatus = "" { didSet { if !chainStatus.isEmpty, chainStatus != oldValue { fadeOut("chain") { $0.chainStatus = "" } } } }
     /// iLok, eLicenser and UA hardware on this Mac (checked at launch and before each test run).
     @Published var licenseStatus = LicenseStatus()
 
@@ -2692,7 +2729,7 @@ final class Studio: ObservableObject {
     @Published var chainTesting = false
     @Published var chainTestStatus = "" { didSet { if !chainTestStatus.isEmpty { CrashWatch.shared.note("Chain test: " + chainTestStatus) } } }
     /// "VE22 Studio crashed while…": shown at the top of the window after a crash or freeze.
-    @Published var crashNotice: String?
+    @Published var crashNotice: String? { didSet { if crashNotice != nil, crashNotice != oldValue { fadeOut("crash", after: 10) { $0.crashNotice = nil } } } }
 
     /// Shows and shares what went wrong last time (crash, freeze, force-quit), and freezes from now on.
     func reportCrashes() {
@@ -4943,33 +4980,63 @@ struct AudioCheckRecord: Codable {
 /// Shows what the protection did, with an unmute button after feedback.
 struct ProtectionBanner: View {
     @ObservedObject var m: Studio
+    /// One small line floating over the page (the Play page), instead of a box that pushes everything down.
+    var compact = false
 
     var body: some View {
         Group {
             if !m.protectionNotice.isEmpty {
-                HStack(alignment: .top, spacing: 10) {
-                    Image(systemName: m.feedbackMuted ? "speaker.slash.fill" : "exclamationmark.triangle.fill")
-                        .foregroundColor(m.feedbackMuted ? .red : .orange)
-                    Text(m.protectionNotice).font(.caption).fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 4)
-                    if m.feedbackMuted {
-                        Button("Unmute") { m.unmuteFeedback() }
-                    } else if m.micSilenced || m.protectionNotice.hasPrefix("Microphone permission reset") {
-                        VStack(alignment: .trailing, spacing: 4) {
-                            if m.microphoneStatus == "Allowed" {
-                                Button("Restart VE22 Studio") { m.restartApp(resumeMonitoring: m.audioRunning) }
-                            }
-                            Button("Reset microphone permission") { m.resetMicrophonePermission() }
-                            Button("Open Microphone settings") { m.openMicrophoneSettings() }.buttonStyle(.link)
-                        }
-                    } else {
-                        Button(action: { m.protectionNotice = "" }) { Image(systemName: "xmark") }.buttonStyle(.borderless)
-                    }
-                }
-                .padding(10)
-                .background(RoundedRectangle(cornerRadius: 10).fill((m.feedbackMuted ? Color.red : Color.orange).opacity(0.15)))
+                if compact { pill } else { box }
             }
         }
+        .animation(.easeOut(duration: 0.2), value: m.protectionNotice)
+    }
+
+    private var tint: Color { m.feedbackMuted ? .red : .orange }
+
+    private var pill: some View {
+        HStack(spacing: 8) {
+            Image(systemName: m.feedbackMuted ? "speaker.slash.fill" : "exclamationmark.triangle.fill").foregroundColor(tint)
+            Text(m.protectionNotice).font(.system(size: 11)).lineLimit(1).truncationMode(.tail)
+                .help(m.protectionNotice)
+            if m.feedbackMuted {
+                Button("Unmute") { m.unmuteFeedback() }.controlSize(.small)
+            } else if m.noticeNeedsAction {
+                Button("Fix…") { m.openMicrophoneSettings() }.controlSize(.small)
+                    .help("Opens Microphone settings. More options (restart, reset permission) are in Settings.")
+            }
+            Button(action: { m.protectionNotice = "" }) { Image(systemName: "xmark").font(.system(size: 9, weight: .bold)) }
+                .buttonStyle(.borderless)
+        }
+        .padding(.horizontal, 12).padding(.vertical, 6)
+        .frame(maxWidth: 620)
+        .background(Capsule().fill(Color(white: 0.12).opacity(0.96)))
+        .overlay(Capsule().stroke(tint.opacity(0.7), lineWidth: 1))
+        .shadow(color: .black.opacity(0.5), radius: 8, y: 2)
+        .transition(.move(edge: .top).combined(with: .opacity))
+    }
+
+    private var box: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: m.feedbackMuted ? "speaker.slash.fill" : "exclamationmark.triangle.fill").foregroundColor(tint)
+            Text(m.protectionNotice).font(.caption).fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 4)
+            if m.feedbackMuted {
+                Button("Unmute") { m.unmuteFeedback() }
+            } else if m.noticeNeedsAction {
+                VStack(alignment: .trailing, spacing: 4) {
+                    if m.microphoneStatus == "Allowed" {
+                        Button("Restart VE22 Studio") { m.restartApp(resumeMonitoring: m.audioRunning) }
+                    }
+                    Button("Reset microphone permission") { m.resetMicrophonePermission() }
+                    Button("Open Microphone settings") { m.openMicrophoneSettings() }.buttonStyle(.link)
+                }
+            } else {
+                Button(action: { m.protectionNotice = "" }) { Image(systemName: "xmark") }.buttonStyle(.borderless)
+            }
+        }
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 10).fill(tint.opacity(0.15)))
     }
 }
 

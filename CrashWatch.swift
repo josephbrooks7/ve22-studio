@@ -268,7 +268,7 @@ struct CrashBanner: View {
         if let notice = m.crashNotice {
             HStack(spacing: 10) {
                 Image(systemName: "exclamationmark.triangle.fill").foregroundColor(.orange)
-                Text(notice).font(.callout).lineLimit(2)
+                Text(notice).font(.system(size: 11)).lineLimit(1).help(notice)
                 Spacer()
                 Text("Report shared").font(.caption).foregroundColor(.secondary)
                 Button("Dismiss") { m.crashNotice = nil }
