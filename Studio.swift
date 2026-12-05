@@ -62,6 +62,10 @@ final class Studio: ObservableObject {
         applyOutputSettings()
         deviceWatch.onChange = { [weak self] change in self?.audioHardwareChanged(change) }
         deviceWatch.start()
+        recoverLiveAfterCrash()
+        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: nil) { [weak self] _ in
+            self?.liveAppWillQuit()
+        }
     }
 
     /// Sends one physical-control action through the model and the bridge.
@@ -318,7 +322,7 @@ final class Studio: ObservableObject {
     @Published var running = false
     @Published var checks = 0
     @Published var replies = 0
-    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.28"
+    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.29"
     let updateURL = "https://github.com/josephbrooks7/ve22-studio/releases/latest/download/manifest.json"
     @Published var updateStatus = "No release feed configured"
     private var connectionMonitor: AnyCancellable?
@@ -2326,6 +2330,10 @@ final class Studio: ObservableObject {
     /// session always starts unmuted and processed), and the safety limiter (saved).
     @Published var masterDB = UserDefaults.standard.object(forKey: "VE22MasterDB") as? Double ?? 0
     @Published var masterMuted = false
+    /// Live mode and the background recorder (LiveMode.swift).
+    @Published var live = LiveUI()
+    @Published var recording = RecordingUI()
+    let liveWatch = LiveWatch()
     /// Output trim (−20…+20 dB), before the master fader: the level is trim + fader.
     @Published var outputTrimDB = UserDefaults.standard.object(forKey: "VE22OutputTrimDB") as? Double ?? 0
     @Published var emergencyBypass = false
@@ -2996,6 +3004,7 @@ final class Studio: ObservableObject {
         returnLevel = max(back, returnLevel * 0.7)
         outLeftLevel = max(router.finish.left.take(), outLeftLevel * 0.7)
         outRightLevel = max(router.finish.right.take(), outRightLevel * 0.7)
+        liveTick()
         healthTicks += 1
         if healthTicks % 5 == 0 {
             outWidthDB = router.finish.takeWidth()
@@ -3054,7 +3063,7 @@ final class Studio: ObservableObject {
         protectionNotice = ""
     }
 
-    private func notice(_ text: String) {
+    func notice(_ text: String) {
         protectionNotice = text
         lastNotice = Date()
         record("Protection: " + text)
@@ -5522,7 +5531,8 @@ extension Studio {
     }
 
     func setOutputTrimDB(_ db: Double) {
-        outputTrimDB = (max(-20, min(20, db)) * 10).rounded() / 10
+        let limit = live.on ? 6.0 : 20.0   // Live's trim is ±6 dB
+        outputTrimDB = (max(-limit, min(limit, db)) * 10).rounded() / 10
         UserDefaults.standard.set(outputTrimDB, forKey: "VE22OutputTrimDB")
         router.output.trimDB = outputTrimDB
     }
@@ -5638,6 +5648,7 @@ extension Studio {
                 }
             }
             refreshHardwareControls()
+            liveDevicesChanged()
         }
     }
 

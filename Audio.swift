@@ -1693,6 +1693,8 @@ final class AudioRouter {
 
     /// Master level, master mute and the safety limiter: the last step before every output.
     let output = OutputStage()
+    /// Background recording of the dry mic and the processed vocal (LiveMode.swift).
+    let recorder = TakeRecorder()
     /// Emergency bypass switch shared by every stream's `DryBypass` (0 processed, 1 dry).
     private let bypassFlag = UnsafeMutablePointer<Float>.allocate(capacity: 1)
     /// Emergency bypass: the signal goes around every plug-in (and the virtual VE-22) after a
@@ -1766,7 +1768,7 @@ final class AudioRouter {
         feedback.enabled = feedbackProtection
         feedback.notchMode = notchFeedback
         output.reset()
-        let stage = output, flag = bypassFlag
+        let stage = output, flag = bypassFlag, rec = recorder
         let loop = LoopTest(sampleRate: route.mode == .pedal ? route.monitor.sampleRate : AudioRouter.sampleRate(of: route.source))
         loopTest = loop
         // Noise removal at the input's rate (voice processing's own rate in Voice mode, set below).
@@ -1817,12 +1819,14 @@ final class AudioRouter {
                 watch.note(p, n)
                 loop.record(p, n, host: host)
                 AudioRouter.copy(p, gain.pointee, l, r, n)
+                rec.dry(l, r, n)
                 loop.inject(l, r, n, host: host)
                 noise.process(l, r, n)
                 bypass.process(l, r, n, sampleRate: rate) {
                     AudioRouter.run(l, r, mono, n, before: box.before, processor: processor, after: box.after)
                 }
                 loop.recordProcessed(l, n)
+                rec.wet(l, r, n)
             }
             let finish = self.finish
             io.output = { l, r, n, host in
@@ -1835,6 +1839,7 @@ final class AudioRouter {
             }
             units = [io]
             inputSampleRate = rate
+            rec.configure(dry: rate, wet: rate)
             h.sampleRate = rate
             h.voice = true
             h.hardware = Self.seconds(route.source, input: true) + Self.seconds(route.monitor, input: false)
@@ -1871,12 +1876,14 @@ final class AudioRouter {
                 } else {
                     AudioRouter.copy(p, gain.pointee, l, r, n)
                 }
+                rec.dry(l, r, n)
                 loop.inject(l, r, n, host: host)
                 noise.process(l, r, n)
                 bypass.process(l, r, n, sampleRate: duplexRate) {
                     AudioRouter.run(l, r, mono, n, before: box.before, processor: processor, after: box.after)
                 }
                 loop.recordProcessed(l, n)
+                rec.wet(l, r, n)
                 finish.process(l, r, n)
                 guardian.process(l, r, n, sampleRate: duplexRate)
                 stage.process(l, r, n, sampleRate: duplexRate)
@@ -1885,6 +1892,7 @@ final class AudioRouter {
             }
             units = [io]
             inputSampleRate = io.sampleRate
+            rec.configure(dry: io.sampleRate, wet: io.sampleRate)
             h.sampleRate = io.sampleRate
             h.sameDevice = true
             h.hardware = Self.seconds(route.source, input: true) + Self.seconds(route.source, input: false)
@@ -1907,6 +1915,7 @@ final class AudioRouter {
         let loadMeter = load
         let captureRate = capture.sampleRate
         let monitorRate = monitor.sampleRate
+        rec.configure(dry: captureRate, wet: captureRate)
         let inLog = EnvelopeLog(sampleRate: capture.sampleRate)
         let outLog = EnvelopeLog(sampleRate: monitor.sampleRate)
         self.inLog = inLog
@@ -1932,6 +1941,7 @@ final class AudioRouter {
                 } else {
                     AudioRouter.copy(p, gain.pointee, left, right, n)
                 }
+                rec.dry(left, right, n)
                 loop.inject(left, right, n, host: host)
                 noise.process(left, right, n)
                 bypass.process(left, right, n, sampleRate: captureRate) {
@@ -1939,6 +1949,7 @@ final class AudioRouter {
                 }
                 loop.recordProcessed(left, n)
                 afterChainCheck.clean(left, right, n)
+                rec.wet(left, right, n)
                 ring.write(left: left, right: right, frames: n)
                 loadMeter.note(start: began, frames: n, sampleRate: captureRate)
             }
@@ -1965,6 +1976,7 @@ final class AudioRouter {
             backRing.adaptive = route.adaptive
             let backLog = EnvelopeLog(sampleRate: fromPedal.sampleRate)
             let backRate = fromPedal.sampleRate
+            rec.configure(dry: captureRate, wet: backRate)
             let sendBypass = DryBypass(flag: flag), backBypass = DryBypass(flag: flag)
             self.backLog = backLog
             let backL = UnsafeMutablePointer<Float>.allocate(capacity: maxFrames)
@@ -1978,6 +1990,7 @@ final class AudioRouter {
                 loop.record(p, n, host: host)
                 meter.note(p, n)
                 AudioRouter.copy(p, gain.pointee, left, right, n)
+                rec.dry(left, right, n)
                 noise.process(left, right, n)
                 sendBypass.process(left, right, n, sampleRate: captureRate) {
                     AudioRouter.run(left, right, mono, n, before: box.before, processor: nil, after: nil)
@@ -1998,6 +2011,7 @@ final class AudioRouter {
                 backBypass.process(backL, backR, n, sampleRate: backRate) {
                     AudioRouter.run(backL, backR, mono, n, before: nil, processor: nil, after: box.after)
                 }
+                rec.wet(backL, backR, n)
                 backRing.write(left: backL, right: backR, frames: n)
                 loadMeter.note(start: began, frames: n, sampleRate: backRate)
             }

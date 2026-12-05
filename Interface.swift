@@ -32,7 +32,7 @@ import UniformTypeIdentifiers
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { Studio.shared.runChainTest(parts: parts, names: names, quit: true) }
         }
         // One plug-in or chain per launch, with no window (scripts/plugin-sweep.py runs these).
-        if ["--plugintest-one", "--plugintest-chain", "--plugintest-list", "--hovertest", "--feedbacktest", "--noisetest"].contains(where: CommandLine.arguments.contains) {
+        if ["--plugintest-one", "--plugintest-chain", "--plugintest-list", "--hovertest", "--feedbacktest", "--noisetest", "--recordtest"].contains(where: CommandLine.arguments.contains) {
             NSApplication.shared.setActivationPolicy(.prohibited)
         }
         if CommandLine.arguments.contains("--plugintest-list") {
@@ -61,6 +61,18 @@ import UniformTypeIdentifiers
                 let line: [String: Any] = ["check": "hand-off buffer: identical sides stay identical while it follows the clocks", "pass": ring.ok, "detail": ring.detail]
                 if let d = try? JSONSerialization.data(withJSONObject: line, options: [.sortedKeys]), let t = String(data: d, encoding: .utf8) { print(t) }
                 OutputFinish.selfTest(); fflush(stdout); _exit(0)
+            }
+        }
+        // `VE22Studio --recordtest`: the background recorder offline (no audio device), and the outputs Live would offer.
+        if CommandLine.arguments.contains("--recordtest") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                TakeRecorder.selfTest { check, ok, detail in
+                    let line: [String: Any] = ["check": check, "pass": ok, "detail": detail]
+                    if let d = try? JSONSerialization.data(withJSONObject: line, options: [.sortedKeys]), let t = String(data: d, encoding: .utf8) { print(t) }
+                }
+                for o in Studio.shared.liveOutputs { print("{\"liveOutput\": \"\(o.name)\", \"kind\": \"\(o.kind.rawValue)\", \"pair\": \(o.pair)}") }
+                fflush(stdout)
+                _exit(0)
             }
         }
         // `VE22Studio --hovertest`: draws the hover card of a few plug-ins (one that passed, a stereo
@@ -105,6 +117,16 @@ import UniformTypeIdentifiers
                     ScrollSteps.frames = [:]
                 }
                 draw(OutputSection(m: m), CGSize(width: 330, height: 360), "output")
+                // The right column with Live and Record on (display only: no audio, no device settings).
+                m.live.on = true
+                m.live.output = LiveOutput(deviceUID: "x", deviceName: "Built-in Output", pair: 0, name: "MacBook headphone jack", kind: .jack)
+                m.live.meter = 0.3; m.live.note = "Your interface's monitor knob controls the level to the mixer. Set it where you set it during sound check and leave it there."
+                m.recording.on = true; m.recording.started = Date().addingTimeInterval(-83); m.recording.dryPeak = 0.12; m.recording.wetPeak = 0.4
+                draw(OutputSection(m: m), CGSize(width: 330, height: 760), "output-live")
+                m.recording = RecordingUI(); m.recording.lastFiles = [URL(fileURLWithPath: "/x/2026-12-04 21.30.00 Dry.wav")]
+                m.recording.message = "Saved 2026-12-04 21.30.00 Dry.wav and 2026-12-04 21.30.00 Processed.wav in Documents ▸ VE22 Studio ▸ Recordings."
+                draw(OutputSection(m: m), CGSize(width: 330, height: 760), "output-saved")
+                m.live = LiveUI(); m.recording = RecordingUI()
                 draw(PluginWindow(m: m), CGSize(width: 1040, height: 720), "play-1040x720")
                 draw(PluginWindow(m: m), CGSize(width: 1440, height: 900), "play-1440x900")
                 fflush(stdout)

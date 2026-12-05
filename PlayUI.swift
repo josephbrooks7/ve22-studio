@@ -1060,11 +1060,14 @@ struct OutputSection: View {
     @ObservedObject var m: Studio
 
     var body: some View {
-        VStack(spacing: 0) {
-            FaceOutput(m: m).frame(height: 330)
-                .padding(10)
-                .background(RoundedRectangle(cornerRadius: 14).fill(Face.plate))
-            Spacer(minLength: 0)
+        ScrollView {
+            VStack(spacing: 10) {
+                FaceOutput(m: m).frame(height: 330)
+                    .padding(10)
+                    .background(RoundedRectangle(cornerRadius: 14).fill(Face.plate))
+                LivePanel(m: m)
+                RecordPanel(m: m)
+            }
         }
     }
 }

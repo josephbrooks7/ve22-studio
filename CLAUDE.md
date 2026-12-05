@@ -179,6 +179,18 @@ Results are also uploaded to Supabase project `ihtmurlzfwlwzxrmwtqt`, table
   ahead (Apple's time/pitch takes 512 samples per 256), so each slot has an input queue; Waves
   "(m)"/"(m->s)" need mono input (tried after stereo); bypass crossfades over 10 ms.
 
+## Live button and recording (LiveMode.swift, LiveSafety.swift)
+
+- Live: one press → saves state (`LiveStore`, UserDefaults "VE22LiveSaved", also read at launch for crash recovery),
+  gate closes (50 ms), then the chosen output/pair, master 0 dB, trim 0 (±6 while Live), mono sum, limiter −1 dBFS,
+  buffer 128 (256 on dropouts), Mac volume locked at 0.80 (jack) / 1.0 (interface with a volume; a listener puts it
+  back) or a one-time "monitor knob" tip, then a 200 ms ramp from silence. Press again (or quit) → everything back.
+  Outputs come from driver channel names (`LiveOutput.describe`); virtual and aggregate devices aren't offered.
+  Test tone: 1 kHz −18 dBFS, 20 ms fades, stops after 30 s. Live never touches the pedal or other apps' routing.
+- Record: dry mic (after input gain, before noise removal/plug-ins/pedal) and processed vocal (after the chain,
+  before the fader/Live level) as two 32-bit float WAVs in `~/Documents/VE22 Studio/Recordings/`; lock-free buffer,
+  written on a background queue. `--recordtest` checks it offline and lists the outputs Live would offer.
+
 ## Testing checklist (before asking the user to try things)
 
 - Input monitoring (the orange "I"): mic meter moves, you hear yourself, the "I" turns orange.
