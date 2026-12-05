@@ -993,9 +993,8 @@ struct ChainRack: View {
                 ChainLiveLabel(m: m)
                 if !m.chainStatus.isEmpty { Text(m.chainStatus).font(.caption).foregroundColor(.secondary).lineLimit(1) }
                 Spacer()
-                Button(action: { m.openAllPlugins() }) { Label("Show all", systemImage: "rectangle.split.3x1") }
-                    .disabled(m.chain.isEmpty)
-                    .help("Open every plug-in's window together, side by side in chain order, all the same height")
+                Button(action: { m.openAllPlugins() }) { Label("Pedalboard", systemImage: "rectangle.split.3x1") }
+                    .help("Every plug-in on one board, side by side or stacked like a rack, all on screen and adjustable")
                 Button(action: { m.blankPreset() }) { Label("Blank preset", systemImage: "doc") }
                     .help("New preset with every block off and an empty chain")
                 Button(action: { m.clearAllSlots() }) { Label("Clear all", systemImage: "xmark.circle") }
@@ -1100,6 +1099,7 @@ struct PluginPicker: View {
                     ForEach(rows) { p in
                         Button(action: { m.dropPlugins([p.id], at: index); isPresented = false }) {
                             HStack {
+                                PluginArtThumb(plugin: p)
                                 Text(p.format.rawValue).font(.caption2.bold()).foregroundColor(.secondary).frame(width: 34, alignment: .leading)
                                 Text(p.name).lineLimit(1)
                                 Spacer()
@@ -1256,6 +1256,7 @@ struct RackCell: View {
         ZStack {
             RoundedRectangle(cornerRadius: 22).fill(LinearGradient(colors: [Color(white: 0.24), Color(white: 0.12)], startPoint: .top, endPoint: .bottom))
                 .onTapGesture { m.openPlugin(item.id) }
+            RackArtBackdrop(plugin: item.plugin)
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
                     Text(item.plugin.format.rawValue).font(.system(size: 9, weight: .heavy)).foregroundColor(.white.opacity(0.6))
@@ -1545,5 +1546,26 @@ final class RackDragState: ObservableObject {
         guard let last = frames.filter({ $0.key < count }).max(by: { $0.value.maxX < $1.value.maxX })?.value,
               p.x > last.maxX, abs(p.y - last.midY) < last.height else { return nil }
         return count
+    }
+}
+
+/// A rack tile's background: the plug-in's own artwork, darkened at the bottom so the name stays readable.
+struct RackArtBackdrop: View {
+    let plugin: VE22Plugin
+    @ObservedObject private var art = PluginArt.shared
+
+    var body: some View {
+        Group {
+            if let image = art.image(plugin.id) {
+                ZStack {
+                    Image(nsImage: image).resizable().interpolation(.high).aspectRatio(contentMode: .fill)
+                        .frame(width: 128, height: 128).opacity(0.75)
+                    LinearGradient(colors: [Color.black.opacity(0.15), Color.black.opacity(0.85)], startPoint: .top, endPoint: .bottom)
+                }
+                .frame(width: 128, height: 128)
+                .clipShape(RoundedRectangle(cornerRadius: 22))
+            }
+        }
+        .allowsHitTesting(false)
     }
 }

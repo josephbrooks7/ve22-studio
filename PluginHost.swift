@@ -671,6 +671,9 @@ struct PluginHoverCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
+            if let art = PluginArt.shared.image(plugin.id) {
+                Image(nsImage: art).resizable().interpolation(.high).aspectRatio(contentMode: .fit).frame(maxWidth: 246, maxHeight: 170)
+            }
             HStack(spacing: 10) {
                 PluginIcon(plugin: plugin, size: 48)
                 VStack(alignment: .leading, spacing: 2) {

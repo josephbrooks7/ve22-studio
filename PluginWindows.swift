@@ -229,6 +229,14 @@ final class PluginFrameView: NSView {
     private var observer: NSObjectProtocol?
     private var adjusting = false
     private var message: NSStackView?
+    /// The frame's margin round the plug-in: 0 on the Pedalboard (the board is the background).
+    var pad: CGFloat = PluginSizing.pad { didSet { layoutStage() } }
+    /// On the Pedalboard: no bezel or screws, just the board colour behind the plug-in.
+    var onBoard = false { didSet { needsDisplay = true } }
+    /// The Pedalboard shrinking a native-size plug-in below its own size: magnified down.
+    var boardOverride: PluginSizing.Mode? { didSet { if oldValue != boardOverride { layoutStage() } } }
+    /// The mode in effect (the board may override it).
+    var shownMode: PluginSizing.Mode { boardOverride ?? mode }
 
     final class StageView: NSView { override var isFlipped: Bool { true } }
 
@@ -310,7 +318,8 @@ final class PluginFrameView: NSView {
         guard !adjusting else { return }
         adjusting = true
         defer { adjusting = false; needsDisplay = true }
-        let inner = bounds.insetBy(dx: PluginSizing.pad, dy: PluginSizing.pad)
+        let mode = shownMode
+        let inner = bounds.insetBy(dx: pad, dy: pad)
         let s = mode == .native ? 1 : max(0.1, min(inner.width / native.width, inner.height / native.height))
         let size = NSSize(width: (native.width * s).rounded(), height: (native.height * s).rounded())
         let r = NSRect(x: (inner.midX - size.width / 2).rounded(), y: (inner.midY - size.height / 2).rounded(), width: size.width, height: size.height)
@@ -325,11 +334,11 @@ final class PluginFrameView: NSView {
     /// The plug-in resized itself (its own size menu): follow it.
     private func pluginChangedSize() {
         guard !adjusting, let p = plugin?.frame.size, p.width > 50, p.height > 50 else { return }
-        switch mode {
+        switch shownMode {
         case .sharp:
             guard abs(p.width - stage.bounds.width) > 1 || abs(p.height - stage.bounds.height) > 1 else { return }
             native = p
-            PluginSizing.saveChoice(key, .custom)
+            if !onBoard { PluginSizing.saveChoice(key, .custom) }
             PluginLog.note("plug-in resized itself: \(name) \(Int(p.width))x\(Int(p.height)) (custom)")
             onPluginResize?(PluginSizing.content(p, 1))
         case .magnify:
@@ -378,6 +387,7 @@ final class PluginFrameView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         let b = bounds
+        if onBoard { NSColor(white: 0.07, alpha: 1).setFill(); b.fill(); return }
         NSGradient(starting: NSColor(white: 0.19, alpha: 1), ending: NSColor(white: 0.09, alpha: 1))?.draw(in: b, angle: 90)
         guard message == nil else { return }
         let r = stage.frame
@@ -543,6 +553,10 @@ final class PluginSizeMenu: NSTitlebarAccessoryViewController {
 
 final class PluginEditorWindow: NSWindow {
     var itemID: UUID?
+    /// A borderless plug-in place on the Pedalboard (a child of the board window).
+    var boardSlot = false
+    override var canBecomeKey: Bool { boardSlot || super.canBecomeKey }
+    override var canBecomeMain: Bool { boardSlot ? false : super.canBecomeMain }
     deinit { PluginLog.note("window freed: \(title)") }
 }
 
@@ -620,8 +634,9 @@ enum PluginWindows {
     }
 
     /// Opens (or brings forward) one plug-in window. `ready` gets the window once it's at its final size.
+    /// `board`: a borderless, frameless place for the Pedalboard; the board sizes and places it (`ready` hands it over).
     static func openWindow(id: UUID, key: String, name: String, vendor: String, unit: AUAudioUnit, title: String,
-                           show: Bool, ready: ((NSWindow) -> Void)?) {
+                           show: Bool, board: Bool = false, ready: ((NSWindow) -> Void)?) {
         if let w = open[id] { if show { w.makeKeyAndOrderFront(nil) }; ready?(w); return }
         guard !pending.contains(id) else { return }
         pending.insert(id)
@@ -637,27 +652,35 @@ enum PluginWindows {
         let native = PluginSizing.savedNative(key) ?? NSSize(width: 800, height: 500)
         let frame = PluginFrameView(key: key, name: name, mode: mode ?? .sharp, native: native)
         let window = PluginEditorWindow(contentRect: NSRect(origin: .zero, size: PluginSizing.content(native, 1)),
-                                  styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+                                  styleMask: board ? [.borderless] : [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         window.itemID = id
+        window.boardSlot = board
+        if board {
+            frame.pad = 0
+            frame.onBoard = true
+            window.hasShadow = false
+            window.backgroundColor = NSColor(white: 0.07, alpha: 1)
+        }
         window.title = title
         window.appearance = NSAppearance(named: .darkAqua)
         window.isReleasedWhenClosed = false
         let holder = NSViewController()
         holder.view = frame
         window.contentViewController = holder
-        let menu = PluginSizeMenu(window: window, frame: frame)
-        window.addTitlebarAccessoryViewController(menu)
+        let menu: PluginSizeMenu? = board ? nil : PluginSizeMenu(window: window, frame: frame)
+        if let menu = menu { window.addTitlebarAccessoryViewController(menu) }
         open[id] = window
         frames[id] = frame
 
         frame.onPluginResize = { [weak window, weak frame] size in
             guard let w = window, let f = frame else { return }
+            if board { Pedalboard.shared.pluginResized(id); return }
             limits(w, f)
             w.setContentSize(size)
-            menu.update()
+            menu?.update()
         }
         frame.onRetry = { reload(id) }
-        menu.onPick = { [weak window, weak frame] tag in
+        menu?.onPick = { [weak window, weak frame] tag in
             guard let w = window, let f = frame else { return }
             switch tag {
             case 1: PluginSizing.saveChoice(key, .matchPedal)
@@ -684,6 +707,7 @@ enum PluginWindows {
             guard !arrived, let w = window, let f = frame, open[id] === w else { return }
             PluginLog.note("no view after 1.5 s: \(name)")
             f.showMessage("\(name)'s window didn't load.", retry: true)
+            if board { w.alphaValue = 1; ready?(w); return }
             if !w.isVisible { place(w); w.alphaValue = 1; if show { w.makeKeyAndOrderFront(nil) } }
         }
 
@@ -714,12 +738,17 @@ enum PluginWindows {
                     pickStep(id, unit: unit, key: key, name: name)
                 }
                 func finish() {
+                    // Its artwork for the browser and the rack tiles, once it has drawn.
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak frame] in
+                        if let f = frame { PluginArt.shared.capture(f.stage, id: key) }
+                    }
+                    if board { window.alphaValue = 1; ready?(window); return }
                     limits(window, frame)
                     resize(window, frame)
                     place(window)
                     window.alphaValue = 1
                     if show { window.makeKeyAndOrderFront(nil) }
-                    menu.update()
+                    menu?.update()
                     ready?(window)
                 }
                 if mode == nil {
@@ -736,6 +765,7 @@ enum PluginWindows {
 
     /// Size limits for the frame's mode: native is its own size; the others keep their shape while dragging.
     static func limits(_ w: NSWindow, _ f: PluginFrameView) {
+        if (w as? PluginEditorWindow)?.boardSlot == true { return }
         let pad = PluginSizing.pad
         if f.mode == .native {
             let c = PluginSizing.content(f.native, 1)
@@ -749,6 +779,7 @@ enum PluginWindows {
 
     /// Sizes the window for the frame's mode and the plug-in's size choice.
     static func resize(_ w: NSWindow, _ f: PluginFrameView) {
+        if let e = w as? PluginEditorWindow, e.boardSlot { Pedalboard.shared.relayout(); return }
         limits(w, f)
         let s = PluginSizing.scale(native: f.native, mode: f.mode, choice: PluginSizing.choice(f.key))
         let c = PluginSizing.content(f.native, s)
@@ -760,7 +791,10 @@ enum PluginWindows {
         }
     }
 
-    static func place(_ w: NSWindow) { PluginSizing.place(w) }
+    static func place(_ w: NSWindow) {
+        if (w as? PluginEditorWindow)?.boardSlot == true { return }
+        PluginSizing.place(w)
+    }
 
     /// Close = full teardown (2): view out and released, frame and window let go, registry cleared.
     private static func teardown(_ id: UUID, _ w: NSWindow) {
@@ -929,6 +963,7 @@ enum PluginWindows {
         f.install(c)
         win.orderBack(nil)
         decide(f, window: win) { _ in
+            PluginArt.shared.capture(f.stage, id: key)
             win.orderOut(nil)
             f.uninstall()
             win.contentViewController = nil

@@ -189,6 +189,21 @@ Results are also uploaded to Supabase project `ihtmurlzfwlwzxrmwtqt`, table
   ahead (Apple's time/pitch takes 512 samples per 256), so each slot has an input queue; Waves
   "(m)"/"(m->s)" need mono input (tried after stereo); bypass crossfades over 10 ms.
 
+## Pedalboard (Pedalboard.swift)
+
+- The Chain page's "Pedalboard" button and BOARD in the Play top bar open one window with every chain plug-in on a
+  board: Row (side by side) or Rack (stacked), one common height/width found by halving so all fit, centred, VE-22
+  shown as a red strip where it sits. Routing strip on top (on/off, drag or right-click to move/remove), artwork
+  browser on the right (click adds at the end, drag drops where it lands).
+- Each plug-in is `PluginWindows.openWindow(board: true)`: a borderless `PluginEditorWindow` (`boardSlot`) whose
+  `PluginFrameView` has `pad = 0`, `onBoard` (flat board colour), added as a child window over `BoardArea` (separate
+  windows because FabFilter stayed blank sharing one). Same reload/teardown as normal windows; `resize`/`limits`/`place`
+  hand board slots to `Pedalboard.relayout()`. Own-size plug-ins shrink via `boardOverride = .magnify`; Waves keep the
+  size from their own menu. Bypassed plug-ins are dimmed (alpha 0.38).
+- Artwork (`PluginArt`): a picture of the plug-in's view when its window, the board or the ahead-of-time check shows
+  it (once per launch), in `~/Documents/VE22 Studio/Plugin Art/`. Never-opened plug-ins show a coloured card.
+- The old tiled "Show all" is `tileAllPluginWindows()` (`PluginWindows.showAll`).
+
 ## Live button and recording (LiveMode.swift, LiveSafety.swift)
 
 - Live: one press → saves state (`LiveStore`, UserDefaults "VE22LiveSaved", also read at launch for crash recovery),

@@ -1,0 +1,660 @@
+import AppKit
+import SwiftUI
+import AVFoundation
+import Combine
+import UniformTypeIdentifiers
+
+// The Pedalboard (Dec 5, 2026): every plug-in in the chain on one board, like Logic's Pedalboard or a
+// studio rack. No title bars or boxes around each plug-in: they sit on the board side by side (Row) or
+// stacked (Rack), all scaled so the whole chain fits in the window, and every control stays live.
+// A routing strip on top shows the order (with the VE-22) and a browser on the right shows each
+// plug-in's artwork.
+//
+// Each plug-in is still drawn in its own window (FabFilter stays blank when several plug-ins share one
+// window): `PluginWindows.openWindow(board: true)` makes it borderless and frameless (same view handling,
+// reload after re-initialising, teardown), and the board adds it as a child window laid over the board area,
+// so they move with the board and read as one surface.
+
+// MARK: - Plug-in artwork
+
+/// Pictures of each plug-in's own panel, for the browser, the rack tiles and the hover card. Taken when a
+/// plug-in is shown (its own window, the board, or the ahead-of-time check), at most once per launch, and
+/// kept in ~/Documents/VE22 Studio/Plugin Art/.
+final class PluginArt: ObservableObject {
+    static let shared = PluginArt()
+    @Published private(set) var version = 0
+    private var images: [String: NSImage] = [:]
+    private var missing: Set<String> = []
+    private var taken: Set<String> = []
+
+    static var folder: URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Documents/VE22 Studio/Plugin Art")
+    }
+
+    /// A file name from a plug-in id (VST3 ids hold whole paths): letters and digits, plus a hash so long ids stay apart.
+    static func fileName(_ id: String) -> String {
+        var hash: UInt64 = 5381
+        for b in id.utf8 { hash = (hash &* 33) &+ UInt64(b) }
+        let safe = String(id.map { $0.isLetter || $0.isNumber ? $0 : "_" }.suffix(60))
+        return safe + "-" + String(hash, radix: 36) + ".png"
+    }
+
+    func image(_ id: String) -> NSImage? {
+        if let i = images[id] { return i }
+        if missing.contains(id) { return nil }
+        if let i = NSImage(contentsOf: Self.folder.appendingPathComponent(Self.fileName(id))) { images[id] = i; return i }
+        missing.insert(id)
+        return nil
+    }
+
+    /// Keeps a picture of the plug-in's view as it looks now. Once per plug-in per launch.
+    func capture(_ view: NSView, id: String) {
+        guard !Studio.silentTests, !taken.contains(id), view.window != nil,
+              view.bounds.width > 40, view.bounds.height > 40, let cg = Self.picture(of: view) else { return }
+        taken.insert(id)
+        let small = Self.shrink(cg, maxSide: 520)
+        guard let data = NSBitmapImageRep(cgImage: small).representation(using: .png, properties: [:]) else { return }
+        try? FileManager.default.createDirectory(at: Self.folder, withIntermediateDirectories: true)
+        try? data.write(to: Self.folder.appendingPathComponent(Self.fileName(id)), options: .atomic)
+        images[id] = NSImage(cgImage: small, size: NSSize(width: small.width, height: small.height))
+        missing.remove(id)
+        version += 1
+    }
+
+    /// Drawn from the views first (works while hidden). Plug-ins that draw straight to the GPU come out
+    /// blank that way: then the app's own window on screen (no Screen Recording permission needed for it).
+    static func picture(of view: NSView) -> CGImage? {
+        if let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
+            view.cacheDisplay(in: view.bounds, to: rep)
+            if let cg = rep.cgImage, !blank(cg) { return cg }
+        }
+        guard let w = view.window, w.isVisible, w.alphaValue > 0.5, w.windowNumber > 0 else { return nil }
+        let onScreen = w.convertToScreen(view.convert(view.bounds, to: nil))
+        let top = NSScreen.screens.first?.frame.maxY ?? 0
+        let r = CGRect(x: onScreen.minX, y: top - onScreen.maxY, width: onScreen.width, height: onScreen.height)
+        guard let cg = CGWindowListCreateImage(r, .optionIncludingWindow, CGWindowID(w.windowNumber), [.boundsIgnoreFraming, .bestResolution]),
+              !blank(cg) else { return nil }
+        return cg
+    }
+
+    /// All about one colour: nothing drawn.
+    static func blank(_ cg: CGImage) -> Bool {
+        let n = 24
+        guard let ctx = CGContext(data: nil, width: n, height: n, bitsPerComponent: 8, bytesPerRow: n * 4,
+                                  space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return true }
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: n, height: n))
+        guard let d = ctx.data?.bindMemory(to: UInt8.self, capacity: n * n * 4) else { return true }
+        var lo = 255 * 3, hi = 0
+        for i in 0..<(n * n) {
+            let s = Int(d[i * 4]) + Int(d[i * 4 + 1]) + Int(d[i * 4 + 2])
+            lo = min(lo, s); hi = max(hi, s)
+        }
+        return hi - lo < 24
+    }
+
+    static func shrink(_ cg: CGImage, maxSide: Int) -> CGImage {
+        let s = min(1, Double(maxSide) / Double(max(cg.width, cg.height)))
+        guard s < 1 else { return cg }
+        let w = max(1, Int(Double(cg.width) * s)), h = max(1, Int(Double(cg.height) * s))
+        guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                                  space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return cg }
+        ctx.interpolationQuality = .high
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return ctx.makeImage() ?? cg
+    }
+}
+
+/// The plug-in's artwork, or a coloured card with its icon and name until it has been opened once.
+struct PluginArtwork: View {
+    let plugin: VE22Plugin
+    @ObservedObject private var art = PluginArt.shared
+
+    var body: some View {
+        Group {
+            if let image = art.image(plugin.id) {
+                Image(nsImage: image).resizable().interpolation(.high).aspectRatio(contentMode: .fit)
+            } else {
+                placeholder
+            }
+        }
+    }
+
+    private var hue: Double {
+        var h: UInt32 = 7
+        for b in plugin.vendor.utf8 { h = h &* 31 &+ UInt32(b) }
+        return Double(h % 360) / 360
+    }
+
+    private var placeholder: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 8)
+                .fill(LinearGradient(colors: [Color(hue: hue, saturation: 0.55, brightness: 0.55), Color(hue: hue, saturation: 0.6, brightness: 0.28)],
+                                     startPoint: .top, endPoint: .bottom))
+            VStack(spacing: 4) {
+                PluginIcon(plugin: plugin, size: 26)
+                Text(plugin.name).font(.system(size: 11, weight: .heavy)).multilineTextAlignment(.center).lineLimit(2)
+                Text(plugin.vendor).font(.system(size: 9)).opacity(0.7).lineLimit(1)
+            }
+            .foregroundColor(.white)
+            .padding(6)
+        }
+        .aspectRatio(0.8, contentMode: .fit)
+    }
+}
+
+// MARK: - Board window
+
+/// The board itself: the dark surface the plug-ins sit on, the VE-22 markers between them, and drops from the browser.
+final class BoardArea: NSView {
+    var onLayout: (() -> Void)?
+    var onDrop: ((String, NSPoint) -> Bool)?
+    var markers: [NSRect] = [] { didSet { needsDisplay = true } }
+    var empty = true { didSet { if oldValue != empty { needsDisplay = true } } }
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        registerForDraggedTypes([.string])
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override var isFlipped: Bool { true }
+    override func setFrameSize(_ s: NSSize) { super.setFrameSize(s); onLayout?() }
+    override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); DispatchQueue.main.async { [weak self] in self?.onLayout?() } }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let b = bounds
+        NSGradient(starting: NSColor(white: 0.13, alpha: 1), ending: NSColor(white: 0.06, alpha: 1))?.draw(in: b, angle: -90)
+        // Fine carpet grain, like a pedalboard's surface.
+        NSColor.white.withAlphaComponent(0.018).setFill()
+        var y: CGFloat = 0
+        while y < b.height { NSRect(x: 0, y: y, width: b.width, height: 1).fill(); y += 3 }
+        for r in markers { drawPedalMarker(r) }
+        if empty {
+            let text = NSAttributedString(string: "Click or drag plug-ins from the browser to put them on the board",
+                                          attributes: [.font: NSFont.systemFont(ofSize: 15, weight: .semibold),
+                                                       .foregroundColor: NSColor.white.withAlphaComponent(0.35)])
+            let s = text.size()
+            text.draw(at: NSPoint(x: b.midX - s.width / 2, y: b.midY - s.height / 2))
+        }
+    }
+
+    /// Where the VE-22 sits in the chain: a red strip with its name.
+    private func drawPedalMarker(_ r: NSRect) {
+        let path = NSBezierPath(roundedRect: r, xRadius: 8, yRadius: 8)
+        NSGradient(starting: NSColor(red: 0.85, green: 0.16, blue: 0.22, alpha: 0.9), ending: NSColor(red: 0.5, green: 0.06, blue: 0.1, alpha: 0.9))?.draw(in: path, angle: -90)
+        let label = NSAttributedString(string: "VE-22", attributes: [.font: NSFont.systemFont(ofSize: 13, weight: .black),
+                                                                    .foregroundColor: NSColor.white])
+        let s = label.size()
+        NSGraphicsContext.saveGraphicsState()
+        if r.height > r.width {
+            // Standing strip (Row): the name runs up the strip.
+            let t = NSAffineTransform()
+            t.translateX(by: r.midX + s.height / 2, yBy: r.midY + s.width / 2)
+            t.rotate(byDegrees: -90)
+            t.concat()
+            label.draw(at: .zero)
+        } else {
+            label.draw(at: NSPoint(x: r.midX - s.width / 2, y: r.midY - s.height / 2))
+        }
+        NSGraphicsContext.restoreGraphicsState()
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { .copy }
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation { .copy }
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        guard let text = sender.draggingPasteboard.string(forType: .string) else { return false }
+        return onDrop?(text, convert(sender.draggingLocation, from: nil)) ?? false
+    }
+}
+
+struct BoardAreaView: NSViewRepresentable {
+    let area: BoardArea
+    func makeNSView(context: Context) -> BoardArea { area }
+    func updateNSView(_ nsView: BoardArea, context: Context) {}
+}
+
+final class Pedalboard: NSObject, ObservableObject, NSWindowDelegate {
+    static let shared = Pedalboard()
+
+    enum Layout: String { case row, rack }
+
+    /// Row: side by side, like pedals on a board. Rack: stacked top to bottom, like a studio rack.
+    @Published var layout: Layout = Layout(rawValue: UserDefaults.standard.string(forKey: "VE22BoardLayout") ?? "") ?? .row {
+        didSet { UserDefaults.standard.set(layout.rawValue, forKey: "VE22BoardLayout"); relayout() }
+    }
+    @Published var showBrowser: Bool = UserDefaults.standard.object(forKey: "VE22BoardBrowser") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(showBrowser, forKey: "VE22BoardBrowser") }
+    }
+
+    let area = BoardArea(frame: NSRect(x: 0, y: 0, width: 800, height: 500))
+    private(set) var window: NSWindow?
+    private weak var m: Studio?
+
+    private struct Entry {
+        let window: NSWindow
+        var resizes = 0
+        var frame: PluginFrameView? { window.contentViewController?.view as? PluginFrameView }
+        var native: NSSize { frame?.native ?? NSSize(width: 420, height: 520) }
+        /// Plug-ins that size themselves (Waves) keep the size set in their own menu: the board can't change it.
+        var selfSized: Bool
+        /// How far it may grow: ones that redraw 2.5 ×, magnified 2 ×, own-size ones not at all.
+        var cap: CGFloat {
+            guard let f = frame else { return 1.6 }
+            return f.mode == .sharp ? 2.5 : (f.mode == .magnify ? 2 : 1)
+        }
+    }
+    private var entries: [UUID: Entry] = [:]
+    private var loading: Set<UUID> = []
+    private var failed: Set<UUID> = []
+    private var subscriptions: Set<AnyCancellable> = []
+    /// The board's cells in chain order (plug-in ids and the VE-22), and where each was put last time.
+    private var placed: [(cell: String, rect: NSRect)] = []
+
+    var isOpen: Bool { window != nil }
+
+    func open(_ studio: Studio) {
+        m = studio
+        if let w = window { w.makeKeyAndOrderFront(nil); sync(); return }
+        let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 860)
+        let w = NSWindow(contentRect: screen.insetBy(dx: 24, dy: 24), styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                         backing: .buffered, defer: false)
+        w.title = "Pedalboard"
+        w.appearance = NSAppearance(named: .darkAqua)
+        w.titlebarAppearsTransparent = true
+        w.backgroundColor = NSColor(white: 0.07, alpha: 1)
+        w.isReleasedWhenClosed = false
+        w.minSize = NSSize(width: 720, height: 420)
+        w.delegate = self
+        w.contentView = NSHostingView(rootView: PedalboardView(m: studio, board: self))
+        w.setFrame(screen.insetBy(dx: 24, dy: 24), display: false)
+        w.setFrameAutosaveName("VE22Pedalboard")
+        area.onLayout = { [weak self] in self?.relayout() }
+        area.onDrop = { [weak self] text, point in self?.drop(text, at: point) ?? false }
+        window = w
+        // Any change to the chain (added, removed, moved, bypassed, the VE-22 moved) shows on the board.
+        studio.$chain.map { _ in () }.merge(with: studio.$chainLayout.map { _ in () }, studio.$pedalInChain.map { _ in () })
+            .sink { [weak self] _ in DispatchQueue.main.async { self?.sync() } }
+            .store(in: &subscriptions)
+        w.makeKeyAndOrderFront(nil)
+        sync()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard (notification.object as? NSWindow) === window else { return }
+        for id in Array(entries.keys) { remove(id) }
+        subscriptions.removeAll()
+        loading.removeAll(); failed.removeAll(); placed = []
+        window = nil
+    }
+
+    // MARK: Chain order
+
+    struct Cell: Hashable { let index: Int; let cell: String }
+
+    /// The rack's cells in order, without empty slots: plug-in ids, and the VE-22 when it's in the chain.
+    static func sequence(_ m: Studio) -> [Cell] {
+        let ids = Set(m.chain.map { $0.id.uuidString })
+        var out: [Cell] = []
+        for (i, c) in m.chainLayout.enumerated() where !c.isEmpty {
+            if c == Studio.pedalCell ? m.pedalInChain : ids.contains(c) { out.append(Cell(index: i, cell: c)) }
+        }
+        return out
+    }
+
+    /// Where a plug-in added "at the end" goes: right after the last filled slot.
+    static func endIndex(_ m: Studio) -> Int { (m.chainLayout.lastIndex { !$0.isEmpty } ?? -1) + 1 }
+
+    // MARK: Keeping the board in step with the chain
+
+    private func sync() {
+        guard let m = m, window != nil else { return }
+        let items = Self.sequence(m).compactMap { c in m.chain.first { $0.id.uuidString == c.cell } }
+        let ids = Set(items.map { $0.id })
+        for id in Array(entries.keys) where !ids.contains(id) { remove(id) }
+        // A place closed from elsewhere (the plug-in was reloaded or forgotten): put it back.
+        for (id, e) in entries where PluginWindows.open[id] !== e.window { window?.removeChildWindow(e.window); entries[id] = nil }
+        failed = failed.intersection(ids)
+        for item in items where entries[item.id] == nil && !loading.contains(item.id) && !failed.contains(item.id) { load(item) }
+        // A bypassed plug-in is dimmed on the board, like a pedal that's off.
+        for item in items { entries[item.id]?.window.alphaValue = item.bypassed ? 0.38 : 1 }
+        relayout()
+    }
+
+    private func load(_ item: VE22ChainItem) {
+        guard let m = m else { return }
+        loading.insert(item.id)
+        // A plug-in shows in one place: its own window closes while it's on the board (the board gets a fresh view).
+        var wait = 0.0
+        if let own = PluginWindows.open[item.id], (own as? PluginEditorWindow)?.boardSlot != true { own.close(); wait = 0.3 }
+        let use: (AUAudioUnit) -> Void = { [weak self] unit in
+            DispatchQueue.main.asyncAfter(deadline: .now() + wait) {
+                PluginWindows.openWindow(id: item.id, key: item.plugin.id, name: item.plugin.name, vendor: item.plugin.vendor, unit: unit,
+                                         title: item.plugin.name, show: false, board: true) { w in self?.attach(item, w) }
+            }
+        }
+        if let running = (m.beforeChain?.slot(for: item.id) ?? m.afterChain?.slot(for: item.id))?.unit {
+            use(running)
+        } else {
+            PluginEditors.unit(for: item) { [weak self] unit, error in
+                if let unit = unit { use(unit); return }
+                self?.loading.remove(item.id)
+                self?.failed.insert(item.id)
+                m.chainStatus = "\(item.plugin.name): \(error ?? "couldn't load")"
+            }
+        }
+    }
+
+    /// The plug-in's place is ready (or showing Retry): put it on the board.
+    private func attach(_ item: VE22ChainItem, _ w: NSWindow) {
+        loading.remove(item.id)
+        guard let board = window, let m = m, Self.sequence(m).contains(where: { $0.cell == item.id.uuidString }) else {
+            if window == nil || entries[item.id] == nil { w.close() }
+            return
+        }
+        if entries[item.id]?.window === w { relayout(); return }
+        entries[item.id] = Entry(window: w, selfSized: PluginSizing.sizesItself(vendor: item.plugin.vendor, name: item.plugin.name))
+        w.alphaValue = item.bypassed ? 0.38 : 1
+        board.addChildWindow(w, ordered: .above)
+        relayout()
+    }
+
+    /// A plug-in on the board changed its own size (or its view was reloaded): lay out again, a few times at most
+    /// so a plug-in that keeps snapping to its own sizes can't loop.
+    func pluginResized(_ id: UUID) {
+        guard var e = entries[id], e.resizes < 8 else { return }
+        e.resizes += 1
+        entries[id] = e
+        DispatchQueue.main.async { [weak self] in self?.relayout() }
+    }
+
+    private func remove(_ id: UUID) {
+        guard let e = entries.removeValue(forKey: id) else { return }
+        window?.removeChildWindow(e.window)
+        e.window.close()
+    }
+
+    // MARK: Layout
+
+    /// Puts every plug-in on the board as big as lets them all fit: one height for all in a Row, one width
+    /// for all in a Rack. A plug-in that can't redraw bigger keeps its own size; any that would be smaller
+    /// than built-in are scaled down. Centred on the board, in chain order, with the VE-22 between them.
+    func relayout() {
+        guard let w = window, let m = m, area.window === w else { return }
+        let row = layout == .row
+        let pad: CGFloat = 22, gap: CGFloat = 14, mark: CGFloat = row ? 40 : 30
+        let box = area.bounds.insetBy(dx: pad, dy: pad)
+        let seq = Self.sequence(m).filter { c in
+            if c.cell == Studio.pedalCell { return true }
+            guard let id = UUID(uuidString: c.cell) else { return false }
+            return entries[id] != nil
+        }
+        area.empty = !seq.contains { $0.cell != Studio.pedalCell } && loading.isEmpty
+        guard box.width > 60, box.height > 60 else { return }
+
+        func size(_ cell: String, _ t: CGFloat) -> NSSize {
+            guard let id = UUID(uuidString: cell), let e = entries[id] else {
+                return row ? NSSize(width: mark, height: t) : NSSize(width: t, height: mark)
+            }
+            let n = e.native
+            if e.selfSized { return n }
+            let k = min(e.cap, row ? t / max(1, n.height) : t / max(1, n.width))
+            return NSSize(width: (n.width * k).rounded(), height: (n.height * k).rounded())
+        }
+        func length(_ t: CGFloat) -> CGFloat {
+            seq.reduce(0) { $0 + (row ? size($1.cell, t).width : size($1.cell, t).height) } + gap * CGFloat(max(0, seq.count - 1))
+        }
+        // The biggest common height (Row) or width (Rack) that fits: found by halving.
+        let room = row ? box.width : box.height
+        var lo: CGFloat = 40, hi: CGFloat = row ? box.height : box.width
+        if length(hi) <= room { lo = hi } else {
+            for _ in 0..<26 { let mid = (lo + hi) / 2; if length(mid) <= room { lo = mid } else { hi = mid } }
+        }
+        let t = lo.rounded(.down)
+        var cursor = (row ? box.minX : box.minY) + max(0, (room - length(t)) / 2)
+        var markers: [NSRect] = []
+        placed = []
+        for s in seq {
+            let z = size(s.cell, t)
+            let r = (row ? NSRect(x: cursor, y: box.midY - z.height / 2, width: z.width, height: z.height)
+                         : NSRect(x: box.midX - z.width / 2, y: cursor, width: z.width, height: z.height)).integral
+            cursor += (row ? z.width : z.height) + gap
+            placed.append((s.cell, r))
+            guard let id = UUID(uuidString: s.cell), let e = entries[id] else { markers.append(r); continue }
+            // Own-size plug-ins smaller than built-in: magnified down. Sharp ones redraw smaller themselves.
+            if let f = e.frame { f.boardOverride = (f.mode == .native && !e.selfSized && r.height < f.native.height - 1) ? .magnify : nil }
+            let frame = w.convertToScreen(area.convert(r, to: nil))
+            if abs(e.window.frame.minX - frame.minX) > 0.5 || abs(e.window.frame.minY - frame.minY) > 0.5
+                || abs(e.window.frame.width - frame.width) > 0.5 || abs(e.window.frame.height - frame.height) > 0.5 {
+                e.window.setFrame(frame, display: true)
+            }
+        }
+        area.markers = markers
+    }
+
+    // MARK: Drops on the board
+
+    /// Plug-ins from the browser (or a cell from the routing strip) dropped on the board go in where they land.
+    private func drop(_ text: String, at point: NSPoint) -> Bool {
+        guard let m = m else { return false }
+        let row = layout == .row
+        let before = placed.first { row ? point.x < $0.rect.midX : point.y < $0.rect.midY }
+        let index = before.flatMap { b in m.chainLayout.firstIndex(of: b.cell) } ?? Self.endIndex(m)
+        if text.hasPrefix("plugins:") {
+            m.dropPlugins(text.dropFirst(8).components(separatedBy: "\n"), at: index)
+            return true
+        }
+        if text.hasPrefix("cell:"), let from = Int(text.dropFirst(5)) {
+            m.moveCell(from: from, to: from < index ? index - 1 : index)
+            return true
+        }
+        return false
+    }
+}
+
+// MARK: - Board views
+
+struct PedalboardView: View {
+    @ObservedObject var m: Studio
+    @ObservedObject var board: Pedalboard
+
+    var body: some View {
+        VStack(spacing: 0) {
+            BoardRoutingStrip(m: m, board: board)
+            HStack(spacing: 0) {
+                BoardAreaView(area: board.area)
+                if board.showBrowser {
+                    PedalBrowser(m: m).frame(width: 300)
+                }
+            }
+        }
+        .frame(minWidth: 720, minHeight: 400)
+        .background(Color(white: 0.07))
+    }
+}
+
+/// The order of the chain across the top, Logic-style: Input → each plug-in → Output, with the VE-22 where
+/// it sits. Each name has its on/off switch; drag names to reorder, right-click to move or remove.
+struct BoardRoutingStrip: View {
+    @ObservedObject var m: Studio
+    @ObservedObject var board: Pedalboard
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Text("PEDALBOARD").font(.system(size: 12, weight: .black)).foregroundColor(Theme.accent).fixedSize()
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    end("Input", "mic.fill")
+                    ForEach(Pedalboard.sequence(m), id: \.cell) { c in
+                        wire
+                        BoardRouteChip(m: m, index: c.index, cell: c.cell)
+                    }
+                    wire
+                    end("Output", "headphones")
+                }
+                .padding(.vertical, 6)
+            }
+            Picker("", selection: $board.layout) {
+                Text("Row").tag(Pedalboard.Layout.row)
+                Text("Rack").tag(Pedalboard.Layout.rack)
+            }
+            .pickerStyle(.segmented).labelsHidden().frame(width: 120)
+            .help("Row: side by side like a pedalboard. Rack: stacked like a studio rack.")
+            Button(action: { board.showBrowser.toggle() }) {
+                Image(systemName: "sidebar.right").foregroundColor(board.showBrowser ? .white : .secondary)
+            }
+            .buttonStyle(.plain).help(board.showBrowser ? "Hide the plug-in browser" : "Show the plug-in browser")
+        }
+        .padding(.horizontal, 14).padding(.vertical, 6)
+        .background(Color(white: 0.11))
+        .overlay(statusLine, alignment: .bottomLeading)
+    }
+
+    private var statusLine: some View {
+        Text(m.chainStatus).font(.system(size: 9)).foregroundColor(.secondary).lineLimit(1)
+            .padding(.leading, 116).padding(.bottom, 1)
+    }
+
+    private var wire: some View {
+        Rectangle().fill(Color.white.opacity(0.25)).frame(width: 14, height: 1.5)
+    }
+
+    private func end(_ title: String, _ icon: String) -> some View {
+        Label(title, systemImage: icon).font(.system(size: 11, weight: .semibold)).foregroundColor(.secondary).fixedSize()
+    }
+}
+
+struct BoardRouteChip: View {
+    @ObservedObject var m: Studio
+    let index: Int
+    let cell: String
+    @State private var targeted = false
+
+    private var item: VE22ChainItem? { m.chain.first { $0.id.uuidString == cell } }
+
+    var body: some View {
+        chip
+            .overlay(RoundedRectangle(cornerRadius: 6).stroke(Theme.glow, lineWidth: targeted ? 2 : 0))
+            .onDrag { NSItemProvider(object: "cell:\(index)" as NSString) }
+            .onDrop(of: [UTType.plainText], isTargeted: $targeted) { RackDrop.handle($0, m: m, at: index) }
+            .contextMenu {
+                Button("Move left") { move(-1) }
+                Button("Move right") { move(1) }
+                Divider()
+                Button(cell == Studio.pedalCell ? "Take the VE-22 out of the chain" : "Remove from the board") {
+                    if cell == Studio.pedalCell { m.removePedalFromChain() } else { m.clearCell(index) }
+                }
+            }
+    }
+
+    @ViewBuilder private var chip: some View {
+        if let item = item {
+            HStack(spacing: 6) {
+                Button(action: { m.setBypass(item.id, !item.bypassed) }) {
+                    Image(systemName: "power").font(.system(size: 10, weight: .bold)).foregroundColor(item.bypassed ? .gray : Theme.glow)
+                }
+                .buttonStyle(.plain).help(item.bypassed ? "Turn on" : "Bypass")
+                Text(item.plugin.name).font(.system(size: 11, weight: .semibold)).lineLimit(1)
+                    .foregroundColor(item.bypassed ? .secondary : .white)
+            }
+            .padding(.horizontal, 9).padding(.vertical, 5)
+            .background(RoundedRectangle(cornerRadius: 6).fill(Color.black.opacity(0.55)))
+            .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.white.opacity(0.18)))
+            .fixedSize()
+        } else {
+            Text("VE-22").font(.system(size: 11, weight: .black)).italic().foregroundColor(.white)
+                .padding(.horizontal, 10).padding(.vertical, 5)
+                .background(RoundedRectangle(cornerRadius: 6).fill(Theme.accent))
+                .fixedSize()
+                .help("The VE-22. Plug-ins left of it run before it, right of it after.")
+        }
+    }
+
+    /// Swaps with the next filled cell to the left or right.
+    private func move(_ direction: Int) {
+        let filled = Pedalboard.sequence(m).map { $0.index }
+        guard let at = filled.firstIndex(of: index) else { return }
+        let to = at + direction
+        guard filled.indices.contains(to) else { return }
+        m.moveCell(from: index, to: filled[to])
+    }
+}
+
+/// Every plug-in you can use, as artwork tiles. Click one to put it at the end of the board, or drag it onto the
+/// board or the routing strip to put it somewhere else.
+struct PedalBrowser: View {
+    @ObservedObject var m: Studio
+    @State private var query = ""
+    @State private var vendor = ""
+
+    private var vendors: [String] { Array(Set(m.pickablePlugins.map { $0.vendor })).sorted() }
+
+    private var shown: [VE22Plugin] {
+        m.pickablePlugins.filter { p in
+            (vendor.isEmpty || p.vendor == vendor)
+                && (query.isEmpty || [p.name, p.vendor, p.category].contains { $0.localizedCaseInsensitiveContains(query) })
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Menu(vendor.isEmpty ? "Show All" : vendor) {
+                    Button("Show All") { vendor = "" }
+                    Divider()
+                    ForEach(vendors, id: \.self) { v in Button(v) { vendor = v } }
+                }
+                .frame(width: 120)
+                TextField("Search", text: $query).textFieldStyle(.roundedBorder)
+            }
+            if m.pickablePlugins.isEmpty {
+                Button(m.scanning ? "Scanning…" : "Scan for plug-ins") { m.scanPlugins() }.disabled(m.scanning)
+            }
+            ScrollView {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 82, maximum: 140), spacing: 8)], spacing: 10) {
+                    ForEach(shown) { p in BrowserTile(m: m, plugin: p) }
+                }
+                .padding(.vertical, 4)
+            }
+            Text("Pictures appear once a plug-in has been opened.").font(.caption2).foregroundColor(.secondary)
+        }
+        .padding(10)
+        .background(Color(white: 0.1))
+    }
+}
+
+struct BrowserTile: View {
+    @ObservedObject var m: Studio
+    let plugin: VE22Plugin
+    @State private var hovering = false
+
+    var body: some View {
+        VStack(spacing: 4) {
+            PluginArtwork(plugin: plugin).frame(height: 84).frame(maxWidth: .infinity)
+            Text(plugin.name).font(.system(size: 10, weight: .semibold)).lineLimit(1).foregroundColor(.white)
+        }
+        .padding(6)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(hovering ? 0.12 : 0.04)))
+        .contentShape(Rectangle())
+        .onHover { hovering = $0 }
+        .onTapGesture { m.dropPlugins([plugin.id], at: Pedalboard.endIndex(m)) }
+        .onDrag { NSItemProvider(object: "plugins:\(plugin.id)" as NSString) }
+        .help("\(plugin.name) — \(plugin.vendor). Click to add it at the end, or drag it into place.")
+    }
+}
+
+/// A small picture of the plug-in for lists: its artwork once known, else its icon.
+struct PluginArtThumb: View {
+    let plugin: VE22Plugin
+    @ObservedObject private var art = PluginArt.shared
+
+    var body: some View {
+        Group {
+            if let image = art.image(plugin.id) {
+                Image(nsImage: image).resizable().interpolation(.high).aspectRatio(contentMode: .fit)
+            } else {
+                PluginIcon(plugin: plugin, size: 18)
+            }
+        }
+        .frame(width: 34, height: 24)
+    }
+}

@@ -342,7 +342,7 @@ final class Studio: ObservableObject {
     @Published var running = false
     @Published var checks = 0
     @Published var replies = 0
-    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.32"
+    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.33"
     let updateURL = "https://github.com/josephbrooks7/ve22-studio/releases/latest/download/manifest.json"
     @Published var updateStatus = "No release feed configured"
     private var connectionMonitor: AnyCancellable?
@@ -2808,8 +2808,13 @@ final class Studio: ObservableObject {
         persistChain()
     }
 
-    /// Every plug-in's own window in one row, in chain order, with the VE-22 where it sits ("Show all").
+    /// Every plug-in on one board, in chain order, with the VE-22 where it sits (the Pedalboard window).
     func openAllPlugins() {
+        Pedalboard.shared.open(self)
+    }
+
+    /// The older "Show all": each plug-in's own window, tiled across the screen.
+    func tileAllPluginWindows() {
         let byID = Dictionary(uniqueKeysWithValues: chain.map { ($0.id.uuidString, $0) })
         var items: [VE22ChainItem] = [], pedalAt: Int?
         for cell in chainLayout {

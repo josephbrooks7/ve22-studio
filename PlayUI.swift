@@ -1573,6 +1573,15 @@ struct PluginTopBar: View {
             box {
                 page("square.stack.3d.up.fill", "LIB", "Presets")
                 page("square.stack.3d.forward.dottedline", "CHAIN", "Chain")
+                Button(action: { m.openAllPlugins() }) {
+                    VStack(spacing: 2) {
+                        Image(systemName: "rectangle.split.3x1").font(.system(size: 15))
+                        Text("BOARD").font(.system(size: 9, weight: .heavy))
+                    }
+                    .foregroundColor(.white).frame(width: 44)
+                }
+                .buttonStyle(.plain)
+                .help("Pedalboard: every plug-in in the chain on one board, all adjustable")
                 page("waveform", "AUDIO", "Audio")
                 page("gearshape.fill", "SYS", "Settings")
             }
