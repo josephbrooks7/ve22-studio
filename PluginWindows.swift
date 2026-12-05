@@ -176,8 +176,16 @@ enum PluginSizing {
 
     /// The plug-in's scale for a mode and size choice (`native` ignores the choice; custom is its own size).
     static func scale(native n: NSSize, mode: Mode, choice: Choice) -> CGFloat {
-        guard mode != .native, n.width > 0, n.height > 0 else { return 1 }
+        guard n.width > 0, n.height > 0 else { return 1 }
         let v = visible
+        if mode == .native {
+            // Its own size, unless a size was picked (menu or dragging the window): then it's magnified to it.
+            switch choice {
+            case .percent(let p): return min(CGFloat(p) / 100, (v.width - 2 * pad - 16) / n.width, (v.height - 2 * pad - 40) / n.height)
+            case .fitScreen: return min((v.width - 2 * pad - 16) / n.width, (v.height - 2 * pad - 40) / n.height)
+            default: return 1
+            }
+        }
         var s: CGFloat
         switch choice {
         // Brought up to the standard box, never made smaller than its own size (the screen limit below still applies).
@@ -320,11 +328,14 @@ final class PluginFrameView: NSView {
         defer { adjusting = false; needsDisplay = true }
         let mode = shownMode
         let inner = bounds.insetBy(dx: pad, dy: pad)
-        let s = mode == .native ? 1 : max(0.1, min(inner.width / native.width, inner.height / native.height))
+        // Every mode fills the frame keeping the plug-in's shape: resizing the window resizes the plug-in.
+        let s = max(0.1, min(inner.width / native.width, inner.height / native.height))
         let size = NSSize(width: (native.width * s).rounded(), height: (native.height * s).rounded())
         let r = NSRect(x: (inner.midX - size.width / 2).rounded(), y: (inner.midY - size.height / 2).rounded(), width: size.width, height: size.height)
         if stage.frame != r { stage.frame = r }
-        let bounds = mode == .magnify ? native : size
+        // Native at a size other than its own: magnified (its own size is the only one it draws).
+        let magnified = mode == .magnify || (mode == .native && abs(s - 1) > 0.01)
+        let bounds = magnified ? native : size
         if stage.bounds.size != bounds { stage.setBoundsSize(bounds) }
         let pluginSize = mode == .sharp ? size : native
         if let p = plugin, p.frame != NSRect(origin: .zero, size: pluginSize) { p.frame = NSRect(origin: .zero, size: pluginSize) }
@@ -505,7 +516,7 @@ final class PluginSizeMenu: NSTitlebarAccessoryViewController {
         add("Reload plug-in view", -20)
         update()
         resizeObserver = NotificationCenter.default.addObserver(forName: NSWindow.didEndLiveResizeNotification, object: window, queue: .main) { [weak self] _ in
-            guard let self = self, let f = self.frameView, f.mode != .native else { return }
+            guard let self = self, let f = self.frameView else { return }
             PluginSizing.saveChoice(f.key, .percent(Int((f.scale * 100).rounded())))
             self.update()
         }
@@ -524,7 +535,7 @@ final class PluginSizeMenu: NSTitlebarAccessoryViewController {
         guard let f = frameView else { return }
         let c = PluginSizing.choice(f.key)
         let title: String
-        if f.mode == .native && !f.hasSteps { title = "Native size" } else {
+        if f.mode == .native && !f.hasSteps && (c == .matchPedal || c == .custom) { title = "Native size" } else {
             switch c {
             case .matchPedal: title = "Standard size"
             case .fitScreen: title = "Fit screen"
@@ -767,10 +778,7 @@ enum PluginWindows {
     static func limits(_ w: NSWindow, _ f: PluginFrameView) {
         if (w as? PluginEditorWindow)?.boardSlot == true { return }
         let pad = PluginSizing.pad
-        if f.mode == .native {
-            let c = PluginSizing.content(f.native, 1)
-            w.contentMinSize = c; w.contentMaxSize = c
-        } else {
+        do {
             w.contentMaxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
             w.contentMinSize = NSSize(width: f.native.width * 0.4 + 2 * pad, height: f.native.height * 0.4 + 2 * pad)
             w.contentAspectRatio = PluginSizing.content(f.native, 1)
@@ -1013,7 +1021,6 @@ enum PluginWindows {
         let screen = PluginSizing.visible, gap: CGFloat = 8, pad = PluginSizing.pad
         func size(_ w: NSWindow, _ H: CGFloat) -> NSSize {
             guard let f = w.contentViewController?.view as? PluginFrameView else { return NSSize(width: 420, height: H) }
-            if f.mode == .native { return PluginSizing.content(f.native, 1) }
             let s = (H - 2 * pad) / f.native.height
             return PluginSizing.content(f.native, f.mode == .magnify ? min(2, max(0.75, s)) : s)
         }
@@ -1191,6 +1198,20 @@ extension PluginWindows {
                             say("\(name): removed from the chain while open, window closes", open[item.id] == nil && open.isEmpty, "open now \(open.count)")
                             runPlugin(k + 1)
                         }
+                    }
+                    if ProcessInfo.processInfo.environment["VE22_MAGNIFYTEST"] != nil {
+                        // Magnify at 150 %: does the plug-in's picture scale (GPU-drawn ones too)?
+                        PluginSizing.saveMode(plugin.id, .magnify)
+                        PluginSizing.saveChoice(plugin.id, .percent(150))
+                        show(item: item, unit: unit)
+                        after(2.0) {
+                            if let w = open[item.id], let f = w.contentViewController?.view as? PluginFrameView {
+                                print("{\"magnify\": \"\(name)\", \"stage\": \"\(Int(f.stage.frame.width))x\(Int(f.stage.frame.height))\", \"native\": \"\(Int(f.native.width))x\(Int(f.native.height))\", \"shot\": \"\(shot(w, name + "-magnify"))\"}")
+                                w.close()
+                            }
+                            after(0.5) { runPlugin(k + 1) }
+                        }
+                        return
                     }
                     cycle(0)
                 }
