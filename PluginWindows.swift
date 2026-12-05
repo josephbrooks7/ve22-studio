@@ -178,10 +178,11 @@ enum PluginSizing {
     }
 
     /// The plug-in's scale for a mode and size choice (`native` ignores the choice; custom is its own size).
-    static func scale(native n: NSSize, mode: Mode, choice: Choice) -> CGFloat {
+    static func scale(native n: NSSize, mode: Mode, choice: Choice, plugin: String = "") -> CGFloat {
         guard n.width > 0, n.height > 0 else { return 1 }
         let v = visible
         if mode == .native {
+            if PluginProfiles.value(plugin, "fixed") == "1" { return 1 }
             // Its own size, unless a size was picked (menu or dragging the window): then it's magnified to it.
             switch choice {
             case .percent(let p): return min(CGFloat(p) / 100, (v.width - 2 * pad - 16) / n.width, (v.height - 2 * pad - 40) / n.height)
@@ -239,6 +240,12 @@ final class PluginFrameView: NSView {
     var hasSteps = false
     private var observer: NSObjectProtocol?
     private var adjusting = false
+    /// Plug-ins that draw straight on the graphics card (Waves) can't be magnified: the first time the window is
+    /// made bigger, the plug-in is asked to redraw at that size instead. Taken: it's resized that way from then on.
+    /// Refused: the window keeps the plug-in's own size (its own size menu resizes it).
+    var trySharp = false
+    private var probing = false
+    var onSizeLearnt: ((Bool) -> Void)?
     private var message: NSStackView?
     /// The frame's margin round the plug-in: 0 on the Pedalboard (the board is the background).
     var pad: CGFloat = PluginSizing.pad { didSet { layoutStage() } }
@@ -373,6 +380,31 @@ final class PluginFrameView: NSView {
         controller = nil
     }
 
+    /// Asks the plug-in to take `want` as its size; after a moment, did it keep it?
+    private func probeSharp(_ want: NSSize) {
+        probing = true
+        trySharp = false
+        PluginLog.note("asking \(name) to redraw at \(Int(want.width))x\(Int(want.height))")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+            guard let self = self else { return }
+            let got = self.plugin?.frame.size ?? .zero
+            let r = self.stage.frame.size
+            self.probing = false
+            if abs(got.width - r.width) < 4 && abs(got.height - r.height) < 4 {
+                PluginLog.note("\(self.name) redraws at the size it's given: resized that way from now on")
+                PluginSizing.saveMode(self.key, .sharp)
+                PluginProfiles.set(self.key, "fixed", nil)
+                self.setMode(.sharp)
+                self.onSizeLearnt?(true)
+            } else {
+                PluginLog.note("\(self.name) keeps its own size (\(Int(got.width))x\(Int(got.height))): resize it with its own size menu")
+                PluginProfiles.set(self.key, "fixed", "1")
+                self.layoutStage()
+                self.onSizeLearnt?(false)
+            }
+        }
+    }
+
     func setMode(_ m: PluginSizing.Mode) {
         mode = m
         layoutStage()
@@ -395,22 +427,24 @@ final class PluginFrameView: NSView {
         let s = max(0.1, min(inner.width / native.width, inner.height / native.height))
         let size = shapeFree ? NSSize(width: inner.width.rounded(), height: inner.height.rounded())
                              : NSSize(width: (native.width * s).rounded(), height: (native.height * s).rounded())
+        if mode == .native && trySharp && !probing && abs(s - 1) > 0.02, plugin != nil { probeSharp(size) }
         let r = NSRect(x: (inner.midX - size.width / 2).rounded(), y: (inner.midY - size.height / 2).rounded(), width: size.width, height: size.height)
         if stage.frame != r { stage.frame = r }
-        // Native at a size other than its own: magnified (its own size is the only one it draws).
-        let magnified = mode == .magnify || (mode == .native && abs(s - 1) > 0.01)
+        // Native at a size other than its own: magnified (its own size is the only one it draws). Not while
+        // the plug-in is being asked to redraw at the new size.
+        let magnified = !probing && (mode == .magnify || (mode == .native && abs(s - 1) > 0.01))
         let bounds = magnified ? native : size
         if stage.bounds.size != bounds { stage.setBoundsSize(bounds) }
-        let pluginSize = mode == .sharp ? size : native
+        let pluginSize = mode == .sharp || probing ? size : native
         if let p = plugin, p.frame != NSRect(origin: .zero, size: pluginSize) { p.frame = NSRect(origin: .zero, size: pluginSize) }
         message?.frame = self.bounds
         grip.frame = NSRect(x: self.bounds.maxX - 22, y: self.bounds.maxY - 22, width: 20, height: 20)
-        grip.isHidden = onBoard
+        grip.isHidden = onBoard || (mode == .native && PluginProfiles.value(key, "fixed") == "1")
     }
 
     /// The plug-in resized itself (its own size menu): follow it.
     private func pluginChangedSize() {
-        guard !adjusting, let p = plugin?.frame.size, p.width > 50, p.height > 50 else { return }
+        guard !adjusting, !probing, let p = plugin?.frame.size, p.width > 50, p.height > 50 else { return }
         switch shownMode {
         case .sharp:
             guard abs(p.width - stage.bounds.width) > 1 || abs(p.height - stage.bounds.height) > 1 else { return }
@@ -738,6 +772,9 @@ enum PluginWindows {
         var mode = PluginSizing.savedMode(key) ?? (selfSized ? .native : nil)
         let native = PluginSizing.savedNative(key) ?? NSSize(width: 800, height: 500)
         let frame = PluginFrameView(key: key, name: name, mode: mode ?? .sharp, native: native)
+        // Waves: not asked yet whether it redraws at a size it's given (asked the first time it's made bigger).
+        let fixed = PluginProfiles.value(key, "fixed") == "1"
+        frame.trySharp = selfSized && mode == .native && !fixed && !board
         let window = PluginEditorWindow(contentRect: NSRect(origin: .zero, size: PluginSizing.content(native, 1)),
                                   styleMask: board ? [.borderless] : [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         window.itemID = id
@@ -767,6 +804,19 @@ enum PluginWindows {
             menu?.update()
         }
         frame.onRetry = { reload(id) }
+        frame.onSizeLearnt = { [weak window, weak frame] redraws in
+            guard let w = window, let f = frame else { return }
+            if redraws {
+                limits(w, f)
+                w.subtitle = ""
+            } else {
+                PluginSizing.saveChoice(key, nil)
+                limits(w, f)
+                resize(w, f)
+                w.subtitle = "Resize it with its own size menu"
+            }
+            menu?.update()
+        }
         frame.onDragResize = { [weak frame] in
             guard let f = frame else { return }
             PluginSizing.saveChoice(key, .percent(Int((f.scale * 100).rounded())))   // until it closes
@@ -876,6 +926,13 @@ enum PluginWindows {
         let pad = PluginSizing.pad
         do {
             w.contentMaxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+            // A plug-in that keeps its own size and can't be magnified (drawn on the graphics card): no empty space.
+            if f.mode == .native && PluginProfiles.value(f.key, "fixed") == "1" {
+                let c = PluginSizing.content(f.native, 1)
+                w.contentMinSize = c; w.contentMaxSize = c
+                f.grip.isHidden = true
+                return
+            }
             let lo = PluginSizing.magnifyRange.lowerBound
             w.contentMinSize = NSSize(width: max(160, f.native.width * lo) + 2 * pad, height: max(100, f.native.height * lo) + 2 * pad)
             // Shape locked: the window keeps the plug-in's shape; unlocked: any shape (setting increments clears it).
@@ -888,7 +945,7 @@ enum PluginWindows {
     static func resize(_ w: NSWindow, _ f: PluginFrameView) {
         if let e = w as? PluginEditorWindow, e.boardSlot { Pedalboard.shared.relayout(); return }
         limits(w, f)
-        let s = PluginSizing.scale(native: f.native, mode: f.mode, choice: PluginSizing.choice(f.key))
+        let s = PluginSizing.scale(native: f.native, mode: f.mode, choice: PluginSizing.choice(f.key), plugin: f.key)
         let c = PluginSizing.content(f.native, s)
         if w.contentLayoutRect.size != c {
             let top = w.frame.maxY
