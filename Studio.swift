@@ -342,7 +342,7 @@ final class Studio: ObservableObject {
     @Published var running = false
     @Published var checks = 0
     @Published var replies = 0
-    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.34"
+    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.35"
     let updateURL = "https://github.com/josephbrooks7/ve22-studio/releases/latest/download/manifest.json"
     @Published var updateStatus = "No release feed configured"
     private var connectionMonitor: AnyCancellable?
@@ -2573,6 +2573,7 @@ final class Studio: ObservableObject {
         }
         applyLayout(cells, added: true)
         chainStatus = found.count == 1 ? "Added \(found[0].name)." : "Added \(found.count) plug-ins."
+        openAdded(chain.suffix(found.count).map { $0.id })
     }
 
     /// UAD-2 plug-ins need UA hardware; without it they show a dialog and pass the audio unprocessed.
@@ -2778,8 +2779,19 @@ final class Studio: ObservableObject {
     }
 
     func addToChain(_ plugin: VE22Plugin, _ position: VE22ChainItem.Position) {
-        chain.append(VE22ChainItem(plugin: plugin, position: position))
+        let item = VE22ChainItem(plugin: plugin, position: position)
+        chain.append(item)
         chainChanged()
+        openAdded([item.id])
+    }
+
+    /// A plug-in just added to the chain opens its window straight away (Dec 5), once the live chain has taken it
+    /// in (opening it first would have its view rebuilt a moment later). Not in test runs.
+    func openAdded(_ ids: [UUID]) {
+        guard !Self.silentTests, !ids.isEmpty else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + (audioRunning ? 1.5 : 0.3)) { [weak self] in
+            for id in ids { self?.openPlugin(id) }
+        }
     }
 
     func removeFromChain(_ id: UUID) {

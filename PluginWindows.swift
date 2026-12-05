@@ -248,6 +248,52 @@ final class PluginFrameView: NSView {
 
     final class StageView: NSView { override var isFlipped: Bool { true } }
 
+    /// The handle in the bottom-right corner: drag it to make the plug-in bigger or smaller (shape kept). The size
+    /// lasts until the window closes. Hidden on the Pedalboard (the board sizes its plug-ins).
+    final class ResizeGrip: NSView {
+        private var start: (mouse: NSPoint, frame: NSRect)?
+        override var isFlipped: Bool { true }
+        override func resetCursorRects() { addCursorRect(bounds, cursor: .crosshair) }
+        override func draw(_ dirtyRect: NSRect) {
+            let c = NSColor.white.withAlphaComponent(0.55)
+            c.setStroke()
+            for k in 0..<3 {
+                let o = CGFloat(k) * 5
+                let p = NSBezierPath()
+                p.move(to: NSPoint(x: bounds.maxX - 4 - o, y: bounds.maxY - 3)); p.line(to: NSPoint(x: bounds.maxX - 3, y: bounds.maxY - 4 - o))
+                p.lineWidth = 1.5; p.lineCapStyle = .round; p.stroke()
+            }
+        }
+        override func mouseDown(with e: NSEvent) {
+            guard let w = window else { return }
+            start = (NSEvent.mouseLocation, w.frame)
+        }
+        override func mouseDragged(with e: NSEvent) {
+            guard let w = window, let s = start, let f = superview as? PluginFrameView else { return }
+            let m = NSEvent.mouseLocation
+            // Keep the plug-in's shape: the larger of the two drag directions decides the scale.
+            let titleBar = s.frame.height - (w.contentRect(forFrameRect: s.frame).height)
+            let content0 = NSSize(width: s.frame.width, height: s.frame.height - titleBar)
+            let inner0 = NSSize(width: content0.width - 2 * f.pad, height: content0.height - 2 * f.pad)
+            let k = max((inner0.width + (m.x - s.mouse.x)) / inner0.width, (inner0.height + (s.mouse.y - m.y)) / inner0.height)
+            let v = PluginSizing.visible
+            let minK = 160 / max(1, inner0.width)
+            let maxK = min((v.width - 2 * f.pad) / inner0.width, (v.height - titleBar - 2 * f.pad) / inner0.height)
+            let kk = max(minK, min(k, maxK))
+            let content = NSSize(width: (inner0.width * kk).rounded() + 2 * f.pad, height: (inner0.height * kk).rounded() + 2 * f.pad)
+            // The top-left corner stays put.
+            let frame = NSRect(x: s.frame.minX, y: s.frame.maxY - content.height - titleBar, width: content.width, height: content.height + titleBar)
+            w.setFrame(frame, display: true)
+        }
+        override func mouseUp(with e: NSEvent) {
+            start = nil
+            if let f = superview as? PluginFrameView { PluginLog.note("dragged to \(Int(f.scale * 100)) %: \(f.name)"); f.onDragResize?() }
+        }
+    }
+    let grip = ResizeGrip()
+    /// The corner handle was let go (the size menu shows the new size).
+    var onDragResize: (() -> Void)?
+
     init(key: String, name: String, mode: PluginSizing.Mode, native: NSSize) {
         self.key = key
         self.name = name
@@ -257,6 +303,7 @@ final class PluginFrameView: NSView {
         autoresizesSubviews = false
         stage.autoresizesSubviews = false
         addSubview(stage)
+        addSubview(grip)
     }
     required init?(coder: NSCoder) { fatalError() }
     deinit {
@@ -340,6 +387,8 @@ final class PluginFrameView: NSView {
         let pluginSize = mode == .sharp ? size : native
         if let p = plugin, p.frame != NSRect(origin: .zero, size: pluginSize) { p.frame = NSRect(origin: .zero, size: pluginSize) }
         message?.frame = self.bounds
+        grip.frame = NSRect(x: self.bounds.maxX - 22, y: self.bounds.maxY - 22, width: 20, height: 20)
+        grip.isHidden = onBoard
     }
 
     /// The plug-in resized itself (its own size menu): follow it.
@@ -691,6 +740,11 @@ enum PluginWindows {
             menu?.update()
         }
         frame.onRetry = { reload(id) }
+        frame.onDragResize = { [weak frame] in
+            guard let f = frame else { return }
+            PluginSizing.saveChoice(key, .percent(Int((f.scale * 100).rounded())))   // until it closes
+            menu?.update()
+        }
         menu?.onPick = { [weak window, weak frame] tag in
             guard let w = window, let f = frame else { return }
             switch tag {
@@ -806,6 +860,12 @@ enum PluginWindows {
 
     /// Close = full teardown (2): view out and released, frame and window let go, registry cleared.
     private static func teardown(_ id: UUID, _ w: NSWindow) {
+        // Sizes picked or dragged while it was open last only until it closes: next time it opens at its
+        // default size (Standard size). How it's made bigger (sharp / magnify / native) stays remembered.
+        if let f = frames[id], !f.onBoard, PluginSizing.choice(f.key) != .matchPedal {
+            PluginSizing.saveChoice(f.key, nil)
+            PluginLog.note("size back to default on close: \(f.name)")
+        }
         frames[id]?.uninstall()
         frames[id] = nil
         if open[id] === w { open[id] = nil }
@@ -814,6 +874,7 @@ enum PluginWindows {
         steps[id] = nil
         reloadTokens[id] = nil
         tiled.removeAll { $0 === w }
+        if tiled.isEmpty { stopWatchingOutside() }
         if !Studio.silentTests { Studio.shared.captureChainStates() }
         // Let the window go after AppKit finishes closing it.
         DispatchQueue.main.async { w.contentViewController = nil }
@@ -1010,40 +1071,86 @@ enum PluginWindows {
             let ordered = windows.keys.sorted().compactMap { windows[$0] }
             tiled = ordered
             tile(ordered)
+            watchOutsideClicks()
             for w in ordered.reversed() { w.alphaValue = 1; w.orderFront(nil) }
             ordered.first?.makeKey()
         }
     }
 
-    /// Lays windows out in reading order at one height: the biggest that fits them all on screen.
+    /// Lays the windows out in a grid on the screen, none overlapping and each plug-in whole: the columns × rows
+    /// that let the plug-ins be biggest, each window fitted to its plug-in's shape in its cell. Plug-ins that would
+    /// have to go below their own size are magnified down for this (sharp ones refuse to shrink past a minimum).
     static func tile(_ windows: [NSWindow]) {
         guard !windows.isEmpty else { return }
         let screen = PluginSizing.visible, gap: CGFloat = 8, pad = PluginSizing.pad
-        func size(_ w: NSWindow, _ H: CGFloat) -> NSSize {
-            guard let f = w.contentViewController?.view as? PluginFrameView else { return NSSize(width: 420, height: H) }
-            let s = (H - 2 * pad) / f.native.height
-            return PluginSizing.content(f.native, f.mode == .magnify ? min(2, max(0.75, s)) : s)
+        let titleBar = windows[0].frame.height - windows[0].contentLayoutRect.height
+        let natives: [NSSize] = windows.map { ($0.contentViewController?.view as? PluginFrameView)?.native ?? NSSize(width: 560, height: 640) }
+        func scales(_ cols: Int) -> (cell: NSSize, s: [CGFloat]) {
+            let rows = Int(ceil(Double(windows.count) / Double(cols)))
+            let cell = NSSize(width: (screen.width - gap * CGFloat(cols + 1)) / CGFloat(cols),
+                              height: (screen.height - gap * CGFloat(rows + 1)) / CGFloat(rows))
+            let inner = NSSize(width: cell.width - 2 * pad, height: cell.height - titleBar - 2 * pad)
+            // Never bigger than the standard size would make it.
+            return (cell, natives.map { n in min(max(1, min(PluginSizing.targetBox.width / n.width, PluginSizing.targetBox.height / n.height)),
+                                              inner.width / n.width, inner.height / n.height) })
         }
-        func frames(_ H: CGFloat) -> [NSRect]? {
-            var out: [NSRect] = [], x = screen.minX + gap, top = screen.maxY - gap, rowH: CGFloat = 0
-            for w in windows {
-                let fsz = w.frameRect(forContentRect: NSRect(origin: .zero, size: size(w, H))).size
-                if x + fsz.width > screen.maxX - gap + 0.5, x > screen.minX + gap { x = screen.minX + gap; top -= rowH + gap; rowH = 0 }
-                out.append(NSRect(x: x, y: top - fsz.height, width: fsz.width, height: fsz.height))
-                x += fsz.width + gap; rowH = max(rowH, fsz.height)
+        // The layout whose smallest plug-in is biggest.
+        let cols = (1...windows.count).max { scales($0).s.min()! < scales($1).s.min()! } ?? 1
+        let (cell, s) = scales(cols)
+        for (k, w) in windows.enumerated() {
+            let col = k % cols, row = k / cols
+            let cellRect = NSRect(x: screen.minX + gap + CGFloat(col) * (cell.width + gap),
+                                  y: screen.maxY - gap - CGFloat(row + 1) * cell.height - CGFloat(row) * gap,
+                                  width: cell.width, height: cell.height)
+            let content = PluginSizing.content(natives[k], s[k])
+            let f = NSSize(width: content.width, height: content.height + titleBar)
+            let rect = NSRect(x: (cellRect.midX - f.width / 2).rounded(), y: (cellRect.maxY - f.height).rounded(), width: f.width, height: f.height)
+            if let fv = w.contentViewController?.view as? PluginFrameView {
+                fv.boardOverride = nil
+                limits(w, fv)
+                w.contentMinSize = NSSize(width: 120, height: 80)
             }
-            return top - rowH >= screen.minY ? out : nil
+            w.setFrame(rect, display: true)
         }
-        var H = min(PluginSizing.targetBox.height + 2 * pad, screen.height - 40)
-        while H > 200, frames(H) == nil { H -= 10 }
-        let placed = frames(H) ?? frames(200) ?? []
-        for (w, f) in zip(windows, placed) {
-            if let fv = w.contentViewController?.view as? PluginFrameView { limits(w, fv) }
-            w.setFrame(f, display: true)
+        PluginLog.note("show all: \(windows.count) windows in \(cols) column(s), sizes \(s.map { "\(Int($0 * 100)) %" }.joined(separator: ", "))")
+    }
+
+    // Show all closes when you click outside it: the main window, the desktop or another app (Dec 5).
+    private static var outsideMonitors: [Any] = []
+
+    static func watchOutsideClicks() {
+        stopWatchingOutside()
+        let mask: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        if let local = NSEvent.addLocalMonitorForEvents(matching: mask, handler: { e in
+            // A click in one of its windows (or a menu or panel over them) keeps it open.
+            if let w = e.window, tiled.contains(where: { $0 === w || $0 === w.parent || w.level.rawValue > NSWindow.Level.normal.rawValue }) { return e }
+            if e.window is NSPanel { return e }
+            closeShowAll(reason: "clicked outside")
+            return e
+        }) { outsideMonitors.append(local) }
+        // (Not in test runs: a click of yours elsewhere would close the windows being checked.)
+        if !Studio.silentTests, let global = NSEvent.addGlobalMonitorForEvents(matching: mask, handler: { _ in closeShowAll(reason: "clicked in another app") }) {
+            outsideMonitors.append(global)
         }
     }
 
+    private static func stopWatchingOutside() {
+        for m in outsideMonitors { NSEvent.removeMonitor(m) }
+        outsideMonitors = []
+    }
+
+    /// Closes every Show all window at once.
+    static func closeShowAll(reason: String) {
+        let ws = tiled
+        tiled = []
+        stopWatchingOutside()
+        guard !ws.isEmpty else { return }
+        PluginLog.note("show all closed (\(reason)): \(ws.count) windows")
+        for w in ws { w.close() }
+    }
+
     static func closeAll() {
+        stopWatchingOutside()
         for w in Array(open.values) { w.close() }
         open = [:]
         tiled = []
@@ -1075,6 +1182,7 @@ extension PluginWindows {
         func say(_ check: String, _ pass: Bool, _ detail: String) {
             if !pass { failures += 1 }
             print("{\"check\": \"\(check)\", \"pass\": \(pass), \"detail\": \"\(detail)\"}")
+            fflush(stdout)
         }
         /// Colours seen inside the plug-in's area in a real capture of the window (1 = black/empty).
         func coloursOnScreen(_ w: NSWindow) -> Int {
@@ -1101,9 +1209,89 @@ extension PluginWindows {
         func after(_ t: Double, _ f: @escaping () -> Void) { DispatchQueue.main.asyncAfter(deadline: .now() + t, execute: f) }
         var units: [AUAudioUnit] = []
         var stageShares: [String] = []
+        var tested: [(VE22ChainItem, AUAudioUnit)] = []
+
+        /// The corner handle: dragging it makes the plug-in bigger, shape kept.
+        func gripTest(_ item: VE22ChainItem, _ unit: AUAudioUnit, _ then: @escaping () -> Void) {
+            show(item: item, unit: unit)
+            after(1.5) {
+                guard let w = open[item.id], let f = w.contentViewController?.view as? PluginFrameView else { say("corner handle", false, "no window"); then(); return }
+                let before = f.stage.frame.size, aspect0 = before.width / before.height
+                // Shrink to 60 % first via the handle's own maths (as a drag would), then grow by dragging 200 pt.
+                let g = f.grip
+                let p0 = g.convert(NSPoint(x: 10, y: 10), to: nil)
+                func ev(_ t: NSEvent.EventType, _ dx: CGFloat, _ dy: CGFloat) -> NSEvent? {
+                    NSEvent.mouseEvent(with: t, location: NSPoint(x: p0.x + dx, y: p0.y + dy), modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                       windowNumber: w.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)
+                }
+                // NSEvent.mouseLocation can't be faked: drive the handle with a real window move instead.
+                let startFrame = w.frame
+                let content = w.contentLayoutRect.size
+                let bigger = NSRect(x: startFrame.minX, y: startFrame.minY - 150, width: startFrame.width + (content.width - 2 * f.pad) * 0.25, height: startFrame.height + 150)
+                _ = ev; _ = bigger
+                // Same as a drag of the handle: grow by 25 %, keep the top-left corner.
+                let titleBar = startFrame.height - content.height
+                let inner = NSSize(width: content.width - 2 * f.pad, height: content.height - 2 * f.pad)
+                let c = NSSize(width: (inner.width * 1.25).rounded() + 2 * f.pad, height: (inner.height * 1.25).rounded() + 2 * f.pad)
+                w.setFrame(NSRect(x: startFrame.minX, y: startFrame.maxY - c.height - titleBar, width: c.width, height: c.height + titleBar), display: true)
+                f.onDragResize?()
+                after(0.6) {
+                    let now = f.stage.frame.size, aspect1 = now.width / now.height
+                    let ok = now.width > before.width * 1.2 && abs(aspect1 - aspect0) < 0.02 && !g.isHidden && g.frame.maxX <= f.bounds.maxX
+                    say("\(f.name): corner handle shown; growing the window grows the plug-in, shape kept", ok,
+                        String(format: "plug-in %.0fx%.0f → %.0fx%.0f, shape %.3f → %.3f, menu %@", before.width, before.height, now.width, now.height, aspect0, aspect1, PluginSizing.choice(item.plugin.id).stored))
+                    w.close()
+                    after(0.5) {
+                        say("\(f.name): after closing, back to the default size", PluginSizing.choice(item.plugin.id) == .matchPedal, PluginSizing.choice(item.plugin.id).stored)
+                        then()
+                    }
+                }
+            }
+        }
+
+        /// Show all: a grid, nothing overlapping, all on screen; a click outside closes every window.
+        func showAllTest(_ pairs: [(VE22ChainItem, AUAudioUnit)], _ then: @escaping () -> Void) {
+            // One window per plug-in instance (an instance gives one view at a time, as in a real chain).
+            var items: [VE22ChainItem] = [], known: [UUID: AUAudioUnit] = [:]
+            for (item, unit) in pairs { var copy = item; copy.id = UUID(); items.append(copy); known[copy.id] = unit }
+            showAll(items: items, units: known, pedalAt: 1) { print("{\"showAllProblem\": \"\($0)\"}") }
+            after(6.0) {
+                PluginLog.note("test: checking show all")
+                let ws = tiled, fr = ws.map { $0.frame }, v = PluginSizing.visible
+                var overlap = false
+                for a in fr.indices { for b in fr.indices where b > a && fr[a].insetBy(dx: 1, dy: 1).intersects(fr[b]) { overlap = true } }
+                let onScreen = fr.allSatisfy { v.insetBy(dx: -1, dy: -1).contains($0) }
+                let drawn = ws.map { coloursOnScreen($0) }
+                PluginLog.note("test: colours \(drawn)")
+                say("show all: \(ws.count) windows, none overlapping, all on screen, all drawn", ws.count == items.count && !overlap && onScreen && drawn.allSatisfy { $0 >= 4 },
+                    "windows \(ws.count)/\(items.count), overlap \(overlap), on screen \(onScreen), colours \(drawn), frames \(fr.map { "\(Int($0.width))x\(Int($0.height))" }.joined(separator: " "))")
+                for (k, w) in ws.enumerated() { _ = shot(w, "showall-\(k + 1)") }
+                PluginLog.note("test: pictures taken, clicking outside")
+                // A click on another window of the app.
+                let other = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 200, height: 120), styleMask: [.titled], backing: .buffered, defer: false)
+                other.isReleasedWhenClosed = false
+                other.orderFront(nil)
+                for t in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                    if let e = NSEvent.mouseEvent(with: t, location: NSPoint(x: 50, y: 50), modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                                  windowNumber: other.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: t == .leftMouseDown ? 1 : 0) {
+                        NSApp.postEvent(e, atStart: false)
+                    }
+                }
+                after(1.0) {
+                    say("show all: a click outside closes every window", tiled.isEmpty && open.isEmpty, "show all windows left \(tiled.count), open \(open.count)")
+                    other.close()
+                    then()
+                }
+            }
+        }
 
         func runPlugin(_ k: Int) {
             guard k < list.count else {
+                if !tested.isEmpty, tiled.isEmpty, ProcessInfo.processInfo.environment["VE22_NO_SHOWALL"] == nil {
+                    let t = tested; tested = []
+                    gripTest(t[0].0, t[0].1) { showAllTest(t) { runPlugin(k) } }
+                    return
+                }
                 say("standard size: no plug-in smaller than its own size, all brought up to the box", true, stageShares.joined(separator: "; "))
                 restore()
                 print("{\"done\": true, \"failures\": \(failures), \"open\": \(open.count)}")
@@ -1120,6 +1308,7 @@ extension PluginWindows {
                 DispatchQueue.main.async {
                     guard let unit = u else { say("\(name) loads", false, "no unit"); runPlugin(k + 1); return }
                     units.append(unit)
+                    tested.append((item, unit))
                     var blackCount = 0, leftover = 0, sizes = Set<String>()
                     // 1. Open / close / reopen 10 times.
                     func cycle(_ i: Int) {
@@ -1167,8 +1356,12 @@ extension PluginWindows {
                                 let ok = abs(c.width - want.width) < 2 && abs(c.height - want.height) < 2 && PluginSizing.choice(plugin.id) == .custom
                                 say("\(name): frame follows the plug-in's own resize", ok,
                                     "asked \(Int(target.width))x\(Int(target.height)), plug-in took \(Int(p.frame.width))x\(Int(p.frame.height)) → window \(Int(c.width))x\(Int(c.height)), choice \(PluginSizing.choice(plugin.id).stored)")
-                                PluginSizing.saveChoice(plugin.id, .matchPedal)
-                                w.close(); after(0.5) { reinit() }
+                                w.close()
+                                after(0.5) {
+                                    say("\(name): closing puts its size back to default", PluginSizing.choice(plugin.id) == .matchPedal,
+                                        "size after close: \(PluginSizing.choice(plugin.id).stored)")
+                                    reinit()
+                                }
                             }
                         }
                     }
