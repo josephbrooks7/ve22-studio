@@ -322,7 +322,7 @@ final class Studio: ObservableObject {
     @Published var running = false
     @Published var checks = 0
     @Published var replies = 0
-    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.30"
+    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.31"
     let updateURL = "https://github.com/josephbrooks7/ve22-studio/releases/latest/download/manifest.json"
     @Published var updateStatus = "No release feed configured"
     private var connectionMonitor: AnyCancellable?
@@ -2785,6 +2785,13 @@ final class Studio: ObservableObject {
         PluginWindows.showAll(items: items, units: units, pedalAt: pedalInChain ? pedalAt : nil) { [weak self] in self?.chainStatus = $0 }
     }
 
+    /// Gets every chain plug-in's window ready ahead of time (see `PluginWindows.prepare`), so it opens at its
+    /// final size. Not during Live or a recording: it briefly opens plug-in views in the background.
+    func preparePluginWindows() {
+        guard !Self.silentTests, !live.on, !recording.on else { return }
+        PluginWindows.prepare(chain.map { item in (item, (beforeChain?.slot(for: item.id) ?? afterChain?.slot(for: item.id))?.unit) })
+    }
+
     func openPlugin(_ id: UUID) {
         if let slot = beforeChain?.slot(for: id) ?? afterChain?.slot(for: id) { PluginWindows.show(slot); return }
         guard let item = chain.first(where: { $0.id == id }) else { return }
@@ -2834,6 +2841,7 @@ final class Studio: ObservableObject {
         // (a plug-in measurement run emptied chain.json on Dec 4 while monitoring).
         guard !Self.silentTests else { return }
         try? JSONEncoder().encode(chain).write(to: chainURL, options: .atomic)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.preparePluginWindows() }
     }
     /// Saves the rack's layout (not in test runs, like persistChain).
     func persistLayout(_ cells: [String]) {

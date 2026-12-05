@@ -1026,6 +1026,8 @@ struct ChainRack: View {
         .onAppear {
             m.fixLayout()
             if m.plugins.isEmpty { m.scanPlugins() }
+            // Plug-in windows ready before you open them (once per plug-in; later launches find them done).
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4) { m.preparePluginWindows() }
         }
     }
 

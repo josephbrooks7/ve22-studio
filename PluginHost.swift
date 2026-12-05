@@ -749,7 +749,13 @@ final class PluginZoomHost: NSView {
         if mode != .resize { mode = .resize; fit() }
         resize(start)
         after(0.5) {
-            guard let base = self.picture() else { finish(.resize, "no picture"); return }
+            guard let base = self.picture(), !Self.blank(base) else { finish(.resize, "no picture: kept resizing"); return }
+            if Studio.silentTests {
+                let px = base.px, n = max(1, px.count / 3)
+                var sum = 0, distinct = Set<Int>()
+                for i in stride(from: 0, to: px.count - 2, by: 3 * 97) { sum += Int(px[i]) + Int(px[i + 1]) + Int(px[i + 2]); distinct.insert(Int(px[i]) << 16 | Int(px[i + 1]) << 8 | Int(px[i + 2])) }
+                print("{\"probePicture\": \"\(self.key)\", \"at\": \"\(self.window.map { "\(Int($0.frame.minX)),\(Int($0.frame.minY))" } ?? "-")\", \"meanLevel\": \(sum * 97 / n / 3), \"colours\": \(distinct.count)}")
+            }
             resize(target)
             self.after(0.7) {
                 guard let big = self.picture() else { finish(.resize, "no picture"); return }
@@ -762,25 +768,35 @@ final class PluginZoomHost: NSView {
 
     private func after(_ t: Double, _ f: @escaping () -> Void) { DispatchQueue.main.asyncAfter(deadline: .now() + t, execute: f) }
 
-    /// This view as it shows on screen, one sample per point: (RGB bytes, width, height).
+    /// This view (with the plug-in in it) drawn into a picture, one sample per point: (RGB bytes, width, height).
+    /// Drawn from the views, not captured from the screen, so it works while the window is invisible. A plug-in
+    /// that draws straight to the GPU gives a blank picture: then nothing is decided from it (see `probe`).
     func picture() -> (px: [UInt8], w: Int, h: Int)? {
-        guard let win = window, win.windowNumber > 0,
-              let cg = CGWindowListCreateImage(.null, .optionIncludingWindow, CGWindowID(win.windowNumber), [.boundsIgnoreFraming]) else { return nil }
-        let k = CGFloat(cg.width) / win.frame.width
-        let r = convert(bounds, to: nil)
-        let crop = CGRect(x: r.minX * k, y: (win.frame.height - r.maxY) * k, width: r.width * k, height: r.height * k).integral
-        guard let part = cg.cropping(to: crop) else { return nil }
-        let w = Int(r.width), h = Int(r.height)
-        guard w > 8, h > 8, let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
-                                                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue),
+        let w = Int(bounds.width), h = Int(bounds.height)
+        guard w > 8, h > 8, let rep = bitmapImageRepForCachingDisplay(in: bounds) else { return nil }
+        cacheDisplay(in: bounds, to: rep)
+        guard let cg = rep.cgImage,
+              let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                                  space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue),
               let data = ctx.data else { return nil }
         ctx.interpolationQuality = .medium
-        ctx.draw(part, in: CGRect(x: 0, y: 0, width: w, height: h))
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
         let bytes = data.bindMemory(to: UInt8.self, capacity: w * h * 4)
         var px = [UInt8](repeating: 0, count: w * h * 3)
-        // The context's rows run bottom-up in memory order of drawing; flip to top-down.
         for y in 0..<h { for x in 0..<w { for c in 0..<3 { px[(y * w + x) * 3 + c] = bytes[((h - 1 - y) * w + x) * 4 + c] } } }
         return (px, w, h)
+    }
+
+    /// Whether a picture is all one colour (nothing drawn into it).
+    static func blank(_ p: (px: [UInt8], w: Int, h: Int)) -> Bool {
+        let first = (p.px[0], p.px[1], p.px[2])
+        for i in stride(from: 0, to: p.px.count - 2, by: 3 * 53) {
+            let r: Int = abs(Int(p.px[i]) - Int(first.0))
+            let g: Int = abs(Int(p.px[i + 1]) - Int(first.1))
+            let b: Int = abs(Int(p.px[i + 2]) - Int(first.2))
+            if r + g + b > 12 { return false }
+        }
+        return true
     }
 
     /// Whether `small` appears unchanged inside `big` at the top-left, bottom-left, top-right or middle.
@@ -948,6 +964,10 @@ enum PluginWindows {
 
     static func show(item: VE22ChainItem, unit: AUAudioUnit) {
         if let window = open[item.id] { window.makeKeyAndOrderFront(nil); return }
+        if preparing.contains(item.plugin.id) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { show(item: item, unit: unit) }
+            return
+        }
         unit.requestViewController { controller in
             DispatchQueue.main.async {
                 let window = makeWindow(title: "\(item.plugin.name) — \(item.plugin.vendor)", key: item.plugin.id, controller: controller,
@@ -1009,8 +1029,16 @@ enum PluginWindows {
         applyMode(window, host)
         zoom(window, host, PluginZoom.scale(for: key, native: native))
         window.center()
-        // First time for this plug-in: find how it can be made bigger, once it's on screen.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak window, weak host] in
+        // First time for this plug-in: find how it can be made bigger, once it's on screen. The window stays
+        // invisible (alpha 0) meanwhile, so you only ever see it at its final size, not resizing (Dec 5).
+        let checking = PluginZoom.savedMode(key) == nil
+            && PluginZoom.scale(for: key, native: native) * native.height > native.height * 1.1
+        if checking {
+            // Invisible while checking: the pictures come from the views themselves, not the screen.
+            window.alphaValue = 0
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak window] in window?.alphaValue = 1 }   // never stuck hidden
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + (checking ? 0.25 : 0.4)) { [weak window, weak host] in
             guard let h = host, let w = window, w.isVisible else { return }
             let s = PluginZoom.scale(for: key, native: h.native)
             w.contentAspectRatio = NSSize(width: 0, height: 0)
@@ -1018,7 +1046,8 @@ enum PluginWindows {
                     target: NSSize(width: (h.native.width * s).rounded(), height: (h.native.height * s).rounded())) { _ in
                 applyMode(w, h)
                 // Part of a Show all layout: lay that out again rather than taking its own size.
-                if tiled.contains(where: { $0 === w }) { tile(tiled.filter { $0.isVisible }) } else { zoom(w, h, s) }
+                if tiled.contains(where: { $0 === w }) { tile(tiled.filter { $0.isVisible }) } else { zoom(w, h, s); w.center() }
+                DispatchQueue.main.async { w.alphaValue = 1 }
             }
         }
         return window
@@ -1045,6 +1074,74 @@ enum PluginWindows {
             return
         }
         w.setContentSize(NSSize(width: (h.native.width * s).rounded(), height: (h.native.height * s).rounded()))
+    }
+
+    // MARK: Ready ahead of time
+
+    /// Plug-in ids being checked in the background right now, and what's waiting.
+    private static var preparing: Set<String> = []
+    private static var prepareQueue: [(VE22ChainItem, AUAudioUnit?)] = []
+
+    /// Works out ahead of time how each plug-in can be made bigger (redraws bigger, or shown at its own size in
+    /// the surround) and saves it, so opening a plug-in goes straight to its final size with no checking or
+    /// resizing on screen (Dec 5). One at a time, in an invisible window; plug-ins already known, open, or
+    /// needing no enlarging are skipped. Uses the running unit where there is one, else loads one to look at.
+    static func prepare(_ items: [(VE22ChainItem, AUAudioUnit?)]) {
+        for (item, unit) in items where PluginZoom.savedMode(item.plugin.id) == nil && !preparing.contains(item.plugin.id)
+            && !prepareQueue.contains(where: { $0.0.plugin.id == item.plugin.id }) {
+            prepareQueue.append((item, unit))
+        }
+        if preparing.isEmpty { prepareNext() }
+    }
+
+    private static func prepareNext() {
+        guard !prepareQueue.isEmpty else { return }
+        let (item, known) = prepareQueue.removeFirst()
+        let key = item.plugin.id
+        // Opened meanwhile, or found out already: nothing to do.
+        guard open[item.id] == nil, PluginZoom.savedMode(key) == nil else { prepareNext(); return }
+        preparing.insert(key)
+        func finished() { preparing.remove(key); DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { prepareNext() } }
+        let use: (AUAudioUnit) -> Void = { unit in
+            unit.requestViewController { c in
+                DispatchQueue.main.async {
+                    guard let c = c, open[item.id] == nil else { finished(); return }
+                    check(controller: c, key: key, finished)
+                }
+            }
+        }
+        if let u = known { use(u) } else {
+            PluginEditors.unit(for: item) { unit, _ in
+                if let unit = unit { use(unit) } else { finished() }
+            }
+        }
+    }
+
+    /// The first-open check, done in an invisible, click-through window that's never shown.
+    static func check(controller c: NSViewController, key: String, _ done: @escaping () -> Void) {
+        let native = PluginZoom.nativeSize(c)
+        let s = PluginZoom.scale(for: key, native: native)
+        guard native.height > 0, s * native.height > native.height * 1.1 else { done(); return }   // opens at about its own size anyway
+        let host = PluginZoomHost(plugin: c.view, native: native, key: key)
+        let holder = NSViewController()
+        holder.addChild(c)
+        holder.view = host
+        let win = NSWindow(contentRect: NSRect(origin: .zero, size: native), styleMask: [.borderless], backing: .buffered, defer: false)
+        win.isReleasedWhenClosed = false
+        win.alphaValue = 0
+        win.ignoresMouseEvents = true
+        win.contentViewController = holder
+        win.orderBack(nil)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+            host.probe(resize: { win.setContentSize($0) },
+                       target: NSSize(width: (native.width * s).rounded(), height: (native.height * s).rounded())) { _ in
+                win.orderOut(nil)
+                win.contentViewController = nil
+                c.view.removeFromSuperview()
+                c.removeFromParent()
+                done()
+            }
+        }
     }
 
     // MARK: Show all
@@ -1075,13 +1172,10 @@ enum PluginWindows {
             windows.append(w)
         }
         tiled = windows
-        // On screen first, at the plug-in's own size, then laid out: FabFilter stays blank if its window is
-        // resized before it was ever shown.
-        for w in windows.reversed() { w.makeKeyAndOrderFront(nil) }
+        // Laid out before they appear, so they open in place at their final size.
+        tile(windows)
+        for w in windows.reversed() { w.orderFront(nil) }
         windows.first?.makeKey()
-        if ProcessInfo.processInfo.environment["VE22_NOTILE"] == nil {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { tile(windows.filter { $0.isVisible }) }
-        }
         return windows
     }
 
@@ -1214,8 +1308,16 @@ enum PluginWindows {
                         modes[key] = nil
                         UserDefaults.standard.set(modes, forKey: PluginZoom.modeKey)
                         if let m = ProcessInfo.processInfo.environment["VE22_PLUGWIN_MODE"].flatMap(PluginZoomHost.Mode.init) { PluginZoom.saveMode(key, m) }
+                        // As the app does: checked ahead of time in the background, then opened.
+                        let ahead = Date()
+                        let checkFirst: (@escaping () -> Void) -> Void = { go in if let c = controller { check(controller: c, key: key, go) } else { go() } }
+                        checkFirst {
+                        let checkedIn = Date().timeIntervalSince(ahead)
                         let w = makeWindow(title: name, key: key, controller: controller, generic: { Text(name) })
                         w.makeKeyAndOrderFront(nil)
+                        let openedAt = w.contentLayoutRect.size, openedAlpha = w.alphaValue
+                        print(String(format: "{\"ready\": \"%@\", \"checkedAheadSeconds\": %.1f, \"savedMode\": \"%@\", \"openedAt\": \"%.0fx%.0f\", \"openedVisible\": %@}",
+                                     name, checkedIn, PluginZoom.savedMode(key)?.rawValue ?? "none (no enlarging needed)", openedAt.width, openedAt.height, openedAlpha == 1 ? "true" : "false"))
                         // Wait with a timer, not a nested run loop: the window's own check runs on the main queue.
                         DispatchQueue.main.asyncAfter(deadline: .now() + 3.5) {
                         let host = w.contentView as? PluginZoomHost
@@ -1224,9 +1326,12 @@ enum PluginWindows {
                         print(String(format: "{\"plugin\": \"%@\", \"view\": %@, \"native\": \"%.0fx%.0f\", \"mode\": \"%@\", \"window\": \"%.0fx%.0f\", \"pluginView\": \"%.0fx%.0f\", \"stillChecking\": %.0f, \"snapshot\": \"%@\"}",
                                      name, controller == nil ? "false" : "true", host?.native.width ?? 0, host?.native.height ?? 0, host?.mode.rawValue ?? "-",
                                      w.contentLayoutRect.width, w.contentLayoutRect.height, host?.plugin.frame.width ?? 0, host?.plugin.frame.height ?? 0, gap, shot))
+                        print(String(format: "{\"sameSizeLater\": \"%@\", \"was\": \"%.0fx%.0f\", \"now\": \"%.0fx%.0f\", \"unchanged\": %@}", name, openedAt.width, openedAt.height,
+                                     w.contentLayoutRect.width, w.contentLayoutRect.height, openedAt == w.contentLayoutRect.size ? "true" : "false"))
                         controllers.append((name, controller))
                         w.close()
                         next(k + 1)
+                        }
                         }
                     }
                 }
