@@ -59,18 +59,67 @@ final class DAWSend: ObservableObject {
     /// Devices made for passing audio between apps.
     static func isVirtual(_ d: AudioDevice) -> Bool {
         let n = d.name.lowercased()
-        return ["audio bridge", "blackhole", "loopback", "soundflower", "virtual", "vb-cable", "existential"].contains { n.contains($0) }
+        return ["ve-22 studio", "audio bridge", "blackhole", "loopback", "soundflower", "virtual", "vb-cable", "existential"].contains { n.contains($0) }
     }
 
     func refreshDevices() {
         let outs = AudioDevices.all().filter { $0.outputChannels > 0 }
         // Two-channel virtual devices first ("Pro Tools Audio Bridge 2-A", "BlackHole 2ch"): a clean stereo
         // input in Logic Pro, instead of 16 or 64 inputs to pick from.
-        let virtual = outs.filter(Self.isVirtual).sorted { a, b in (a.outputChannels == 2 ? 0 : 1, a.name) < (b.outputChannels == 2 ? 0 : 1, b.name) }
+        // Our own "VE-22 Studio" device first: the DAW then shows where the audio comes from.
+        func rank(_ d: AudioDevice) -> Int { d.name == Self.ownName ? 0 : d.outputChannels == 2 ? 1 : 2 }
+        let virtual = outs.filter(Self.isVirtual).sorted { a, b in (rank(a), a.name) < (rank(b), b.name) }
         devices = virtual + outs.filter { !Self.isVirtual($0) }
     }
 
     var device: AudioDevice? { devices.first { $0.uid == deviceUID } }
+
+    // MARK: The "VE-22 Studio" audio device
+
+    static let ownName = "VE-22 Studio"
+    static let installedDriver = URL(fileURLWithPath: "/Library/Audio/Plug-Ins/HAL/VE22StudioAudio.driver")
+    static var bundledDriver: URL? { Bundle.main.url(forResource: "VE22StudioAudio", withExtension: "driver") }
+    @Published private(set) var installing = false
+    @Published private(set) var installMessage = ""
+    var ownDeviceInstalled: Bool { FileManager.default.fileExists(atPath: Self.installedDriver.path) }
+    var ownDevice: AudioDevice? { devices.first { $0.name == Self.ownName } }
+
+    /// Puts the "VE-22 Studio" device in /Library/Audio/Plug-Ins/HAL (macOS asks for your password) and restarts
+    /// the Mac's audio service so it appears. Audio stops for a few seconds while that happens.
+    func installOwnDevice(remove: Bool = false) {
+        guard !installing else { return }
+        guard remove || Self.bundledDriver != nil else { status = "This copy of the app doesn't include the audio device."; return }
+        let dest = Self.installedDriver.path
+        var steps = "rm -rf '\(dest)'"
+        if !remove, let src = Self.bundledDriver?.path {
+            steps += " && mkdir -p /Library/Audio/Plug-Ins/HAL && ditto '\(src)' '\(dest)' && chown -R root:wheel '\(dest)'"
+        }
+        steps += " && (launchctl kickstart -k system/com.apple.audio.coreaudiod || killall coreaudiod)"
+        let script = "do shell script \"\(steps)\" with administrator privileges"
+        installing = true
+        installMessage = remove ? "Removing the VE-22 Studio audio device…" : "Installing the VE-22 Studio audio device…"
+        DispatchQueue.global(qos: .userInitiated).async {
+            var error: NSDictionary?
+            NSAppleScript(source: script)?.executeAndReturnError(&error)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+                self.installing = false
+                if let e = error {
+                    self.installMessage = (e[NSAppleScript.errorNumber] as? Int) == -128 ? "Cancelled." : "Couldn't \(remove ? "remove" : "install") it: \(e[NSAppleScript.errorMessage] as? String ?? "unknown error")"
+                    return
+                }
+                self.refreshDevices()
+                if !remove, let d = self.ownDevice {
+                    self.deviceUID = d.uid
+                    self.installMessage = "Installed: pick “VE-22 Studio” as the input in your DAW."
+                } else if !remove {
+                    self.installMessage = "Installed. If it isn't listed yet, restart the Mac."
+                } else {
+                    self.installMessage = "Removed."
+                }
+                PluginLog.note("audio device: \(self.installMessage)")
+            }
+        }
+    }
 
     // MARK: Audio thread (called from TakeRecorder's taps)
 
@@ -179,6 +228,22 @@ struct DAWSendPanel: View {
                 }
                 Button(action: { send.refreshDevices() }) { Image(systemName: "arrow.clockwise") }
                     .buttonStyle(.plain).foregroundColor(Face.ink).help("Look for audio devices again")
+            }
+            if !send.ownDeviceInstalled || send.ownDevice == nil {
+                Button(action: { send.installOwnDevice() }) {
+                    Label(send.installing ? "Installing…" : "Install the “VE-22 Studio” audio device", systemImage: "arrow.down.circle")
+                        .font(.system(size: 11, weight: .semibold)).foregroundColor(.white)
+                        .padding(.horizontal, 10).frame(height: 26)
+                        .background(RoundedRectangle(cornerRadius: 6).fill(Color.accentColor.opacity(0.8)))
+                }
+                .buttonStyle(.plain).disabled(send.installing || m.live.on)
+                .help("Adds an audio device named “VE-22 Studio”, so your DAW shows the audio as coming from this app. macOS asks for your password; audio stops for a few seconds. Built on BlackHole (open source, GPL-3.0).")
+            } else {
+                Button("Remove the VE-22 Studio audio device") { send.installOwnDevice(remove: true) }
+                    .buttonStyle(.plain).font(.system(size: 10)).foregroundColor(Face.dim).disabled(send.installing || m.live.on)
+            }
+            if !send.installMessage.isEmpty {
+                Text(send.installMessage).font(.system(size: 10, weight: .semibold)).foregroundColor(Face.ink).fixedSize(horizontal: false, vertical: true)
             }
             Text(send.on ? send.status : "Logic Pro: Settings ▸ Audio ▸ Devices: Input Device = this device, Output Device = your headphones or interface. On the vocal track pick input 1 (or 1–2 for stereo) and leave input monitoring off: you listen through VE-22 Studio.")
                 .font(.system(size: 10)).foregroundColor(Face.dim).fixedSize(horizontal: false, vertical: true)
