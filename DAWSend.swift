@@ -91,10 +91,13 @@ final class DAWSend: ObservableObject {
     private func apply() {
         generation += 1
         let gen = generation
-        // The audio thread stops using the old ring first; it's let go a moment later.
+        // The audio thread stops feeding the old ring first. Its player keeps going a moment, playing silence
+        // once its ring runs dry: a virtual device repeats the last audio it was given after its player stops,
+        // so stopping straight away left a looping scrap of sound in the DAW.
         tap.pointee = 0
-        playback?.stop()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+        let old = playback
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+            old?.stop()
             guard let self = self, gen == self.generation else { return }
             self.playback = nil
             self.ring = nil
