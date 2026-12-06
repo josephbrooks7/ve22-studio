@@ -248,6 +248,14 @@ Results are also uploaded to Supabase project `ihtmurlzfwlwzxrmwtqt`, table
   own size, size steps, shape, version learnt with, open times, problems); a plug-in update (component version) makes
   them be learnt again. Moved once from the old UserDefaults keys (VE22PluginMode2…). Test runs use their own file
   (`overrideURL`, which also drops anything loaded) and never save yours; "Remember sizes" changes in memory only in tests.
+- Size check (0.21.38): `python3 scripts/size-check.py [--all] [--only NAME] [--skip-waves] [--list]` — one launch per
+  plug-in (`--sizecheck-one ID`, list with `--sizecheck-list`), app must be closed. Loads a separate copy, shows it
+  top left (click-through, floating) so GPU-drawn ones can be pictured from the window, and saves how it resizes:
+  own size steps / sharp / magnify / own size only (`fixed`). Silent test run, but `PluginSizeCheck.saves` lets
+  profiles and artwork be written. Results also in `plugin-size-check.json`.
+- Magnify fallback (`PluginWindows.tryMagnify`): a plug-in that keeps its own size is pictured at 100 %, magnified
+  1.3×, and kept in magnify mode when the bigger picture shrunk back matches (mean difference < 18). Used by the
+  size check (in `decide`, window on screen) and when Waves refuses to redraw bigger in an open window.
 - Settings ▸ "Graphics & plug-in windows": graphics mode (meter rate; Live performance / Automatic while Live skips
   artwork and window checks), remember sizes, artwork cache (trimmed past 60 MB, dropped from memory under pressure),
   forget all window settings, a report.

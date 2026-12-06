@@ -397,10 +397,27 @@ final class PluginFrameView: NSView {
                 self.setMode(.sharp)
                 self.onSizeLearnt?(true)
             } else {
-                PluginLog.note("\(self.name) keeps its own size (\(Int(got.width))x\(Int(got.height))): resize it with its own size menu")
-                PluginProfiles.set(self.key, "fixed", "1")
-                self.layoutStage()
-                self.onSizeLearnt?(false)
+                PluginLog.note("\(self.name) keeps its own size (\(Int(got.width))x\(Int(got.height))): trying to magnify it instead")
+                // The window is on screen, so it can be pictured: can it be magnified instead?
+                let wanted = self.bounds.size
+                guard let w = self.window else {
+                    PluginProfiles.set(self.key, "fixed", "1"); self.layoutStage(); self.onSizeLearnt?(false); return
+                }
+                PluginWindows.tryMagnify(self, window: w) { ok, why in
+                    if ok {
+                        PluginLog.note("\(self.name) magnifies (\(why)): resized that way from now on")
+                        PluginSizing.saveMode(self.key, .magnify)
+                        PluginProfiles.set(self.key, "fixed", nil)
+                        self.setMode(.magnify)
+                        w.setContentSize(wanted)
+                        self.onSizeLearnt?(true)
+                    } else {
+                        PluginLog.note("\(self.name) can't be magnified either (\(why)): resize it with its own size menu")
+                        PluginProfiles.set(self.key, "fixed", "1")
+                        self.setMode(.native)
+                        self.onSizeLearnt?(false)
+                    }
+                }
             }
         }
     }
@@ -558,6 +575,31 @@ final class PluginFrameView: NSView {
             if d > 12 { return false }
         }
         return true
+    }
+
+    /// A picture as RGB, drawn at `w` × `h` (so pictures at different sizes can be compared).
+    static func rgb(_ cg: CGImage, w: Int, h: Int) -> (px: [UInt8], w: Int, h: Int)? {
+        guard w > 8, h > 8,
+              let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                                  space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue),
+              let data = ctx.data else { return nil }
+        ctx.interpolationQuality = .medium
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+        let bytes = data.bindMemory(to: UInt8.self, capacity: w * h * 4)
+        var px = [UInt8](repeating: 0, count: w * h * 3)
+        for y in 0..<h { for x in 0..<w { for c in 0..<3 { px[(y * w + x) * 3 + c] = bytes[((h - 1 - y) * w + x) * 4 + c] } } }
+        return (px, w, h)
+    }
+
+    /// Average difference per colour channel (0–255) between two pictures of the same size, sampled.
+    static func meanDiff(_ a: (px: [UInt8], w: Int, h: Int), _ b: (px: [UInt8], w: Int, h: Int)) -> Double {
+        guard a.w == b.w, a.h == b.h, !a.px.isEmpty else { return 255 }
+        var diff = 0, n = 0
+        for i in stride(from: 0, to: a.px.count - 2, by: 3 * 7) {
+            diff += abs(Int(a.px[i]) - Int(b.px[i])) + abs(Int(a.px[i + 1]) - Int(b.px[i + 1])) + abs(Int(a.px[i + 2]) - Int(b.px[i + 2]))
+            n += 3
+        }
+        return n > 0 ? Double(diff) / Double(n) : 255
     }
 
     /// Whether `small` appears unchanged inside `big` at a corner or the middle (the plug-in didn't grow).
@@ -1045,14 +1087,22 @@ enum PluginWindows {
                     let want = f.stage.bounds.size, got = f.plugin?.frame.size ?? .zero
                     return abs(got.width - want.width) <= 2 && abs(got.height - want.height) <= 2
                 }
+                // Keeps its own size: on screen (the size check), see whether the window can magnify it instead.
+                func keepsOwn() {
+                    guard w.isVisible, w.alphaValue > 0.5 else { finish(.native, "GPU-drawn, keeps its own size"); return }
+                    tryMagnify(f, window: w) { ok, why in
+                        if ok { finish(.magnify, "GPU-drawn, keeps its own size, magnifies (\(why))") }
+                        else { finish(.native, "GPU-drawn, keeps its own size, can't be magnified (\(why))") }
+                    }
+                }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
                     if kept() { finish(.sharp, "GPU-drawn, takes the size it's given"); return }
-                    guard s < 1 else { finish(.native, "GPU-drawn, keeps its own size"); return }
+                    guard s < 1 else { keepsOwn(); return }
                     // Refused smaller: maybe only its minimum size. Try bigger.
                     w.setContentSize(PluginSizing.content(n, 1.3))
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
                         if kept() { finish(.sharp, "GPU-drawn, takes bigger sizes (has a minimum)") }
-                        else { finish(.native, "GPU-drawn, keeps its own size") }
+                        else { keepsOwn() }
                     }
                 }
                 return
@@ -1071,6 +1121,37 @@ enum PluginWindows {
                     if !PluginFrameView.contains(mag, base) { finish(.magnify, "can't redraw bigger, magnifies") }
                     else { finish(.native, "can't grow") }
                 }
+            }
+        }
+    }
+
+    /// Can a plug-in that keeps its own size be magnified (the window draws it bigger)? Only with its window on
+    /// screen (GPU-drawn plug-ins are pictured from the window itself): a picture at its own size, then magnified
+    /// 1.3×; it works when the bigger picture, shrunk back, matches the first one (and isn't it sitting unchanged
+    /// in a corner). Leaves the frame in magnify mode either way; the caller sets the mode it decides.
+    static func tryMagnify(_ f: PluginFrameView, window w: NSWindow, _ done: @escaping (Bool, String) -> Void) {
+        guard w.isVisible, w.alphaValue > 0.5 else { done(false, "window not on screen"); return }
+        let n = f.native
+        f.trySharp = false
+        f.setMode(.native)
+        w.setContentSize(PluginSizing.content(n, 1))
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            guard let cg0 = PluginArt.picture(of: f.stage),
+                  let base = PluginFrameView.rgb(cg0, w: Int(f.stage.frame.width), h: Int(f.stage.frame.height)),
+                  !PluginFrameView.blank(base) else { done(false, "no picture at its own size"); return }
+            f.setMode(.magnify)
+            w.setContentSize(PluginSizing.content(n, 1.3))
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                guard abs(f.scale - 1.3) < 0.06 else { done(false, "the window didn't take the bigger size"); return }
+                guard let cg1 = PluginArt.picture(of: f.stage),
+                      let big = PluginFrameView.rgb(cg1, w: Int(f.stage.frame.width), h: Int(f.stage.frame.height)),
+                      !PluginFrameView.blank(big) else { done(false, "magnified picture blank"); return }
+                if PluginFrameView.contains(big, base) { done(false, "it stayed small inside the bigger window"); return }
+                guard let shrunk = PluginFrameView.rgb(cg1, w: base.w, h: base.h) else { done(false, "no picture"); return }
+                let d = PluginFrameView.meanDiff(shrunk, base)
+                PluginLog.note("magnify check: \(f.name) difference \(String(format: "%.1f", d)) (under 18 = same picture, bigger)")
+                if d < 18 { done(true, String(format: "difference %.1f", d)) }
+                else { done(false, String(format: "magnified picture doesn't match (difference %.1f)", d)) }
             }
         }
     }
@@ -1609,5 +1690,142 @@ extension PluginWindows {
             }
         }
         runPlugin(0)
+    }
+}
+
+// MARK: - Size check (every installed plug-in, one launch each: scripts/size-check.py)
+
+/// `--sizecheck-list` prints every effect plug-in with what's known about resizing it; `--sizecheck-one ID` loads a
+/// separate copy of one plug-in (never one that's playing), opens it in a window on screen (GPU-drawn plug-ins can
+/// only be pictured there), works out how it can be resized — its own size steps, redrawing at any size (sharp),
+/// or the window magnifying it — saves that to its profile (so its window can be resized from then on), prints one
+/// JSON line and quits. One plug-in per launch: macOS can't unload plug-in code.
+enum PluginSizeCheck {
+    /// The size check is a silent test run (no sound, rack untouched) that still saves what it learns: the
+    /// plug-in's profile and its artwork.
+    static let saves = CommandLine.arguments.contains("--sizecheck-one")
+
+    static func effects() -> [VE22Plugin] {
+        var seen = Set<String>()
+        let list = AUScanner.scan().filter { seen.insert($0.id).inserted }
+        let saved = (try? Data(contentsOf: Studio.shared.folder.appendingPathComponent("plugins.json")))
+            .flatMap { try? JSONDecoder().decode([VE22Plugin].self, from: $0) } ?? []
+        let known = Dictionary(saved.map { ($0.id, $0.protection) }, uniquingKeysWith: { a, _ in a })
+        return list.map { p in var q = p; if q.protection == nil { q.protection = known[p.id] ?? nil }; return q }
+            .sorted { ($0.vendor.lowercased(), $0.name.lowercased()) < ($1.vendor.lowercased(), $1.name.lowercased()) }
+    }
+
+    /// Plug-ins left out: license or hardware not here (each would show a dialog). Mono/stereo versions are kept.
+    static func skip(_ p: VE22Plugin) -> String? {
+        guard let r = PluginLicenses.skipReason(p), r != PluginLicenses.channelReason(p) else { return nil }
+        return r
+    }
+
+    static func state(_ id: String) -> String {
+        if PluginProfiles.value(id, "fixed") == "1" { return "own size only" }
+        switch PluginSizing.savedMode(id) {
+        case .sharp?: return "redraws at any size"
+        case .magnify?: return "magnified by the window"
+        case .native?: return PluginSizing.savedBase(id) != nil ? "own size steps" : "not checked"
+        case nil: return "not checked"
+        }
+    }
+
+    static func emit(_ fields: [String: Any]) {
+        if let d = try? JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys]), let t = String(data: d, encoding: .utf8) { print(t) }
+        fflush(stdout)
+    }
+
+    static func list() {
+        let all = effects()
+        PluginLicenses.noteLibrary(all)
+        emit(["sizecheckList": all.map { p -> [String: Any] in
+            ["id": p.id, "name": p.name, "vendor": p.vendor, "state": state(p.id), "skip": skip(p) ?? "",
+             "own": PluginSizing.savedNative(p.id).map { "\(Int($0.width))x\(Int($0.height))" } ?? ""]
+        }])
+        exit(0)
+    }
+
+    static func one(_ id: String) {
+        let all = effects()
+        PluginLicenses.noteLibrary(all)
+        guard let p = all.first(where: { $0.id == id }), let d = AUScanner.description(p) else {
+            emit(["sizecheck": id, "result": "error", "why": "not installed"]); exit(0)
+        }
+        if let r = skip(p) { emit(["sizecheck": id, "name": p.name, "vendor": p.vendor, "result": "skipped", "why": r]); exit(0) }
+        let before = state(id)
+        func report(_ result: String, _ why: String, _ native: NSSize? = nil) {
+            var f: [String: Any] = ["sizecheck": id, "name": p.name, "vendor": p.vendor, "before": before, "after": state(id), "result": result, "why": why]
+            if let n = native { f["own"] = "\(Int(n.width))x\(Int(n.height))" }
+            // Resizing switched on where it was off before.
+            f["added"] = result == "resizable" && before == "own size only"
+            emit(f)
+            // Let the profile file be written (saves are coalesced for half a second) before quitting.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { exit(0) }
+        }
+        AUAudioUnit.instantiate(with: d, options: []) { unit, error in
+            DispatchQueue.main.async {
+                guard let unit = unit else { report("error", "couldn't load: \(error?.localizedDescription ?? "unknown")"); return }
+                try? unit.allocateRenderResources()
+                PluginProfiles.identify(id, name: p.name, vendor: p.vendor, version: Int(unit.componentVersion))
+                // Learnt again from scratch (its size choice and shape are kept).
+                for k in ["mode", "native", "base", "fixed"] { PluginProfiles.set(id, k, nil) }
+                unit.requestViewController { c in
+                    DispatchQueue.main.async {
+                        guard let c = c else { report("no window", "no window of its own (its settings are shown as a list; nothing to resize)"); return }
+                        let n0 = PluginSizing.nativeSize(c)
+                        let f = PluginFrameView(key: id, name: p.name, mode: .native, native: n0.width >= 50 ? n0 : NSSize(width: 800, height: 500))
+                        let holder = NSViewController()
+                        holder.view = f
+                        holder.addChild(c)
+                        // On screen (top-left), click-through, above other windows, for a few seconds.
+                        let v = PluginSizing.visible
+                        let win = NSWindow(contentRect: NSRect(x: v.minX + 20, y: v.maxY - 20 - PluginSizing.content(f.native, 1).height,
+                                                               width: PluginSizing.content(f.native, 1).width, height: PluginSizing.content(f.native, 1).height),
+                                           styleMask: [.borderless], backing: .buffered, defer: false)
+                        win.isReleasedWhenClosed = false
+                        win.ignoresMouseEvents = true
+                        win.level = .floating
+                        win.contentViewController = holder
+                        f.install(c)
+                        // The app's own window stays out of the way.
+                        for other in NSApp.windows where other !== win { other.orderOut(nil) }
+                        win.orderFrontRegardless()
+                        func done(_ result: String, _ why: String) {
+                            PluginArt.shared.capture(f.stage, id: id)
+                            let own = f.native
+                            win.orderOut(nil)
+                            f.uninstall()
+                            win.contentViewController = nil
+                            if unit.renderResourcesAllocated { unit.deallocateRenderResources() }
+                            report(result, why, own)
+                        }
+                        // Its own size steps (Audio Unit view configurations): it redraws sharply at each.
+                        let offered = PluginSizing.percents.map { pc in
+                            AUAudioUnitViewConfiguration(width: (f.native.width * CGFloat(pc) / 100).rounded(), height: (f.native.height * CGFloat(pc) / 100).rounded(), hostHasController: false)
+                        }
+                        let ok = unit.supportedViewConfigurations(offered)
+                        if !ok.isEmpty {
+                            PluginSizing.saveBase(id, f.native)
+                            PluginSizing.saveMode(id, .native)
+                            let steps = ok.map { "\(PluginSizing.percents[$0]) %" }.joined(separator: ", ")
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { done("resizable", "its own size steps: \(steps)") }
+                            return
+                        }
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                            PluginWindows.decide(f, window: win) { m in
+                                switch m {
+                                case .sharp: done("resizable", "redraws at any size")
+                                case .magnify: done("resizable", "the window magnifies it (drawn bigger, clicks still line up)")
+                                case .native:
+                                    PluginProfiles.set(id, "fixed", "1")
+                                    done("own size only", "keeps its own size and can't be magnified: use its own size menu")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

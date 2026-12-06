@@ -107,6 +107,21 @@ enum PluginProfiles {
         return updated
     }
 
+    /// Names a plug-in's profile without counting an open (the size check). A plug-in updated since its window
+    /// facts were learnt has them dropped, as when its window opens.
+    static func identify(_ plugin: String, name: String, vendor: String, version: Int) {
+        var p = all[plugin] ?? PluginProfile()
+        p.name = name; p.vendor = vendor
+        if let v = p.version, v != version, !p.values.isEmpty {
+            p.values = [:]
+            p.problems = []
+            PluginArt.shared.forget(plugin)
+        }
+        p.version = version
+        cache?[plugin] = p
+        save()
+    }
+
     static func timing(_ plugin: String, ms: Int) {
         guard var p = all[plugin] else { return }
         if p.firstOpenMs == nil { p.firstOpenMs = ms }
@@ -143,7 +158,7 @@ enum PluginProfiles {
     /// Written at most twice a second, off the main thread.
     private static func save() {
         // A test run writes only its own file, never yours.
-        guard !saveQueued, overrideURL != nil || !Studio.silentTests else { return }
+        guard !saveQueued, overrideURL != nil || !Studio.silentTests || PluginSizeCheck.saves else { return }
         saveQueued = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
             saveQueued = false

@@ -91,7 +91,7 @@ final class PluginArt: ObservableObject {
 
     /// Keeps a picture of the plug-in's view as it looks now. Once per plug-in per launch.
     func capture(_ view: NSView, id: String) {
-        guard !Studio.silentTests, GraphicsMode.allowsBackgroundGraphics, !taken.contains(id), view.window != nil,
+        guard !Studio.silentTests || PluginSizeCheck.saves, GraphicsMode.allowsBackgroundGraphics, !taken.contains(id), view.window != nil,
               view.bounds.width > 40, view.bounds.height > 40, let cg = Self.picture(of: view) else { return }
         taken.insert(id)
         let small = Self.shrink(cg, maxSide: 520)
