@@ -541,71 +541,95 @@ final class Pedalboard: NSObject, ObservableObject, NSWindowDelegate {
             guard cell != Studio.pedalCell else { return row ? z.width : z.height }
             return row ? z.width + 2 * edge : z.height + 2 * edge
         }
-        func length(_ t: CGFloat) -> CGFloat { seq.reduce(0) { $0 + span($1.cell, t) } + gap * CGFloat(max(0, seq.count - 1)) }
+        func length(_ line: [Cell], _ t: CGFloat) -> CGFloat { line.reduce(0) { $0 + span($1.cell, t) } + gap * CGFloat(max(0, line.count - 1)) }
         let room = row ? box.width : box.height
-        // Across: the plug-in plus its casing and footswitch strip.
-        let across = row ? box.height - 2 * edge - foot : box.width - 2 * edge - foot
-        var lo: CGFloat = 40, hi: CGFloat = max(41, across)
-        if length(hi) <= room { lo = hi } else {
-            for _ in 0..<26 { let mid = (lo + hi) / 2; if length(mid) <= room { lo = mid } else { hi = mid } }
+        let crossRoom = row ? box.height : box.width
+        // Like a pedalboard with tiers: the pedals go in as many lines (rows in a Row, columns in a Rack) as makes
+        // them biggest, in chain order, each line centred. One common size `t` for all.
+        func lines(_ n: Int) -> [[Cell]] {
+            let per = Int((Double(seq.count) / Double(n)).rounded(.up))
+            return stride(from: 0, to: seq.count, by: max(1, per)).map { Array(seq[$0..<min(seq.count, $0 + per)]) }
         }
-        let t = lo.rounded(.down)
-        var cursor = (row ? box.minX : box.minY) + max(0, (room - length(t)) / 2)
-        var markers: [NSRect] = [], pedals: [BoardArea.Pedal] = []
-        placed = []
-        // The pedals' common footprint across the board, centred.
+        func best(_ ls: [[Cell]]) -> CGFloat {
+            let n = CGFloat(ls.count)
+            var lo: CGFloat = 30, hi: CGFloat = max(31, (crossRoom - gap * (n - 1)) / n - 2 * edge - foot)
+            func fits(_ t: CGFloat) -> Bool { ls.allSatisfy { length($0, t) <= room } }
+            if fits(hi) { return hi }
+            for _ in 0..<26 { let mid = (lo + hi) / 2; if fits(mid) { lo = mid } else { hi = mid } }
+            return lo
+        }
+        var chosen = lines(1), t = best(chosen)
+        if seq.count > 1 {
+            for n in 2...seq.count {
+                let ls = lines(n), tn = best(ls)
+                if tn > t * 1.04 { chosen = ls; t = tn }
+            }
+        }
+        t = t.rounded(.down)
         let block = t + 2 * edge + foot
-        let start = row ? box.midY - block / 2 : box.midX - block / 2
-        for s in seq {
-            let z = size(s.cell, t)
-            if s.cell == Studio.pedalCell || UUID(uuidString: s.cell).flatMap({ entries[$0] }) == nil {
-                let r = (row ? NSRect(x: cursor, y: start, width: z.width, height: block)
-                             : NSRect(x: start, y: cursor, width: block, height: z.height)).integral
-                cursor += (row ? z.width : z.height) + gap
-                placed.append((s.cell, r))
-                markers.append(r)
-                continue
-            }
-            guard let id = UUID(uuidString: s.cell), let e = entries[id] else { continue }
-            let casing: NSRect, plugin: NSRect, footRect: NSRect
-            if row {
-                casing = NSRect(x: cursor, y: start, width: z.width + 2 * edge, height: block)
-                plugin = NSRect(x: casing.minX + edge + (t - z.height == 0 ? 0 : 0), y: casing.minY + edge + (t - z.height) / 2, width: z.width, height: z.height)
-                footRect = NSRect(x: casing.minX, y: casing.maxY - foot, width: casing.width, height: foot)
-            } else {
-                casing = NSRect(x: start, y: cursor, width: block, height: z.height + 2 * edge)
-                plugin = NSRect(x: casing.minX + foot + edge + (t - z.width) / 2, y: casing.minY + edge, width: z.width, height: z.height)
-                footRect = NSRect(x: casing.minX, y: casing.minY, width: foot, height: casing.height)
-            }
-            cursor += (row ? casing.width : casing.height) + gap
-            let r = plugin.integral
-            placed.append((s.cell, casing.integral))
-            let item = m.chain.first { $0.id == id }
-            // Top to bottom in the strip: light, name, footswitch (none overlapping).
-            let sw: CGFloat = 32
-            let light = NSRect(x: footRect.midX - 4, y: footRect.minY + 6, width: 8, height: 8)
-            let label = NSRect(x: footRect.minX + 6, y: light.maxY + 3, width: footRect.width - 12, height: 14)
-            let footswitch = NSRect(x: footRect.midX - sw / 2, y: label.maxY + 6, width: sw, height: sw)
-            pedals.append(BoardArea.Pedal(id: id, name: item?.plugin.name ?? "", on: !(item?.bypassed ?? false),
-                                          hue: Self.hue(item?.plugin.vendor ?? ""), casing: casing.integral,
-                                          footswitch: footswitch.integral, light: light, label: label))
-            // Own-size plug-ins that aren't GPU-enlarged (Waves is): magnified to their place by the window.
-            if let f = e.frame {
-                f.boardOverride = (f.mode == .native && !f.gpuMagnify && abs(r.height - f.native.height) > 1) ? .magnify : nil
-            }
-            let frame = w.convertToScreen(area.convert(r, to: nil))
-            if abs(e.window.frame.minX - frame.minX) > 0.5 || abs(e.window.frame.minY - frame.minY) > 0.5
-                || abs(e.window.frame.width - frame.width) > 0.5 || abs(e.window.frame.height - frame.height) > 0.5 {
-                e.window.setFrame(frame, display: true)
-            }
+        let total = CGFloat(chosen.count) * block + gap * CGFloat(chosen.count - 1)
+        var crossCursor = (row ? box.minY : box.minX) + max(0, (crossRoom - total) / 2)
+        var markers: [NSRect] = [], pedals: [BoardArea.Pedal] = [], rails: [NSRect] = []
+        placed = []
+        for line in chosen {
+          let start = crossCursor
+          crossCursor += block + gap
+          rails += row ? [NSRect(x: box.minX - 10, y: start + block * 0.22, width: box.width + 20, height: 10),
+                          NSRect(x: box.minX - 10, y: start + block * 0.72, width: box.width + 20, height: 10)]
+                       : [NSRect(x: start + block * 0.25, y: box.minY - 10, width: 10, height: box.height + 20),
+                          NSRect(x: start + block * 0.75, y: box.minY - 10, width: 10, height: box.height + 20)]
+          var cursor = (row ? box.minX : box.minY) + max(0, (room - length(line, t)) / 2)
+          for s in line {
+              let z = size(s.cell, t)
+              if s.cell == Studio.pedalCell || UUID(uuidString: s.cell).flatMap({ entries[$0] }) == nil {
+                  let r = (row ? NSRect(x: cursor, y: start, width: z.width, height: block)
+                               : NSRect(x: start, y: cursor, width: block, height: z.height)).integral
+                  cursor += (row ? z.width : z.height) + gap
+                  placed.append((s.cell, r))
+                  markers.append(r)
+                  continue
+              }
+              guard let id = UUID(uuidString: s.cell), let e = entries[id] else { continue }
+              let casing: NSRect, plugin: NSRect, footRect: NSRect
+              if row {
+                  casing = NSRect(x: cursor, y: start, width: z.width + 2 * edge, height: block)
+                  plugin = NSRect(x: casing.minX + edge, y: casing.minY + edge + (t - z.height) / 2, width: z.width, height: z.height)
+                  footRect = NSRect(x: casing.minX, y: casing.maxY - foot, width: casing.width, height: foot)
+              } else {
+                  casing = NSRect(x: start, y: cursor, width: block, height: z.height + 2 * edge)
+                  plugin = NSRect(x: casing.minX + foot + edge + (t - z.width) / 2, y: casing.minY + edge, width: z.width, height: z.height)
+                  footRect = NSRect(x: casing.minX, y: casing.minY, width: foot, height: casing.height)
+              }
+              cursor += (row ? casing.width : casing.height) + gap
+              let r = plugin.integral
+              placed.append((s.cell, casing.integral))
+              let item = m.chain.first { $0.id == id }
+              // Top to bottom in the strip: light, name, footswitch (none overlapping).
+              let sw: CGFloat = 32
+              let light = NSRect(x: footRect.midX - 4, y: footRect.minY + 6, width: 8, height: 8)
+              let label = NSRect(x: footRect.minX + 6, y: light.maxY + 3, width: footRect.width - 12, height: 14)
+              let footswitch = NSRect(x: footRect.midX - sw / 2, y: label.maxY + 6, width: sw, height: sw)
+              pedals.append(BoardArea.Pedal(id: id, name: item?.plugin.name ?? "", on: !(item?.bypassed ?? false),
+                                            hue: Self.hue(item?.plugin.vendor ?? ""), casing: casing.integral,
+                                            footswitch: footswitch.integral, light: light, label: label))
+              // Own-size plug-ins that aren't GPU-enlarged (Waves is): magnified to their place by the window.
+              if let f = e.frame {
+                  // Below its own size every plug-in is magnified down as a whole picture (sharp ones like Pro-Q
+                  // refuse to redraw under their minimum and were cut off); GPU-enlarged ones (Waves) scale themselves.
+                  let smaller = r.height < f.native.height - 1
+                  f.boardOverride = f.gpuMagnify ? nil
+                      : (f.mode == .native && abs(r.height - f.native.height) > 1) || (f.mode == .sharp && smaller) ? .magnify : nil
+              }
+              let frame = w.convertToScreen(area.convert(r, to: nil))
+              if abs(e.window.frame.minX - frame.minX) > 0.5 || abs(e.window.frame.minY - frame.minY) > 0.5
+                  || abs(e.window.frame.width - frame.width) > 0.5 || abs(e.window.frame.height - frame.height) > 0.5 {
+                  e.window.setFrame(frame, display: true)
+              }
+          }
         }
         area.markers = markers
         area.pedals = pedals
-        // Rails under the pedals.
-        area.rails = row ? [NSRect(x: box.minX - 10, y: start + block * 0.22, width: box.width + 20, height: 12),
-                            NSRect(x: box.minX - 10, y: start + block * 0.72, width: box.width + 20, height: 12)]
-                         : [NSRect(x: start + block * 0.25, y: box.minY - 10, width: 12, height: box.height + 20),
-                            NSRect(x: start + block * 0.75, y: box.minY - 10, width: 12, height: box.height + 20)]
+        area.rails = rails
     }
 
     /// The maker's colour for a pedal's casing (same for every plug-in from one maker).
