@@ -342,6 +342,7 @@ final class PluginFrameView: NSView {
         /// on the Pedalboard, Dec 5). Such a bounced event is dropped.
         private var forwarding = false
         private var area: NSTrackingArea?
+        private var zoomRetries = 0
 
         func setZoom(_ z: CGFloat, plugin: NSView?) {
             target = plugin
@@ -353,7 +354,15 @@ final class PluginFrameView: NSView {
         /// The scale goes on this layer's sublayers; the translation puts the plug-in's top-left corner at ours.
         func applyZoom() {
             guard let l = layer else { return }
-            guard zoom != 1, let p = target, let pl = p.layer else { l.sublayerTransform = CATransform3DIdentity; return }
+            guard zoom != 1, let p = target else { l.sublayerTransform = CATransform3DIdentity; return }
+            // A GPU-drawn plug-in (Waves) gets its layer only once it's in a window and drawing: until then the
+            // zoom couldn't be applied, so it first showed at its own size with empty space round it (Dec 5).
+            guard let pl = p.layer, pl.frame.width > 1 else {
+                l.sublayerTransform = CATransform3DIdentity
+                if zoomRetries < 30 { zoomRetries += 1; DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in self?.applyZoom() } }
+                return
+            }
+            zoomRetries = 0
             // Applied about our anchor point A: a point p of a sublayer lands at A + zoom·(p − A) + t. Choose t so the
             // plug-in's corner (r.origin) lands on ours (b.origin); its size then fills us exactly.
             let r = pl.frame, b = l.bounds
@@ -545,6 +554,7 @@ final class PluginFrameView: NSView {
         }
         layoutStage()
         PluginLog.note("view received: \(name) \(Int(native.width))x\(Int(native.height)) (\(mode.rawValue))")
+        if gpuMagnify { checkGPUView(v, attempt: 0) }
         // A view that came back 0 × 0: lay it out once more on the next turn instead of showing an empty frame.
         if n.width < 50 || n.height < 50 {
             DispatchQueue.main.async { [weak self] in
@@ -682,6 +692,27 @@ final class PluginFrameView: NSView {
     }
 
     func hideMessage() { message?.removeFromSuperview(); message = nil }
+
+    /// Called when a GPU-drawn plug-in shows only black (asks for a fresh view, once).
+    var onBlack: (() -> Void)?
+    /// A GPU-drawn plug-in (Waves) once it has had time to draw: the size is applied again (as a resize did by
+    /// hand), and if its area is all black, a fresh view is asked for (reopening Doubler4 showed black, Dec 5).
+    private func checkGPUView(_ v: NSView, attempt: Int) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + (attempt == 0 ? 0.6 : 0.9)) { [weak self, weak v] in
+            guard let self = self, let v = v, self.plugin === v, let w = self.window, w.isVisible, w.windowNumber > 0 else { return }
+            self.layoutStage()
+            self.stage.applyZoom()
+            let onScreen = w.convertToScreen(self.stage.convert(self.stage.bounds, to: nil))
+            let top = NSScreen.screens.first?.frame.maxY ?? 0
+            let r = CGRect(x: onScreen.minX, y: top - onScreen.maxY, width: onScreen.width, height: onScreen.height)
+            guard let cg = CGWindowListCreateImage(r, .optionIncludingWindow, CGWindowID(w.windowNumber), [.boundsIgnoreFraming]) else { return }
+            if PluginArt.blank(cg) {
+                if attempt < 2 { self.checkGPUView(v, attempt: attempt + 1); return }
+                PluginLog.note("black after opening, asking for a fresh view: \(self.name)")
+                self.onBlack?()
+            }
+        }
+    }
     @objc private func retryPressed() { onRetry?() }
 
     // MARK: Drawing (behind the plug-in only)
@@ -1007,6 +1038,13 @@ enum PluginWindows {
             menu?.update()
         }
         frame.onRetry = { reload(id) }
+        // Black once is reloaded by itself; black again after that shows Retry rather than looping.
+        var reloadedForBlack = false
+        frame.onBlack = { [weak frame] in
+            if reloadedForBlack { frame?.showMessage("The plug-in's window didn't draw. Close it and open it again, or press Retry.", retry: true); return }
+            reloadedForBlack = true
+            reload(id)
+        }
         frame.onSizeLearnt = { [weak window, weak frame] redraws in
             guard let w = window, let f = frame else { return }
             limits(w, f)
