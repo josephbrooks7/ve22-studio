@@ -103,11 +103,14 @@ final class DAWSend: ObservableObject {
         let old = playback
         silence?.pointee = 1
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-            old?.stop()
+            // A newer change handles the old player.
             guard let self = self, gen == self.generation else { return }
+            // Off: the player keeps running, playing silence. Some virtual devices (Pro Tools Audio Bridge 2-A)
+            // repeat the last audio they were given once nothing plays to them, even after silence.
+            guard self.on else { self.status = "Off"; return }
+            old?.stop()
             self.playback = nil
             self.ring = nil
-            guard self.on else { self.status = "Off"; return }
             self.refreshDevices()
             guard let dev = self.device else { self.status = "Pick the virtual device your DAW records from."; return }
             let rate = self.mode == .rec ? self.rates.wet : self.rates.dry
