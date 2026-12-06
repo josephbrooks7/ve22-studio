@@ -31,6 +31,8 @@ final class DAWSend: ObservableObject {
     private let tap = UnsafeMutablePointer<Int32>.allocate(capacity: 1)
     private var ring: AudioRing?
     private var playback: AudioPlayback?
+    /// The playing send's silence switch (1 = play silence), read by its audio callback.
+    private var silence: UnsafeMutablePointer<Int32>?
     private var rates = (dry: 0.0, wet: 0.0)
     private var generation = 0
 
@@ -96,6 +98,7 @@ final class DAWSend: ObservableObject {
         // so stopping straight away left a looping scrap of sound in the DAW.
         tap.pointee = 0
         let old = playback
+        silence?.pointee = 1
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
             old?.stop()
             guard let self = self, gen == self.generation else { return }
@@ -110,7 +113,12 @@ final class DAWSend: ObservableObject {
                 let out = try AudioPlayback(device: dev)
                 let ring = AudioRing(inputRate: rate, outputRate: out.sampleRate, targetFrames: 256)
                 out.pair = max(0, min(self.pair, max(0, dev.outputChannels / 2 - 1)))
-                out.source = { l, r, n, _ in ring.read(left: l, right: r, frames: n) }
+                let quiet = UnsafeMutablePointer<Int32>.allocate(capacity: 1)
+                quiet.initialize(to: 0)
+                out.source = { l, r, n, _ in
+                    if quiet.pointee != 0 { for i in 0..<n { l[i] = 0; r[i] = 0 } } else { ring.read(left: l, right: r, frames: n) }
+                }
+                self.silence = quiet
                 try out.start()
                 self.ring = ring
                 self.playback = out
