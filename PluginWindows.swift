@@ -182,7 +182,6 @@ enum PluginSizing {
         guard n.width > 0, n.height > 0 else { return 1 }
         let v = visible
         if mode == .native {
-            if PluginProfiles.value(plugin, "fixed") == "1" { return 1 }
             // Its own size, unless a size was picked (menu or dragging the window): then it's magnified to it.
             switch choice {
             case .percent(let p): return min(CGFloat(p) / 100, (v.width - 2 * pad - 16) / n.width, (v.height - 2 * pad - 40) / n.height)
@@ -244,6 +243,8 @@ final class PluginFrameView: NSView {
     /// made bigger, the plug-in is asked to redraw at that size instead. Taken: it's resized that way from then on.
     /// Refused: the window keeps the plug-in's own size (its own size menu resizes it).
     var trySharp = false
+    /// It refused (learnt once, kept in its profile): magnified on the GPU when it's made bigger or smaller.
+    var gpuMagnify: Bool { PluginProfiles.value(key, "fixed") == "1" }
     private var probing = false
     var onSizeLearnt: ((Bool) -> Void)?
     private var message: NSStackView?
@@ -256,7 +257,104 @@ final class PluginFrameView: NSView {
     /// The mode in effect (the board may override it).
     var shownMode: PluginSizing.Mode { boardOverride ?? mode }
 
-    final class StageView: NSView { override var isFlipped: Bool { true } }
+    /// Holds the plug-in's view. For plug-ins that draw straight on the graphics card and won't take a size
+    /// (Waves), it can magnify on the GPU: Core Animation scales the finished picture (`zoom`), and every mouse event
+    /// is sent on to the plug-in at the point it would have had at its own size, so its controls stay where they look.
+    final class StageView: NSView {
+        override var isFlipped: Bool { true }
+        /// 1 = off. Otherwise the plug-in (at its own size, top-left) is drawn `zoom` times bigger.
+        private(set) var zoom: CGFloat = 1
+        weak var target: NSView?
+        private var tracking: NSView?
+        private var area: NSTrackingArea?
+
+        func setZoom(_ z: CGFloat, plugin: NSView?) {
+            target = plugin
+            zoom = abs(z - 1) < 0.005 ? 1 : z
+            if zoom != 1 { wantsLayer = true }
+            applyZoom()
+        }
+
+        /// The scale goes on this layer's sublayers; the translation puts the plug-in's top-left corner at ours.
+        func applyZoom() {
+            guard let l = layer else { return }
+            guard zoom != 1, let p = target, let pl = p.layer else { l.sublayerTransform = CATransform3DIdentity; return }
+            // Applied about our anchor point A: a point p of a sublayer lands at A + zoom·(p − A) + t. Choose t so the
+            // plug-in's corner (r.origin) lands on ours (b.origin); its size then fills us exactly.
+            let r = pl.frame, b = l.bounds
+            let ax = b.minX + l.anchorPoint.x * b.width, ay = b.minY + l.anchorPoint.y * b.height
+            let tx = b.minX - ax - zoom * (r.minX - ax), ty = b.minY - ay - zoom * (r.minY - ay)
+            l.sublayerTransform = CATransform3DConcat(CATransform3DMakeScale(zoom, zoom, 1), CATransform3DMakeTranslation(tx, ty, 0))
+        }
+
+        override func layout() { super.layout(); if zoom != 1 { applyZoom() } }
+
+        // Mouse: while zoomed, events come here and go on to the plug-in at its own coordinates.
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            guard zoom != 1, target != nil, !isHidden else { return super.hitTest(point) }
+            return frame.contains(point) ? self : nil
+        }
+
+        override func updateTrackingAreas() {
+            super.updateTrackingAreas()
+            if let a = area { removeTrackingArea(a) }
+            let a = NSTrackingArea(rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self, userInfo: nil)
+            addTrackingArea(a)
+            area = a
+        }
+
+        /// Where a point of ours is in the plug-in's own (unzoomed) coordinates, as a window point.
+        func pluginWindowPoint(_ e: NSEvent) -> NSPoint {
+            let local = convert(e.locationInWindow, from: nil)
+            return convert(NSPoint(x: local.x / zoom, y: local.y / zoom), to: nil)
+        }
+
+        /// The same event at another window point (movement and pressure kept).
+        private func moved(_ e: NSEvent, to winPt: NSPoint) -> NSEvent? {
+            if let w = window, let cg = e.cgEvent?.copy() {
+                let sp = w.convertPoint(toScreen: winPt)
+                let top = NSScreen.screens.first?.frame.maxY ?? 0
+                cg.location = CGPoint(x: sp.x, y: top - sp.y)
+                if let n = NSEvent(cgEvent: cg), n.window === w || n.windowNumber == w.windowNumber,
+                   abs(n.locationInWindow.x - winPt.x) < 1, abs(n.locationInWindow.y - winPt.y) < 1 { return n }
+            }
+            switch e.type {
+            case .leftMouseDown, .leftMouseUp, .leftMouseDragged, .rightMouseDown, .rightMouseUp, .rightMouseDragged,
+                 .otherMouseDown, .otherMouseUp, .otherMouseDragged, .mouseMoved:
+                return NSEvent.mouseEvent(with: e.type, location: winPt, modifierFlags: e.modifierFlags, timestamp: e.timestamp,
+                                          windowNumber: e.windowNumber, context: nil, eventNumber: e.eventNumber,
+                                          clickCount: e.clickCount, pressure: e.pressure)
+            default: return nil
+            }
+        }
+
+        private func forward(_ e: NSEvent, begin: Bool, end: Bool = false, _ send: (NSView, NSEvent) -> Void) {
+            guard let p = target else { return }
+            let winPt = pluginWindowPoint(e)
+            let t: NSView
+            if begin || tracking == nil {
+                let inStage = convert(winPt, from: nil)
+                t = p.hitTest(inStage) ?? p
+                if begin { tracking = t }
+            } else { t = tracking ?? p }
+            if let ev = moved(e, to: winPt) { send(t, ev) }
+            if end { tracking = nil }
+        }
+
+        override func mouseDown(with e: NSEvent) { guard zoom != 1 else { return super.mouseDown(with: e) }; forward(e, begin: true) { $0.mouseDown(with: $1) } }
+        override func mouseDragged(with e: NSEvent) { guard zoom != 1 else { return super.mouseDragged(with: e) }; forward(e, begin: false) { $0.mouseDragged(with: $1) } }
+        override func mouseUp(with e: NSEvent) { guard zoom != 1 else { return super.mouseUp(with: e) }; forward(e, begin: false, end: true) { $0.mouseUp(with: $1) } }
+        override func rightMouseDown(with e: NSEvent) { guard zoom != 1 else { return super.rightMouseDown(with: e) }; forward(e, begin: true) { $0.rightMouseDown(with: $1) } }
+        override func rightMouseDragged(with e: NSEvent) { guard zoom != 1 else { return super.rightMouseDragged(with: e) }; forward(e, begin: false) { $0.rightMouseDragged(with: $1) } }
+        override func rightMouseUp(with e: NSEvent) { guard zoom != 1 else { return super.rightMouseUp(with: e) }; forward(e, begin: false, end: true) { $0.rightMouseUp(with: $1) } }
+        override func otherMouseDown(with e: NSEvent) { guard zoom != 1 else { return super.otherMouseDown(with: e) }; forward(e, begin: true) { $0.otherMouseDown(with: $1) } }
+        override func otherMouseDragged(with e: NSEvent) { guard zoom != 1 else { return super.otherMouseDragged(with: e) }; forward(e, begin: false) { $0.otherMouseDragged(with: $1) } }
+        override func otherMouseUp(with e: NSEvent) { guard zoom != 1 else { return super.otherMouseUp(with: e) }; forward(e, begin: false, end: true) { $0.otherMouseUp(with: $1) } }
+        override func scrollWheel(with e: NSEvent) { guard zoom != 1 else { return super.scrollWheel(with: e) }; forward(e, begin: false, end: true) { $0.scrollWheel(with: $1) } }
+        override func mouseMoved(with e: NSEvent) { guard zoom != 1 else { return super.mouseMoved(with: e) }; forward(e, begin: false, end: true) { $0.mouseMoved(with: $1) } }
+        override func mouseEntered(with e: NSEvent) { if zoom == 1 { super.mouseEntered(with: e) } }
+        override func mouseExited(with e: NSEvent) { if zoom == 1 { super.mouseExited(with: e) } }
+    }
 
     /// The handle in the bottom-right corner: drag it to make the plug-in bigger or smaller (shape kept). The size
     /// lasts until the window closes. Hidden on the Pedalboard (the board sizes its plug-ins).
@@ -397,7 +495,7 @@ final class PluginFrameView: NSView {
                 self.setMode(.sharp)
                 self.onSizeLearnt?(true)
             } else {
-                PluginLog.note("\(self.name) keeps its own size (\(Int(got.width))x\(Int(got.height))): resize it with its own size menu")
+                PluginLog.note("\(self.name) keeps its own size (\(Int(got.width))x\(Int(got.height))): magnified on the GPU from now on")
                 PluginProfiles.set(self.key, "fixed", "1")
                 self.layoutStage()
                 self.onSizeLearnt?(false)
@@ -432,14 +530,18 @@ final class PluginFrameView: NSView {
         if stage.frame != r { stage.frame = r }
         // Native at a size other than its own: magnified (its own size is the only one it draws). Not while
         // the plug-in is being asked to redraw at the new size.
-        let magnified = !probing && (mode == .magnify || (mode == .native && abs(s - 1) > 0.01))
+        // Plug-ins that refused a size (Waves, drawn on the graphics card): magnified on the GPU instead, since
+        // scaling their view's coordinates doesn't reach their picture.
+        let gpuZoom = !probing && mode == .native && gpuMagnify && abs(s - 1) > 0.01
+        let magnified = !probing && !gpuZoom && (mode == .magnify || (mode == .native && abs(s - 1) > 0.01))
         let bounds = magnified ? native : size
         if stage.bounds.size != bounds { stage.setBoundsSize(bounds) }
         let pluginSize = mode == .sharp || probing ? size : native
         if let p = plugin, p.frame != NSRect(origin: .zero, size: pluginSize) { p.frame = NSRect(origin: .zero, size: pluginSize) }
+        stage.setZoom(gpuZoom ? size.width / native.width : 1, plugin: plugin)
         message?.frame = self.bounds
         grip.frame = NSRect(x: self.bounds.maxX - 22, y: self.bounds.maxY - 22, width: 20, height: 20)
-        grip.isHidden = onBoard || (mode == .native && PluginProfiles.value(key, "fixed") == "1")
+        grip.isHidden = onBoard
     }
 
     /// The plug-in resized itself (its own size menu): follow it.
@@ -806,15 +908,8 @@ enum PluginWindows {
         frame.onRetry = { reload(id) }
         frame.onSizeLearnt = { [weak window, weak frame] redraws in
             guard let w = window, let f = frame else { return }
-            if redraws {
-                limits(w, f)
-                w.subtitle = ""
-            } else {
-                PluginSizing.saveChoice(key, nil)
-                limits(w, f)
-                resize(w, f)
-                w.subtitle = "Resize it with its own size menu"
-            }
+            limits(w, f)
+            if !redraws { resize(w, f) }
             menu?.update()
         }
         frame.onDragResize = { [weak frame] in
@@ -926,13 +1021,6 @@ enum PluginWindows {
         let pad = PluginSizing.pad
         do {
             w.contentMaxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
-            // A plug-in that keeps its own size and can't be magnified (drawn on the graphics card): no empty space.
-            if f.mode == .native && PluginProfiles.value(f.key, "fixed") == "1" {
-                let c = PluginSizing.content(f.native, 1)
-                w.contentMinSize = c; w.contentMaxSize = c
-                f.grip.isHidden = true
-                return
-            }
             let lo = PluginSizing.magnifyRange.lowerBound
             w.contentMinSize = NSSize(width: max(160, f.native.width * lo) + 2 * pad, height: max(100, f.native.height * lo) + 2 * pad)
             // Shape locked: the window keeps the plug-in's shape; unlocked: any shape (setting increments clears it).
@@ -1333,6 +1421,70 @@ extension PluginWindows {
         var stageShares: [String] = []
         var tested: [(VE22ChainItem, AUAudioUnit)] = []
 
+        /// GPU magnify (for Waves, which won't take a size): a stand-in plug-in, drawn on its own layer, magnified 2×;
+        /// its picture must fill the frame and clicks and drags must land where they look.
+        final class Recorder: NSView {
+            var downs: [NSPoint] = [], drags = 0, ups = 0
+            override var isFlipped: Bool { true }
+            override var wantsUpdateLayer: Bool { true }
+            override func updateLayer() { layer?.backgroundColor = NSColor.systemRed.cgColor }
+            override func mouseDown(with e: NSEvent) { downs.append(convert(e.locationInWindow, from: nil)) }
+            override func mouseDragged(with e: NSEvent) { drags += 1 }
+            override func mouseUp(with e: NSEvent) { ups += 1 }
+        }
+        func gpuZoomTest(_ then: @escaping () -> Void) {
+            let key = "test-gpu-zoom"
+            PluginProfiles.set(key, "fixed", "1")
+            let rec = Recorder(frame: NSRect(x: 0, y: 0, width: 300, height: 150))
+            rec.wantsLayer = true
+            let blue = NSView(frame: NSRect(x: 10, y: 10, width: 20, height: 20)); blue.wantsLayer = true
+            blue.layer?.backgroundColor = NSColor.systemBlue.cgColor
+            rec.addSubview(blue)
+            let c = NSViewController(); c.view = rec; c.preferredContentSize = rec.frame.size
+            let f = PluginFrameView(key: key, name: "GPU stand-in", mode: .native, native: rec.frame.size)
+            let w = NSWindow(contentRect: NSRect(x: 200, y: 200, width: 600 + 2 * f.pad, height: 300 + 2 * f.pad), styleMask: [.titled], backing: .buffered, defer: false)
+            w.isReleasedWhenClosed = false
+            let holder = NSViewController(); holder.view = f; w.contentViewController = holder
+            holder.addChild(c)
+            f.install(c)
+            w.setContentSize(NSSize(width: 600 + 2 * f.pad, height: 300 + 2 * f.pad))
+            w.orderFront(nil)
+            after(1.0) {
+                // Picture: the blue square (10…30 in the plug-in) should be at 20…60 in the frame; red elsewhere.
+                func colour(_ stagePt: NSPoint) -> (Int, Int, Int) {
+                    guard let cg = CGWindowListCreateImage(.null, .optionIncludingWindow, CGWindowID(w.windowNumber), [.boundsIgnoreFraming]),
+                          let data = cg.dataProvider?.data, let b = CFDataGetBytePtr(data) else { return (0, 0, 0) }
+                    let k = CGFloat(cg.width) / w.frame.width
+                    let wp = f.stage.convert(stagePt, to: nil)
+                    let x = Int(wp.x * k), y = Int((w.frame.height - wp.y) * k)
+                    guard x >= 0, y >= 0, x < cg.width, y < cg.height else { return (0, 0, 0) }
+                    let i = y * cg.bytesPerRow + x * 4
+                    return (Int(b[i + 2]), Int(b[i + 1]), Int(b[i]))   // BGRA
+                }
+                let st = f.stage.frame.size
+                let inBlue = colour(NSPoint(x: 40, y: 40)), corner = colour(NSPoint(x: st.width - 6, y: st.height - 6)), mid = colour(NSPoint(x: st.width / 2, y: st.height / 2))
+                let isBlue = inBlue.2 > 150 && inBlue.0 < 120, isRed = { (c: (Int, Int, Int)) in c.0 > 150 && c.2 < 120 }
+                say("GPU magnify: the picture is scaled to fill the frame (2×)", isBlue && isRed(corner) && isRed(mid),
+                    "stage \(Int(st.width))x\(Int(st.height)), zoom \(f.stage.zoom), blue square at 40,40 \(inBlue), corner \(corner), middle \(mid)")
+                _ = shot(w, "gpu-zoom")
+                // Clicks: stage point (200, 100) should reach the plug-in at (100, 50); a drag and a release follow it.
+                let wp = f.stage.convert(NSPoint(x: 200, y: 100), to: nil)
+                for (t, pr) in [(NSEvent.EventType.leftMouseDown, 1.0), (.leftMouseDragged, 1.0), (.leftMouseUp, 0.0)] {
+                    if let e = NSEvent.mouseEvent(with: t, location: wp, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                                  windowNumber: w.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: Float(pr)) {
+                        w.sendEvent(e)
+                    }
+                }
+                let got = rec.downs.first ?? NSPoint(x: -1, y: -1)
+                say("GPU magnify: clicks and drags reach the plug-in where they look", abs(got.x - 100) < 1.5 && abs(got.y - 50) < 1.5 && rec.drags == 1 && rec.ups == 1,
+                    "clicked frame point 200,100 → plug-in got \(Int(got.x)),\(Int(got.y)) (expected 100,50), drags \(rec.drags), releases \(rec.ups)")
+                f.uninstall()
+                w.close()
+                PluginProfiles.reset(key)
+                then()
+            }
+        }
+
         /// Profiles, 50–300 %, unlocked shape, remembered sizes.
         func profileTest(_ pairs: [(VE22ChainItem, AUAudioUnit)], _ then: @escaping () -> Void) {
             // 1. Every tested plug-in has a profile with its version and how long its window took to open.
@@ -1487,7 +1639,7 @@ extension PluginWindows {
             guard k < list.count else {
                 if !tested.isEmpty, tiled.isEmpty, ProcessInfo.processInfo.environment["VE22_NO_SHOWALL"] == nil {
                     let t = tested; tested = []
-                    profileTest(t) { gripTest(t[0].0, t[0].1) { showAllTest(t) { runPlugin(k) } } }
+                    gpuZoomTest { profileTest(t) { gripTest(t[0].0, t[0].1) { showAllTest(t) { runPlugin(k) } } } }
                     return
                 }
                 say("standard size: no plug-in smaller than its own size, all brought up to the box", true, stageShares.joined(separator: "; "))
