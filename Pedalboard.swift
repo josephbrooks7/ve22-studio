@@ -292,6 +292,9 @@ final class BoardArea: NSView {
         NSGradient(starting: NSColor(white: 0.45, alpha: 1), ending: NSColor(white: 0.9, alpha: 1))?.draw(in: NSBezierPath(ovalIn: f.insetBy(dx: f.width * 0.16, dy: f.height * 0.16)), angle: -70)
     }
 
+    // A footswitch works on the first click, even when the board isn't the active window.
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
     override func mouseDown(with e: NSEvent) {
         let pt = convert(e.locationInWindow, from: nil)
         if let p = pedals.first(where: { $0.footswitch.insetBy(dx: -6, dy: -6).contains(pt) || $0.light.insetBy(dx: -4, dy: -4).contains(pt) }) {
@@ -513,7 +516,7 @@ final class Pedalboard: NSObject, ObservableObject, NSWindowDelegate {
         // Each plug-in sits in a pedal casing: a margin round it and a footswitch strip (below in a Row, at the
         // left in a Rack). Every plug-in scales (Waves too, enlarged or shrunk on the GPU) so they all fit at once.
         let pad: CGFloat = 26, gap: CGFloat = 18, mark: CGFloat = row ? 40 : 30
-        let edge: CGFloat = 12, foot: CGFloat = row ? 62 : 74
+        let edge: CGFloat = 12, foot: CGFloat = row ? 76 : 80
         let box = area.bounds.insetBy(dx: pad, dy: pad)
         let seq = Self.sequence(m).filter { c in
             if c.cell == Studio.pedalCell { return true }
@@ -578,13 +581,11 @@ final class Pedalboard: NSObject, ObservableObject, NSWindowDelegate {
             let r = plugin.integral
             placed.append((s.cell, casing.integral))
             let item = m.chain.first { $0.id == id }
-            let sw: CGFloat = min(34, foot * 0.55)
-            let footswitch = row ? NSRect(x: footRect.midX - sw / 2, y: footRect.maxY - sw - 10, width: sw, height: sw)
-                                 : NSRect(x: footRect.midX - sw / 2, y: footRect.maxY - sw - 14, width: sw, height: sw)
-            let light = row ? NSRect(x: footRect.midX - 4, y: footRect.minY + 6, width: 8, height: 8)
-                            : NSRect(x: footRect.midX - 4, y: footRect.minY + 14, width: 8, height: 8)
-            let label = row ? NSRect(x: footRect.minX + 8, y: light.maxY + 2, width: footRect.width - 16, height: 14)
-                            : NSRect(x: footRect.minX + 4, y: light.maxY + 6, width: footRect.width - 8, height: max(14, footswitch.minY - light.maxY - 10))
+            // Top to bottom in the strip: light, name, footswitch (none overlapping).
+            let sw: CGFloat = 32
+            let light = NSRect(x: footRect.midX - 4, y: footRect.minY + 6, width: 8, height: 8)
+            let label = NSRect(x: footRect.minX + 6, y: light.maxY + 3, width: footRect.width - 12, height: 14)
+            let footswitch = NSRect(x: footRect.midX - sw / 2, y: label.maxY + 6, width: sw, height: sw)
             pedals.append(BoardArea.Pedal(id: id, name: item?.plugin.name ?? "", on: !(item?.bypassed ?? false),
                                           hue: Self.hue(item?.plugin.vendor ?? ""), casing: casing.integral,
                                           footswitch: footswitch.integral, light: light, label: label))
@@ -886,10 +887,13 @@ extension Pedalboard {
                 guard let e = board.entries[p.id] else { return false }
                 let r = board.area.convert(w.convertFromScreen(e.window.frame), from: nil)
                 return p.casing.insetBy(dx: -1, dy: -1).contains(r) && p.casing.contains(p.footswitch) && !r.intersects(p.footswitch)
+                    && !p.label.intersects(p.footswitch) && !p.label.intersects(p.light)
             }
             say("each plug-in sits in a pedal casing with a footswitch", wrapped, "pedals \(pedals.count)")
             // Picture of the board.
-            if let cg = CGWindowListCreateImage(.null, [.optionIncludingWindow], CGWindowID(w.windowNumber), [.boundsIgnoreFraming]) {
+            let top = NSScreen.screens.first?.frame.maxY ?? 0
+            let cgRect = CGRect(x: w.frame.minX, y: top - w.frame.maxY, width: w.frame.width, height: w.frame.height)
+            if let cg = CGWindowListCreateImage(cgRect, [.optionOnScreenOnly], kCGNullWindowID, [.bestResolution]) {
                 let url = FileManager.default.temporaryDirectory.appendingPathComponent("ve22-board.png")
                 if let d = NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:]) { try? d.write(to: url) }
                 print("{\"boardPicture\": \"\(url.path)\"}")
