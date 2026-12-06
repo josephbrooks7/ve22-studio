@@ -191,7 +191,7 @@ import UniformTypeIdentifiers
                     print("{\"\(name)\": \"\(url.path)\"" + (frames.isEmpty ? "" : ", " + frames) + "}")
                     ScrollSteps.frames = [:]
                 }
-                draw(OutputSection(m: m), CGSize(width: 330, height: 360), "output")
+                draw(OutputSection(m: m), CGSize(width: 330, height: 1100), "output")
                 draw(GraphicsSettingsView(m: m).padding(20).background(Color(NSColor.windowBackgroundColor)), CGSize(width: 760, height: 640), "graphics")
                 // The right column with Live and Record on (display only: no audio, no device settings).
                 m.live.on = true
@@ -201,7 +201,7 @@ import UniformTypeIdentifiers
                 draw(OutputSection(m: m), CGSize(width: 330, height: 760), "output-live")
                 m.recording = RecordingUI(); m.recording.lastFiles = [URL(fileURLWithPath: "/x/2026-12-04 21.30.00 Dry.wav")]
                 m.recording.message = "Saved 2026-12-04 21.30.00 Dry.wav and 2026-12-04 21.30.00 Processed.wav in Documents ▸ VE22 Studio ▸ Recordings."
-                draw(OutputSection(m: m), CGSize(width: 330, height: 760), "output-saved")
+                draw(OutputSection(m: m), CGSize(width: 330, height: 1300), "output-saved")
                 m.live = LiveUI(); m.recording = RecordingUI()
                 draw(PluginWindow(m: m), CGSize(width: 1040, height: 720), "play-1040x720")
                 draw(PluginWindow(m: m), CGSize(width: 1440, height: 900), "play-1440x900")
