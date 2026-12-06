@@ -343,7 +343,7 @@ final class Studio: ObservableObject {
     @Published var running = false
     @Published var checks = 0
     @Published var replies = 0
-    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.55"
+    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.56"
     let updateURL = "https://github.com/josephbrooks7/ve22-studio/releases/latest/download/manifest.json"
     @Published var updateStatus = "No release feed configured"
     private var connectionMonitor: AnyCancellable?
@@ -4346,7 +4346,7 @@ struct ControlSurface: View {
                     Button("CTL \(n)") { m.press(.ctlDown(n)); m.press(.ctlUp(n)) }
                 }
                 Text("EXP")
-                Slider(value: $expression, in: 0...100, step: 1).frame(width: 160)
+                Slider(value: Binding(get: { expression }, set: { expression = $0.rounded() }), in: 0...100).frame(width: 160)
                     .onChange(of: expression) { m.press(.expression(Int($0))) }
                 Text("\(Int(expression))").monospacedDigit()
             }
@@ -4465,7 +4465,9 @@ struct ParameterRow: View {
                 .frame(maxWidth: 260, alignment: .leading)
         default:
             Slider(value: Binding(get: { Double(value.wrappedValue) }, set: { value.wrappedValue = Int($0.rounded()) }),
-                   in: Double(range.lowerBound)...Double(max(range.upperBound, range.lowerBound + 1)), step: 1)
+                   in: Double(range.lowerBound)...Double(max(range.upperBound, range.lowerBound + 1)))
+                // No `step:` (rounded in the binding): on macOS a stepped Slider makes a tick mark per step, and a
+                // page of them took 1–2 s to appear (24 s for a 0…1000 range).
                 .accessibilityLabel(VE22Names.label(parameter))
         }
     }

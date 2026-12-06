@@ -114,6 +114,19 @@ import UniformTypeIdentifiers
                 var seen = Set<String>()
                 for page in pages where seen.insert(page).inserted {
                     m.page = page
+                    // The work behind the rows, without any views.
+                    var c = [Double](repeating: 0, count: 6)
+                    var t = CFAbsoluteTimeGetCurrent()
+                    func lap(_ i: Int) { let n = CFAbsoluteTimeGetCurrent(); c[i] += n - t; t = n }
+                    let ps = m.device.visible(in: page); lap(0)
+                    _ = VE22Catalog.parameters(in: page).map { $0.scope }; lap(1)
+                    for p in ps {
+                        _ = VE22Names.label(p); lap(2)
+                        _ = VE22Names.display(m.device, p); lap(3)
+                        _ = m.device.range(p.id); lap(4)
+                        _ = m.device.value(p.id); lap(5)
+                    }
+                    print(String(format: "{\"page\": \"%@\", \"rows\": %d, \"visibleMs\": %.0f, \"scopesMs\": %.0f, \"labelMs\": %.0f, \"displayMs\": %.0f, \"rangeMs\": %.0f, \"valueMs\": %.0f}", page, ps.count, c[0]*1000, c[1]*1000, c[2]*1000, c[3]*1000, c[4]*1000, c[5]*1000))
                     let t0 = CFAbsoluteTimeGetCurrent()
                     let host = NSHostingView(rootView: HStack(spacing: 0) {
                         Sidebar(m: m).frame(width: 210)
