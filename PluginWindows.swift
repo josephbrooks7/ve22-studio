@@ -94,8 +94,12 @@ enum PluginSizing {
     /// their own size for it (only when the screen can't fit them). Tune here.
     static let standardSize = NSSize(width: 1100, height: 700)
     static let percents = [50, 75, 100, 125, 150, 200, 300]
-    /// Standard size for plug-ins that keep their own size and are enlarged (CLA-76): 125 %. Tune here.
-    static let magnifiedDefault: CGFloat = 1.25
+    /// Standard size for plug-ins the app enlarges by magnifying (CLA-76, UADx, Auto-Tune Pro…): fitted into this
+    /// box, bigger or smaller (CLA-76 739x266 → 125 %, Auto-Tune Pro 961x601 → 92 %, as chosen Dec 5). Tune here.
+    static let magnifiedBox = NSSize(width: 920, height: 553)
+    static func magnifiedFit(_ n: NSSize) -> CGFloat {
+        min(max(magnifyRange.lowerBound, min(magnifiedBox.width / n.width, magnifiedBox.height / n.height)), magnifyRange.upperBound)
+    }
 
     enum Mode: String { case sharp, magnify, native }
     enum Choice: Equatable {
@@ -192,14 +196,15 @@ enum PluginSizing {
                 // Plug-ins enlarged rather than redrawn (Waves, UADx…) open a little bigger by default; ones with
                 // their own size steps (a saved base size) use those instead.
                 guard !plugin.isEmpty, savedBase(plugin) == nil else { return 1 }
-                return min(magnifiedDefault, (v.width - 2 * pad - 16) / n.width, (v.height - 2 * pad - 40) / n.height)
+                return min(magnifiedFit(n), (v.width - 2 * pad - 16) / n.width, (v.height - 2 * pad - 40) / n.height)
             case .custom: return 1
             }
         }
         var s: CGFloat
         switch choice {
         // Brought up to the standard box, never made smaller than its own size (the screen limit below still applies).
-        case .matchPedal: s = max(1, min(targetBox.width / n.width, targetBox.height / n.height))
+        case .matchPedal:
+            s = mode == .magnify ? magnifiedFit(n) : max(1, min(targetBox.width / n.width, targetBox.height / n.height))
         case .fitScreen: s = min((v.width - 2 * pad - 16) / n.width, (v.height - 2 * pad - 40) / n.height)
         case .percent(let p): s = CGFloat(p) / 100
         case .custom: s = 1
@@ -1718,7 +1723,9 @@ extension PluginWindows {
                 }
                 say("standard size: no plug-in smaller than its own size, all brought up to the box", true, stageShares.joined(separator: "; "))
                 let cla = PluginSizing.scale(native: NSSize(width: 739, height: 266), mode: .native, choice: .matchPedal, plugin: "test-cla76")
-                say("standard size: an enlarged plug-in (CLA-76, 739x266) opens at 125 %", abs(cla - 1.25) < 0.001, "\(Int((cla * 100).rounded())) %")
+                let at = PluginSizing.scale(native: NSSize(width: 961, height: 601), mode: .magnify, choice: .matchPedal, plugin: "test-autotune")
+                say("standard size for enlarged plug-ins: CLA-76 about 125 %, Auto-Tune Pro about 92 %", abs(cla - 1.25) < 0.01 && abs(at - 0.92) < 0.01,
+                    "CLA-76 \(Int((cla * 100).rounded())) %, Auto-Tune Pro \(Int((at * 100).rounded())) %")
                 restore()
                 print("{\"done\": true, \"failures\": \(failures), \"open\": \(open.count)}")
                 fflush(stdout); _exit(failures == 0 ? 0 : 1)
