@@ -94,6 +94,8 @@ enum PluginSizing {
     /// their own size for it (only when the screen can't fit them). Tune here.
     static let standardSize = NSSize(width: 1100, height: 700)
     static let percents = [50, 75, 100, 125, 150, 200, 300]
+    /// Standard size for plug-ins that keep their own size and are enlarged (CLA-76): 125 %. Tune here.
+    static let magnifiedDefault: CGFloat = 1.25
 
     enum Mode: String { case sharp, magnify, native }
     enum Choice: Equatable {
@@ -186,7 +188,12 @@ enum PluginSizing {
             switch choice {
             case .percent(let p): return min(CGFloat(p) / 100, (v.width - 2 * pad - 16) / n.width, (v.height - 2 * pad - 40) / n.height)
             case .fitScreen: return min((v.width - 2 * pad - 16) / n.width, (v.height - 2 * pad - 40) / n.height)
-            default: return 1
+            case .matchPedal:
+                // Plug-ins enlarged rather than redrawn (Waves, UADx…) open a little bigger by default; ones with
+                // their own size steps (a saved base size) use those instead.
+                guard !plugin.isEmpty, savedBase(plugin) == nil else { return 1 }
+                return min(magnifiedDefault, (v.width - 2 * pad - 16) / n.width, (v.height - 2 * pad - 40) / n.height)
+            case .custom: return 1
             }
         }
         var s: CGFloat
@@ -1710,6 +1717,8 @@ extension PluginWindows {
                     return
                 }
                 say("standard size: no plug-in smaller than its own size, all brought up to the box", true, stageShares.joined(separator: "; "))
+                let cla = PluginSizing.scale(native: NSSize(width: 739, height: 266), mode: .native, choice: .matchPedal, plugin: "test-cla76")
+                say("standard size: an enlarged plug-in (CLA-76, 739x266) opens at 125 %", abs(cla - 1.25) < 0.001, "\(Int((cla * 100).rounded())) %")
                 restore()
                 print("{\"done\": true, \"failures\": \(failures), \"open\": \(open.count)}")
                 fflush(stdout); _exit(failures == 0 ? 0 : 1)
