@@ -622,6 +622,10 @@ enum PluginInfo {
 
     static func icon(_ p: VE22Plugin) -> NSImage? {
         if let icon = icons[p.id] { return icon }
+        // A "shell" bundle that hosts many plug-ins (Waves' WaveShell) has the shell's icon, not the plug-in's:
+        // never show it as the plug-in (Dec 5). Those get the plain waveform.
+        let bundle = (p.path ?? component(p)?.componentURL?.path ?? "").lowercased()
+        if bundle.contains("waveshell") || p.vendor.lowercased() == "waves" { return nil }
         var icon = component(p)?.icon
         if icon == nil, let path = p.path ?? component(p)?.componentURL?.path {
             icon = NSWorkspace.shared.icon(forFile: path)
