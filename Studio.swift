@@ -343,7 +343,7 @@ final class Studio: ObservableObject {
     @Published var running = false
     @Published var checks = 0
     @Published var replies = 0
-    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.54"
+    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.55"
     let updateURL = "https://github.com/josephbrooks7/ve22-studio/releases/latest/download/manifest.json"
     @Published var updateStatus = "No release feed configured"
     private var connectionMonitor: AnyCancellable?
@@ -4391,6 +4391,45 @@ struct BlockEditor: View {
     }
 }
 
+/// A native pop-up menu. SwiftUI's Picker builds a view per item, which made Settings pages with long lists
+/// (effect types, keys, assign targets) take 1–2 s to appear; this builds plain menu items, and only when the
+/// list changes.
+struct FastPicker: NSViewRepresentable {
+    let titles: [String]
+    @Binding var selection: Int
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeNSView(context: Context) -> NSPopUpButton {
+        let b = NSPopUpButton(frame: .zero, pullsDown: false)
+        b.controlSize = .regular
+        b.target = context.coordinator
+        b.action = #selector(Coordinator.picked(_:))
+        b.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        b.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        return b
+    }
+
+    func updateNSView(_ b: NSPopUpButton, context: Context) {
+        context.coordinator.parent = self
+        if context.coordinator.titles != titles {
+            context.coordinator.titles = titles
+            let menu = NSMenu()
+            menu.autoenablesItems = false
+            for t in titles { menu.addItem(NSMenuItem(title: t, action: nil, keyEquivalent: "")) }
+            b.menu = menu
+        }
+        if selection >= 0, selection < titles.count, b.indexOfSelectedItem != selection { b.selectItem(at: selection) }
+    }
+
+    final class Coordinator: NSObject {
+        var parent: FastPicker
+        var titles: [String] = []
+        init(_ p: FastPicker) { parent = p }
+        @objc func picked(_ b: NSPopUpButton) { parent.selection = b.indexOfSelectedItem }
+    }
+}
+
 struct ParameterRow: View {
     @ObservedObject var m: Studio
     let parameter: VE22Parameter
@@ -4417,17 +4456,13 @@ struct ParameterRow: View {
                 Toggle("", isOn: Binding(get: { value.wrappedValue == 1 }, set: { value.wrappedValue = $0 ? 1 : 0 }))
                     .toggleStyle(.switch).labelsHidden()
             } else {
-                Picker("", selection: value) {
-                    ForEach(choices.indices, id: \.self) { Text(VE22Names.value(choices[$0], block: parameter.block)).tag($0) }
-                }.labelsHidden().frame(maxWidth: 260, alignment: .leading)
+                FastPicker(titles: choices.map { VE22Names.value($0, block: parameter.block) }, selection: value)
+                    .frame(maxWidth: 260, alignment: .leading)
             }
         case .assignTarget(let n):
             let targets = m.device.assignTargets(n)
-            Picker("", selection: value) {
-                ForEach(targets.indices, id: \.self) { i in
-                    Text(VE22Catalog.byId[targets[i]].map { VE22Names.label($0) } ?? targets[i]).tag(i)
-                }
-            }.labelsHidden().frame(maxWidth: 260, alignment: .leading)
+            FastPicker(titles: targets.map { t in VE22Catalog.byId[t].map { VE22Names.label($0) } ?? t }, selection: value)
+                .frame(maxWidth: 260, alignment: .leading)
         default:
             Slider(value: Binding(get: { Double(value.wrappedValue) }, set: { value.wrappedValue = Int($0.rounded()) }),
                    in: Double(range.lowerBound)...Double(max(range.upperBound, range.lowerBound + 1)), step: 1)
