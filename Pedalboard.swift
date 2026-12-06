@@ -351,7 +351,7 @@ final class Pedalboard: NSObject, ObservableObject, NSWindowDelegate {
     private(set) var window: NSWindow?
     private weak var m: Studio?
 
-    fileprivate struct Entry {
+    struct Entry {
         let window: NSWindow
         var resizes = 0
         var frame: PluginFrameView? { window.contentViewController?.view as? PluginFrameView }
@@ -364,7 +364,7 @@ final class Pedalboard: NSObject, ObservableObject, NSWindowDelegate {
             return f.mode == .sharp ? 2.5 : 2
         }
     }
-    fileprivate(set) var entries: [UUID: Entry] = [:]
+    private(set) var entries: [UUID: Entry] = [:]
     private var loading: Set<UUID> = []
     private var failed: Set<UUID> = []
     private var subscriptions: Set<AnyCancellable> = []
