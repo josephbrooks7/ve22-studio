@@ -41,6 +41,9 @@ import UniformTypeIdentifiers
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { PluginWindows.selfTest() }
         }
         // `VE22Studio --boardtest`: the Pedalboard with FabFilter Pro-Q 3 and Klanghelm MJUCjr (not saved).
+        if CommandLine.arguments.contains("--auxtest") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { AuxRack.selfTest() }
+        }
         if CommandLine.arguments.contains("--dawsendtest") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { DAWSend.selfTest() }
         }

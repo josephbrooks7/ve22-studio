@@ -279,12 +279,14 @@ final class TakeRecorder {
     // Audio thread.
     /// The same two points also feed Send to DAW (REC takes the processed side, MON the dry).
     private let daw = DAWSend.shared
+    /// Made here, on the main thread, so the audio thread never builds it.
+    private let aux = AuxRack.shared
     func dry(_ l: UnsafePointer<Float>, _ r: UnsafePointer<Float>, _ n: Int) { daw.dry(l, r, n); if flag.pointee > 0.5 { dryStream.push(l, r, n) } }
     func wet(_ l: UnsafePointer<Float>, _ r: UnsafePointer<Float>, _ n: Int) { daw.wet(l, r, n); if flag.pointee > 0.5 { wetStream.push(l, r, n) } }
 
     /// The running path's rates (the pedal path's processed side runs at the pedal's rate). A change while
     /// recording starts new files ("… (2).wav") at the next write.
-    func configure(dry: Double, wet: Double) { dryStream.rate = dry; wetStream.rate = wet; daw.rates(dry: dry, wet: wet) }
+    func configure(dry: Double, wet: Double) { dryStream.rate = dry; wetStream.rate = wet; daw.rates(dry: dry, wet: wet); AuxRack.shared.start(rate: wet) }
 
     /// Starts recording into `folder`: "<date> Dry.wav" and "<date> Processed.wav".
     func start(folder: URL) {

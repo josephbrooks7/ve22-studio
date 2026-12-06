@@ -1212,7 +1212,7 @@ enum PluginWindows {
         reloadTokens[id] = nil
         tiled.removeAll { $0 === w }
         if tiled.isEmpty { stopWatchingOutside() }
-        if !Studio.silentTests { Studio.shared.captureChainStates() }
+        if !Studio.silentTests { Studio.shared.captureChainStates(); if AuxRack.shared.owns(id) { AuxRack.shared.captureStates() } }
         // A GPU-drawn plug-in (Waves) only draws its first window: every later window of the same loaded copy came
         // up black (Doubler4, Dec 5, even with a fresh view each time). When the copy is only for this window (not
         // the one playing audio), it's let go once its settings are saved, so the next window gets a new copy.

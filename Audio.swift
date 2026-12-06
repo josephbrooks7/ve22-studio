@@ -1890,6 +1890,7 @@ final class AudioRouter {
                 }
                 loop.recordProcessed(l, n)
                 rec.wet(l, r, n)
+                AuxRack.shared.process(l, r, n)   // monitor only: after the recorder and Send to DAW
             }
             let finish = self.finish
             io.output = { l, r, n, host in
@@ -1947,6 +1948,7 @@ final class AudioRouter {
                 }
                 loop.recordProcessed(l, n)
                 rec.wet(l, r, n)
+                AuxRack.shared.process(l, r, n)   // monitor only: after the recorder and Send to DAW
                 finish.process(l, r, n)
                 guardian.process(l, r, n, sampleRate: duplexRate)
                 stage.process(l, r, n, sampleRate: duplexRate)
@@ -2013,6 +2015,7 @@ final class AudioRouter {
                 loop.recordProcessed(left, n)
                 afterChainCheck.clean(left, right, n)
                 rec.wet(left, right, n)
+                AuxRack.shared.process(left, right, n)   // monitor only: after the recorder and Send to DAW
                 ring.write(left: left, right: right, frames: n)
                 loadMeter.note(start: began, frames: n, sampleRate: captureRate)
             }
@@ -2075,6 +2078,7 @@ final class AudioRouter {
                     AudioRouter.run(backL, backR, mono, n, before: nil, processor: nil, after: box.after)
                 }
                 rec.wet(backL, backR, n)
+                AuxRack.shared.process(backL, backR, n)   // monitor only: after the recorder and Send to DAW
                 backRing.write(left: backL, right: backR, frames: n)
                 loadMeter.note(start: began, frames: n, sampleRate: backRate)
             }
