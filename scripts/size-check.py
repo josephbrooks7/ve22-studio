@@ -20,6 +20,7 @@ what this learns. Don't touch the windows that flash up top left while it runs.
     python3 scripts/size-check.py --only "CLA-76" plug-ins whose name contains this (repeatable)
     python3 scripts/size-check.py --skip-waves    leave Waves out
     python3 scripts/size-check.py --list          just show what's known, check nothing
+    python3 scripts/size-check.py --missing-art   only plug-ins the browser has no picture for (takes their picture)
 
 Results: ~/Documents/VE22 Studio/plugin-size-check.json
 """
@@ -70,6 +71,7 @@ def main():
     ap.add_argument("--only", action="append", default=[], help="plug-ins whose name contains this")
     ap.add_argument("--skip-waves", action="store_true")
     ap.add_argument("--list", action="store_true", help="show what's known and stop")
+    ap.add_argument("--missing-art", action="store_true", help="only plug-ins with no picture yet (one per plug-in, any format)")
     a = ap.parse_args()
 
     if not os.path.exists(a.app):
@@ -100,9 +102,20 @@ def main():
             continue
         if a.only and not any(o.lower() in p["name"].lower() for o in a.only):
             continue
-        if not a.all and not a.only and p["state"] != "not checked":
+        if a.missing_art:
+            if p.get("art"):
+                continue
+        elif not a.all and not a.only and p["state"] != "not checked":
             continue
         todo.append(p)
+    if a.missing_art:
+        # One launch per plug-in, not per format: its picture serves its other formats and mono/stereo versions.
+        seen, unique = set(), []
+        for p in todo:
+            key = (p["vendor"].lower().replace(" ", "").replace("-", ""), p["name"].lower().replace(" (m)", "").replace(" (s)", "").replace(" (m->s)", ""))
+            if key not in seen:
+                seen.add(key); unique.append(p)
+        todo = unique
     skipped = [p for p in listing if p["skip"]]
     print(f"{len(listing)} effect plug-ins; {len(skipped)} left out (license or hardware not here); "
           f"{len(todo)} to check, one launch each.", flush=True)

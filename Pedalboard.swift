@@ -1,4 +1,5 @@
 import AppKit
+import ImageIO
 import SwiftUI
 import AVFoundation
 import Combine
@@ -39,9 +40,33 @@ final class PluginArt: ObservableObject {
         return safe + "-" + String(hash, radix: 36) + ".png"
     }
 
+    /// Every saved picture, read and decoded off the main thread at launch, so the browser shows them at once
+    /// instead of loading each from disk as it scrolls (Dec 5: "make them show faster").
+    private var onDisk: [String: NSImage] = [:]
+    private var preloaded = false
+    init() {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let fm = FileManager.default
+            var found: [String: NSImage] = [:]
+            for u in (try? fm.contentsOfDirectory(at: Self.folder, includingPropertiesForKeys: nil)) ?? [] where u.pathExtension == "png" {
+                guard let src = CGImageSourceCreateWithURL(u as CFURL, nil),
+                      let cg = CGImageSourceCreateImageAtIndex(src, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary) else { continue }
+                found[u.lastPathComponent] = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+            }
+            DispatchQueue.main.async {
+                self.onDisk = found
+                self.preloaded = true
+                self.missing = []
+                self.aliasCache = [:]
+                self.version += 1
+            }
+        }
+    }
+
     func image(_ id: String) -> NSImage? {
         if let i = images[id] { return i }
-        if missing.contains(id) { return nil }
+        if let i = onDisk[Self.fileName(id)] { images[id] = i; return i }
+        if missing.contains(id) || preloaded { return nil }
         if let i = NSImage(contentsOf: Self.folder.appendingPathComponent(Self.fileName(id))) { images[id] = i; return i }
         missing.insert(id)
         return nil
@@ -51,25 +76,39 @@ final class PluginArt: ObservableObject {
     /// they look the same, so one picture serves them all. Many library tiles had no picture only because the
     /// other format had been opened (Dec 5).
     private var aliasCache: [String: String] = [:]
+    /// The maker and name with the differences between formats taken out: VST3 makers are often spelt
+    /// differently ("fabfilter", "plugin-alliance", "Valhalla DSP, LLC" vs "ValhallaDSP", "WavesAudio").
     static func family(_ p: VE22Plugin) -> String {
         var n = p.name.lowercased()
-        for cut in [" (m->s)", " (m)", " (s)", " mono", " stereo", " (mono)", " (stereo)", " m->s"] where n.hasSuffix(cut) { n = String(n.dropLast(cut.count)) }
-        var v = p.vendor.lowercased().replacingOccurrences(of: "-", with: " ")
-        if v.hasPrefix("universal audio") || v == "uaudio" { v = "universal audio" }
-        return v + "|" + n.trimmingCharacters(in: .whitespaces)
+        for cut in [" (m->s)", " (m)", " (s)", " mono", " stereo", " (mono)", " (stereo)", " m->s", " mono/stereo"] where n.hasSuffix(cut) { n = String(n.dropLast(cut.count)) }
+        n = String(n.filter { $0.isLetter || $0.isNumber })
+        var v = String(p.vendor.lowercased().filter { $0.isLetter || $0.isNumber })
+        if v.hasPrefix("universalaudio") || v == "uaudio" { v = "universalaudio" }
+        for suffix in ["llc", "inc", "ltd", "gmbh"] where v.hasSuffix(suffix) && v.count > suffix.count + 2 { v = String(v.dropLast(suffix.count)) }
+        if v.hasSuffix("audio") && v.count > 7 && v != "universalaudio" { v = String(v.dropLast(5)) }
+        return v + "|" + n
     }
+    /// Plug-in ids grouped by family, built once per list of plug-ins.
+    private var families: [String: [String]] = [:]
+    private var familiesCount = -1
     func image(for p: VE22Plugin) -> NSImage? {
         if let i = image(p.id) { return i }
         if let a = aliasCache[p.id] { return a.isEmpty ? nil : image(a) }
-        let fam = Self.family(p)
-        let other = Studio.shared.plugins.first { $0.id != p.id && Self.family($0) == fam && image($0.id) != nil }
-        aliasCache[p.id] = other?.id ?? ""
-        return other.flatMap { image($0.id) }
+        let all = Studio.shared.plugins
+        if familiesCount != all.count {
+            families = Dictionary(grouping: all.map { (Self.family($0), $0.id) }, by: { $0.0 }).mapValues { $0.map { $0.1 } }
+            familiesCount = all.count
+        }
+        let other = families[Self.family(p)]?.first { $0 != p.id && image($0) != nil }
+        aliasCache[p.id] = other ?? ""
+        return other.flatMap { image($0) }
     }
 
     /// Drops a plug-in's picture (it was updated, or its profile was reset): taken again next time it's shown.
     func forget(_ id: String) {
         images[id] = nil
+        onDisk[Self.fileName(id)] = nil
+        aliasCache = [:]
         missing.remove(id)
         taken.remove(id)
         try? FileManager.default.removeItem(at: Self.folder.appendingPathComponent(Self.fileName(id)))
@@ -77,7 +116,7 @@ final class PluginArt: ObservableObject {
     }
 
     /// Pictures kept in memory are let go when macOS runs short of memory (they're reloaded from disk when shown).
-    func dropMemory() { images = [:]; missing = [] }
+    func dropMemory() { images = [:]; onDisk = [:]; preloaded = false; missing = [] }
 
     /// Keeps the artwork folder under `limitMB`: the least recently used pictures go first. Off the main thread.
     static func trim(limitMB: Int = 60) {
@@ -105,7 +144,7 @@ final class PluginArt: ObservableObject {
 
     func clearAll() {
         try? FileManager.default.removeItem(at: Self.folder)
-        images = [:]; missing = []; taken = []
+        images = [:]; onDisk = [:]; missing = []; taken = []; aliasCache = [:]
         version += 1
     }
 
@@ -119,6 +158,7 @@ final class PluginArt: ObservableObject {
         try? FileManager.default.createDirectory(at: Self.folder, withIntermediateDirectories: true)
         try? data.write(to: Self.folder.appendingPathComponent(Self.fileName(id)), options: .atomic)
         images[id] = NSImage(cgImage: small, size: NSSize(width: small.width, height: small.height))
+        onDisk[Self.fileName(id)] = images[id]
         missing.remove(id)
         aliasCache = [:]
         version += 1
@@ -307,7 +347,7 @@ struct PedalboardView: View {
             HStack(spacing: 0) {
                 BoardSurface(m: m, board: board)
                 if board.showBrowser {
-                    PedalBrowser(m: m).frame(width: 300)
+                    PedalBrowser(m: m).frame(width: 380)
                 }
             }
         }
@@ -628,7 +668,7 @@ struct PedalBrowser: View {
                 Button(m.scanning ? "Scanning…" : "Scan for plug-ins") { m.scanPlugins() }.disabled(m.scanning)
             }
             ScrollView {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 82, maximum: 140), spacing: 8)], spacing: 10) {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 120, maximum: 170), spacing: 10)], spacing: 12) {
                     ForEach(shown) { p in BrowserTile(m: m, plugin: p) }
                 }
                 .padding(.vertical, 4)
@@ -647,7 +687,7 @@ struct BrowserTile: View {
 
     var body: some View {
         VStack(spacing: 4) {
-            PluginArtwork(plugin: plugin).frame(height: 72).frame(maxWidth: .infinity)
+            PluginArtwork(plugin: plugin).frame(height: 96).frame(maxWidth: .infinity)
             Text(plugin.name).font(.system(size: 10, weight: .semibold)).lineLimit(2).multilineTextAlignment(.center).frame(height: 26, alignment: .top).foregroundColor(.white)
         }
         .padding(6)

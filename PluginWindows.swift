@@ -2036,8 +2036,14 @@ enum PluginSizeCheck {
     static func list() {
         let all = effects()
         PluginLicenses.noteLibrary(all)
+        // Which plug-ins have a picture (their own, or another format's of the same plug-in).
+        let art = PluginArt.folder
+        let fams = Dictionary(grouping: all, by: { PluginArt.family($0) })
+        func hasArt(_ p: VE22Plugin) -> Bool {
+            (fams[PluginArt.family(p)] ?? [p]).contains { FileManager.default.fileExists(atPath: art.appendingPathComponent(PluginArt.fileName($0.id)).path) }
+        }
         emit(["sizecheckList": all.map { p -> [String: Any] in
-            ["id": p.id, "name": p.name, "vendor": p.vendor, "state": state(p.id), "skip": skip(p) ?? "",
+            ["id": p.id, "name": p.name, "vendor": p.vendor, "state": state(p.id), "skip": skip(p) ?? "", "art": hasArt(p),
              "own": PluginSizing.savedNative(p.id).map { "\(Int($0.width))x\(Int($0.height))" } ?? ""]
         }])
         exit(0)
