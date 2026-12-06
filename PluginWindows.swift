@@ -117,6 +117,14 @@ enum PluginSizing {
     /// Standard size for plug-ins the app enlarges by magnifying (CLA-76, UADx, Auto-Tune Pro…): fitted into this
     /// box, bigger or smaller (CLA-76 739x266 → 125 %, Auto-Tune Pro 961x601 → 90 %, as chosen Dec 5). Tune here.
     static let magnifiedBox = NSSize(width: 924, height: 541)
+    /// Default sizes chosen by the user for particular plug-ins (Dec 5), matched by name; any plug-in can get its own
+    /// with the size menu's "Make this size the default" (saved in its profile as "default").
+    static let chosenDefaults: [(String, Int)] = [("CLA-76", 125), ("Auto-Tune Pro", 90), ("Abbey Road Chambers", 113)]
+    static func chosenDefault(_ plugin: String) -> CGFloat? {
+        if let v = PluginProfiles.value(plugin, "default"), let p = Int(v) { return CGFloat(p) / 100 }
+        let name = PluginProfiles.all[plugin]?.name ?? ""
+        return chosenDefaults.first { name.hasPrefix($0.0) }.map { CGFloat($0.1) / 100 }
+    }
     static func magnifiedFit(_ n: NSSize) -> CGFloat {
         min(max(magnifyRange.lowerBound, min(magnifiedBox.width / n.width, magnifiedBox.height / n.height)), magnifyRange.upperBound)
     }
@@ -220,6 +228,10 @@ enum PluginSizing {
     static func scale(native n: NSSize, mode: Mode, choice: Choice, plugin: String = "") -> CGFloat {
         guard n.width > 0, n.height > 0 else { return 1 }
         let v = visible
+        // A default chosen for this plug-in wins (still kept left of the Output panel and on screen).
+        if choice == .matchPedal, !plugin.isEmpty, savedBase(plugin) == nil, let d = chosenDefault(plugin) {
+            return min(d, defaultCap(n), (v.width - 2 * pad - 16) / n.width, (v.height - 2 * pad - 40) / n.height)
+        }
         if mode == .native {
             // Its own size, unless a size was picked (menu or dragging the window): then it's magnified to it.
             switch choice {
@@ -786,7 +798,7 @@ final class PluginSizeMenu: NSTitlebarAccessoryViewController {
         container.addSubview(popup)
         view = container
         popup.addItem(withTitle: "")
-        add("Standard size", 1)
+        add("Default size", 1)
         add("Fit screen", 2)
         add("Original size (the plug-in's own)", 3)
         for p in PluginSizing.percents { add("\(p) %", p * 10) }
@@ -795,6 +807,7 @@ final class PluginSizeMenu: NSTitlebarAccessoryViewController {
         add("Magnify (for plug-ins that can't resize)", -11)
         add("Native size", -12)
         popup.menu?.addItem(.separator())
+        add("Make this size the default", -50)
         add("Lock shape", -30)
         add("Reload plug-in view", -20)
         add("Forget what was learnt about this plug-in", -40)
@@ -821,7 +834,7 @@ final class PluginSizeMenu: NSTitlebarAccessoryViewController {
         let title: String
         if f.mode == .native && !f.hasSteps && (c == .matchPedal || c == .custom) { title = "Native size" } else {
             switch c {
-            case .matchPedal: title = "Standard size"
+            case .matchPedal: title = "Default size"
             case .fitScreen: title = "Fit screen"
             case .percent(let p): title = "Size \(p) %"
             case .custom: title = "Custom (set in plug-in)"
@@ -1015,6 +1028,13 @@ enum PluginWindows {
                 PluginSizing.saveShapeFree(key, !PluginSizing.shapeFree(key))
                 limits(w, f); f.needsLayout = true; f.setFrameSize(f.frame.size)
                 PluginLog.note("shape \(PluginSizing.shapeFree(key) ? "unlocked" : "locked"): \(name)")
+                return
+            case -50:
+                let pct = Int((f.scale * 100).rounded())
+                PluginProfiles.set(key, "default", String(pct))
+                PluginSizing.saveChoice(key, .matchPedal)
+                PluginLog.note("default size: \(name) \(pct) %")
+                menu?.update()
                 return
             case -40:
                 PluginProfiles.reset(key)
@@ -1772,6 +1792,12 @@ extension PluginWindows {
                 let at = PluginSizing.scale(native: NSSize(width: 961, height: 601), mode: .magnify, choice: .matchPedal, plugin: "test-autotune")
                 say("standard size for enlarged plug-ins: CLA-76 about 125 %, Auto-Tune Pro about 90 %", abs(cla - 1.25) < 0.01 && abs(at - 0.90) < 0.01,
                     "CLA-76 \(Int((cla * 100).rounded())) %, Auto-Tune Pro \(Int((at * 100).rounded())) %")
+                PluginProfiles.set("test-chosen", "default", "113")
+                let chosen = PluginSizing.scale(native: NSSize(width: 732, height: 600), mode: .native, choice: .matchPedal, plugin: "test-chosen")
+                _ = PluginProfiles.opened("test-abbey", name: "Abbey Road Chambers (m->s)", vendor: "Waves", version: 1)
+                let abbey = PluginSizing.scale(native: NSSize(width: 732, height: 600), mode: .native, choice: .matchPedal, plugin: "test-abbey")
+                say("chosen default sizes: \"Make this size the default\" (113 %) and Abbey Road Chambers built in (113 %)", abs(chosen - 1.13) < 0.005 && abs(abbey - 1.13) < 0.005,
+                    "made default \(Int((chosen * 100).rounded())) %, Abbey Road Chambers \(Int((abbey * 100).rounded())) %")
                 restore()
                 print("{\"done\": true, \"failures\": \(failures), \"open\": \(open.count)}")
                 fflush(stdout); _exit(failures == 0 ? 0 : 1)
