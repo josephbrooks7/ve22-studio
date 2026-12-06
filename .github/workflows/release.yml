@@ -41,6 +41,10 @@ jobs:
           DMG="$RUNNER_TEMP/VE22-Studio-${VERSION}.dmg"
           hdiutil create -volname "VE22 Studio ${VERSION}" -srcfolder "$STAGE" -ov -format UDZO "$DMG"
           hdiutil verify "$DMG"
+          # The installer: the app and the "VE-22 Studio" audio device in one go.
+          PKG="$RUNNER_TEMP/VE22-Studio-${VERSION}.pkg"
+          bash scripts/make-pkg.sh "$RUNNER_TEMP/VE22 Studio.app" "$VERSION" "$PKG"
+          echo "PKG=$PKG" >> "$GITHUB_ENV"
           echo "DMG=$DMG" >> "$GITHUB_ENV"
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
       - name: Publish preview disk image
@@ -53,7 +57,7 @@ jobs:
         run: |
           TAG="preview-$(echo "$GITHUB_REF_NAME" | tr '/' '-')"
           gh release delete "$TAG" --yes --cleanup-tag >/dev/null 2>&1 || true
-          gh release create "$TAG" "$DMG" --target "$GITHUB_SHA" --prerelease --latest=false \
+          gh release create "$TAG" "$DMG" "$PKG" --target "$GITHUB_SHA" --prerelease --latest=false \
             --title "VE22 Studio $VERSION preview ($GITHUB_REF_NAME)" \
             --notes "Preview build of $GITHUB_REF_NAME at ${GITHUB_SHA:0:7}. Not offered by the in-app updater."
       - name: Package and publish tagged release
@@ -74,7 +78,7 @@ jobs:
           fi
           ARCHIVE="VE22-Studio-v${VERSION}.zip"
           chmod +x 'Build and Launch.command'
-          zip "$ARCHIVE" Catalog.swift Factory.swift Engine.swift AudioAnalysis.swift Audio.swift Probe.swift Controls.swift DSP.swift PluginScan.swift PluginHost.swift PluginWindows.swift PluginProfiles.swift DAWSend.swift AuxSends.swift Pedalboard.swift NoiseSuppression.swift LiveSafety.swift Hardware.swift ChainTest.swift CrashWatch.swift Names.swift Studio.swift Interface.swift PlayUI.swift MIDI.c MIDI.h Pedal.jpg 'Build and Launch.command' Driver/BlackHole.c Driver/LICENSE-BlackHole scripts/build-driver.sh
+          zip "$ARCHIVE" Catalog.swift Factory.swift Engine.swift AudioAnalysis.swift Audio.swift Probe.swift Controls.swift DSP.swift PluginScan.swift PluginHost.swift PluginWindows.swift PluginProfiles.swift DAWSend.swift AuxSends.swift Pedalboard.swift NoiseSuppression.swift LiveSafety.swift Hardware.swift ChainTest.swift CrashWatch.swift Names.swift Studio.swift Interface.swift PlayUI.swift MIDI.c MIDI.h Pedal.jpg 'Build and Launch.command' Driver/BlackHole.c Driver/LICENSE-BlackHole scripts/build-driver.sh scripts/make-pkg.sh Installer/postinstall
           HASH=$(shasum -a 256 "$ARCHIVE" | cut -d ' ' -f 1)
           URL="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$ARCHIVE"
           APP_ARCHIVE="VE22-Studio-App-v${VERSION}.zip"
@@ -84,4 +88,4 @@ jobs:
           APP_HASH=$(shasum -a 256 "$APP_ARCHIVE" | cut -d ' ' -f 1)
           APP_URL="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$APP_ARCHIVE"
           jq -n --arg appURL "$APP_URL" --arg appSHA256 "$APP_HASH" --arg version "$VERSION" --arg url "$URL" --arg sha256 "$HASH" '{version:$version,url:$url,sha256:$sha256,appURL:$appURL,appSHA256:$appSHA256,notes:"Install directly from VE-22 Studio and restart into the new version."}' > manifest.json
-          gh release create "$TAG" "$ARCHIVE" "$APP_ARCHIVE" "$DMG" manifest.json --target "$GITHUB_SHA" --generate-notes --latest
+          gh release create "$TAG" "$ARCHIVE" "$APP_ARCHIVE" "$DMG" manifest.json "$PKG" --target "$GITHUB_SHA" --generate-notes --latest

@@ -32,7 +32,7 @@ import UniformTypeIdentifiers
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { Studio.shared.runChainTest(parts: parts, names: names, quit: true) }
         }
         // One plug-in or chain per launch, with no window (scripts/plugin-sweep.py runs these).
-        if ["--plugintest-one", "--plugintest-chain", "--plugintest-list", "--hovertest", "--feedbacktest", "--noisetest", "--recordtest"].contains(where: CommandLine.arguments.contains) {
+        if ["--plugintest-one", "--plugintest-chain", "--plugintest-list", "--hovertest", "--settingstimetest", "--feedbacktest", "--noisetest", "--recordtest"].contains(where: CommandLine.arguments.contains) {
             NSApplication.shared.setActivationPolicy(.prohibited)
         }
         // `VE22Studio --plugwintest`: opens Apple plug-ins' windows through `PluginWindows.makeWindow`, prints
@@ -100,6 +100,40 @@ import UniformTypeIdentifiers
                 }
                 for o in Studio.shared.liveOutputs { print("{\"liveOutput\": \"\(o.name)\", \"kind\": \"\(o.kind.rawValue)\", \"pair\": \(o.pair)}") }
                 fflush(stdout)
+                _exit(0)
+            }
+        }
+        // `VE22Studio --settingstimetest`: how long each Settings page takes to appear (build, lay out, draw), in a
+        // window the size of the app's, Header and sidebar included. Nothing is saved.
+        if CommandLine.arguments.contains("--settingstimetest") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                let m = Studio.shared
+                let size = CGSize(width: 1280, height: 800)
+                let w = NSWindow(contentRect: CGRect(origin: .zero, size: size), styleMask: .borderless, backing: .buffered, defer: false)
+                let pages = ["HARMONY", "EFFECT", "ECHO", "DYNAMICS", "MEMORY SETTING", "MIC", "Graphics", "Updates", "Learn Device"] + Navigation.settingsPages.sorted()
+                var seen = Set<String>()
+                for page in pages where seen.insert(page).inserted {
+                    m.page = page
+                    let t0 = CFAbsoluteTimeGetCurrent()
+                    let host = NSHostingView(rootView: HStack(spacing: 0) {
+                        Sidebar(m: m).frame(width: 210)
+                        VStack(spacing: 0) { Header(m: m); ScrollView { SettingsView(m: m).padding(20) } }
+                    }.frame(width: size.width, height: size.height))
+                    host.frame = CGRect(origin: .zero, size: size)
+                    w.contentView = host
+                    host.layoutSubtreeIfNeeded()
+                    let t1 = CFAbsoluteTimeGetCurrent()
+                    host.display()
+                    let t2 = CFAbsoluteTimeGetCurrent()
+                    // Then a second appearance (SwiftUI caches what it can).
+                    let again = NSHostingView(rootView: SettingsView(m: m).frame(width: 1000, height: 760))
+                    again.frame = CGRect(x: 0, y: 0, width: 1000, height: 760)
+                    w.contentView = again
+                    again.layoutSubtreeIfNeeded(); again.display()
+                    let t3 = CFAbsoluteTimeGetCurrent()
+                    print(String(format: "{\"page\": \"%@\", \"layoutMs\": %.0f, \"drawMs\": %.0f, \"settingsOnlyMs\": %.0f}", page, (t1 - t0) * 1000, (t2 - t1) * 1000, (t3 - t2) * 1000))
+                    fflush(stdout)
+                }
                 _exit(0)
             }
         }
@@ -323,6 +357,7 @@ struct Dashboard: View {
             m.checkLicenses(); m.syncInputChannels()
             m.checkUpdate()
             m.shareOnLaunch()
+            DAWSend.shared.setUpOwnDeviceIfNeeded()
         }
         .onReceive(tick) { _ in m.tick() }
         .onDrop(of: [UTType.fileURL], isTargeted: nil) { providers in

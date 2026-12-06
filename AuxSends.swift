@@ -28,6 +28,8 @@ final class AuxBus: ObservableObject, Identifiable {
 
     /// Audio thread reads: [0] send, [1] level, [2] on, [3] built-in (0 reverb, 1 delay, 2 none), [4] running.
     let params = UnsafeMutablePointer<Float>.allocate(capacity: 5)
+    /// The return's peak since the meter last read it (audio thread writes).
+    let peak: UnsafeMutablePointer<Float> = { let p = UnsafeMutablePointer<Float>.allocate(capacity: 1); p.initialize(to: 0); return p }()
     private(set) var chain: PluginChain?
     private var reverb: Reverb?
     private var delayL = DelayLine(maxSamples: 1), delayR = DelayLine(maxSamples: 1)
@@ -68,7 +70,13 @@ final class AuxBus: ObservableObject, Identifiable {
         default: break
         }
         chain?.process(left: sl, right: sr, frames: n)
-        for i in 0..<n { l[i] += sl[i] * g; r[i] += sr[i] * g }
+        var pk = peak.pointee
+        for i in 0..<n {
+            let a = sl[i] * g, b = sr[i] * g
+            l[i] += a; r[i] += b
+            pk = max(pk, abs(a), abs(b))
+        }
+        peak.pointee = pk
     }
 
     // MARK: Main thread
@@ -343,5 +351,57 @@ extension AuxRack {
             print("{\"done\": true, \"failures\": \(failures)}"); fflush(stdout)
             exit(failures == 0 ? 0 : 1)
         }
+    }
+}
+
+
+// MARK: - Console return strip
+
+/// One aux on the console: its effect (built-in and plug-ins), mute, and the return fader with a meter.
+struct AuxReturnStrip: View {
+    @ObservedObject var m: Studio
+    @ObservedObject var bus: AuxBus
+    @State private var picking = false
+
+    var body: some View {
+        VStack(spacing: 6) {
+            Text("AUX \(bus.id + 1)").font(.system(size: 10, weight: .heavy)).foregroundColor(.white)
+            Menu {
+                Picker("Built-in", selection: $bus.builtIn) {
+                    ForEach(AuxBus.BuiltIn.allCases, id: \.self) { Text($0 == .none ? "No built-in effect" : "Built-in \($0.rawValue.lowercased())").tag($0) }
+                }
+                Divider()
+                ForEach(bus.items) { item in
+                    Menu(item.plugin.name) {
+                        Button("Open") { bus.open(item.id) }
+                        Button("Remove") { bus.remove(item.id) }
+                    }
+                }
+                Button("Add a plug-in…") { picking = true }
+            } label: {
+                Text(effectName).font(.system(size: 9, weight: .semibold)).lineLimit(1)
+            }
+            .menuStyle(.borderlessButton).frame(width: 78)
+            .help("This aux's effect: the built-in \(bus.builtIn.rawValue.lowercased()) and any plug-ins (set plug-ins 100 % wet)")
+            Button(action: { bus.muted.toggle() }) {
+                Text("MUTE").font(.system(size: 9, weight: .black)).frame(width: 44, height: 20)
+                    .foregroundColor(bus.muted ? .black : Face.ink)
+                    .background(RoundedRectangle(cornerRadius: 4).fill(bus.muted ? Color.yellow : Color.white.opacity(0.08)))
+            }
+            .buttonStyle(.plain).help(bus.muted ? "Unmute this aux" : "Mute this aux in your headphones")
+            ConsoleFader(gain: $bus.level, height: 140, meter: bus.peak, tint: Color(red: 0.3, green: 0.8, blue: 1))
+            Text(ConsoleLaw.label(bus.level) + " dB").font(.system(size: 9).monospacedDigit()).foregroundColor(Face.ink)
+            Text("MONITOR").font(.system(size: 8, weight: .bold)).foregroundColor(Face.dim)
+            ForEach(bus.problems, id: \.self) { Text($0).font(.system(size: 8)).foregroundColor(.orange).lineLimit(2) }
+        }
+        .padding(6)
+        .frame(minWidth: 86)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(0.05)))
+        .sheet(isPresented: $picking) { AuxPluginPicker(m: m, bus: bus, done: { picking = false }) }
+    }
+
+    private var effectName: String {
+        let names = (bus.builtIn == .none ? [] : [bus.builtIn.rawValue]) + bus.items.map { $0.plugin.name }
+        return names.isEmpty ? "No effect" : names.joined(separator: " + ")
     }
 }

@@ -1,0 +1,4 @@
+#!/bin/bash
+# After the VE-22 Studio installer: restart the Mac's audio service so the "VE-22 Studio" audio device appears.
+launchctl kickstart -k system/com.apple.audio.coreaudiod 2>/dev/null || killall coreaudiod 2>/dev/null || true
+exit 0

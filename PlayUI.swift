@@ -829,7 +829,6 @@ struct OutputSection: View {
                 LivePanel(m: m)
                 RecordPanel(m: m)
                 DAWSendPanel(m: m)
-                AuxPanel(m: m)
             }
         }
     }
