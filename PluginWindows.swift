@@ -352,6 +352,11 @@ final class PluginFrameView: NSView {
         override func otherMouseUp(with e: NSEvent) { guard zoom != 1 else { return super.otherMouseUp(with: e) }; forward(e, begin: false, end: true) { $0.otherMouseUp(with: $1) } }
         override func scrollWheel(with e: NSEvent) { guard zoom != 1 else { return super.scrollWheel(with: e) }; forward(e, begin: false, end: true) { $0.scrollWheel(with: $1) } }
         override func mouseMoved(with e: NSEvent) { guard zoom != 1 else { return super.mouseMoved(with: e) }; forward(e, begin: false, end: true) { $0.mouseMoved(with: $1) } }
+        // A first click on a window that isn't active still reaches the plug-in, as it would unmagnified.
+        override func acceptsFirstMouse(for e: NSEvent?) -> Bool {
+            guard zoom != 1 else { return super.acceptsFirstMouse(for: e) }
+            return true
+        }
         override func mouseEntered(with e: NSEvent) { if zoom == 1 { super.mouseEntered(with: e) } }
         override func mouseExited(with e: NSEvent) { if zoom == 1 { super.mouseExited(with: e) } }
     }
