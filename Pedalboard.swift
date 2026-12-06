@@ -572,7 +572,7 @@ struct BoardRouteChip: View {
                 }
                 .buttonStyle(.plain).help(item.bypassed ? "Turn on" : "Bypass")
                 Text(item.plugin.name).font(.system(size: 11, weight: .semibold)).lineLimit(1)
-                    .foregroundColor(item.bypassed ? .white.opacity(0.5) : .white).strikethrough(item.bypassed)
+                    .foregroundColor(item.bypassed ? .white.opacity(0.5) : .white)
             }
             .padding(.horizontal, 9).padding(.vertical, 5)
             .background(RoundedRectangle(cornerRadius: 6).fill(Color.black.opacity(0.55)))
