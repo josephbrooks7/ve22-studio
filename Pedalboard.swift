@@ -915,9 +915,10 @@ extension Pedalboard {
             }
             say("each plug-in sits in a pedal casing with a footswitch", wrapped, "pedals \(pedals.count)")
             // Picture of the board.
-            let top = NSScreen.screens.first?.frame.maxY ?? 0
-            let cgRect = CGRect(x: w.frame.minX, y: top - w.frame.maxY, width: w.frame.width, height: w.frame.height)
-            if let cg = CGWindowListCreateImage(cgRect, [.optionOnScreenOnly], kCGNullWindowID, [.bestResolution]) {
+            // Only the board and its plug-ins' windows: never anything else on the screen.
+            let ids = ([w] + (w.childWindows ?? [])).map { CGWindowID($0.windowNumber) }
+            let array = ids.map { UnsafeRawPointer(bitPattern: UInt($0))! } as CFArray
+            if let cg = CGImage(windowListFromArrayScreenBounds: .null, windowArray: array, imageOption: [.boundsIgnoreFraming]) {
                 let url = FileManager.default.temporaryDirectory.appendingPathComponent("ve22-board.png")
                 if let d = NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:]) { try? d.write(to: url) }
                 print("{\"boardPicture\": \"\(url.path)\"}")
