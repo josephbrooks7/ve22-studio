@@ -114,20 +114,22 @@ enum PluginSizing {
     /// their own size for it (only when the screen can't fit them). Tune here.
     static let standardSize = NSSize(width: 1100, height: 700)
     static let percents = [50, 75, 100, 125, 150, 200, 300]
-    /// Standard size for plug-ins the app enlarges by magnifying (CLA-76, UADx, Auto-Tune Pro…): fitted into this
-    /// box, bigger or smaller (CLA-76 739x266 → 125 %, Auto-Tune Pro 961x601 → 90 %, as chosen Dec 5). Tune here.
-    static let magnifiedBox = NSSize(width: 924, height: 541)
     /// Default sizes chosen by the user for particular plug-ins (Dec 5), matched by name; any plug-in can get its own
     /// with the size menu's "Make this size the default" (saved in its profile as "default").
-    static let chosenDefaults: [(String, Int)] = [("CLA-76", 125), ("Auto-Tune Pro", 90), ("Abbey Road Chambers", 113)]
+    static let chosenDefaults: [(String, Int)] = [("CLA-76", 125), ("Auto-Tune Pro", 90), ("Abbey Road Chambers", 113), ("NS1", 145)]
     static func chosenDefault(_ plugin: String) -> CGFloat? {
         if let v = PluginProfiles.value(plugin, "default"), let p = Int(v) { return CGFloat(p) / 100 }
         let name = PluginProfiles.all[plugin]?.name ?? ""
         return chosenDefaults.first { name.hasPrefix($0.0) }.map { CGFloat($0.1) / 100 }
     }
+    /// Default scale for an enlarged plug-in from its shape: fitted to the sizes the user chose (CLA-76 739x266 → 125 %,
+    /// Auto-Tune Pro 961x601 → 90 %, Abbey Road Chambers 732x600 → 113 %, NS1 345x500 → 145 %; within ~6 %).
+    /// Wider and bigger plug-ins get less, small and tall ones more. 50–300 %.
     static func magnifiedFit(_ n: NSSize) -> CGFloat {
-        min(max(magnifyRange.lowerBound, min(magnifiedBox.width / n.width, magnifiedBox.height / n.height)), magnifyRange.upperBound)
+        let s = 53.78 * pow(Double(n.width), -0.3959) * pow(Double(n.height), -0.2062)
+        return min(max(magnifyRange.lowerBound, CGFloat(s)), magnifyRange.upperBound)
     }
+
 
     enum Mode: String { case sharp, magnify, native }
     enum Choice: Equatable {
@@ -1790,7 +1792,7 @@ extension PluginWindows {
                 say("standard size: no plug-in smaller than its own size, all brought up to the box", true, stageShares.joined(separator: "; "))
                 let cla = PluginSizing.scale(native: NSSize(width: 739, height: 266), mode: .native, choice: .matchPedal, plugin: "test-cla76")
                 let at = PluginSizing.scale(native: NSSize(width: 961, height: 601), mode: .magnify, choice: .matchPedal, plugin: "test-autotune")
-                say("standard size for enlarged plug-ins: CLA-76 about 125 %, Auto-Tune Pro about 90 %", abs(cla - 1.25) < 0.01 && abs(at - 0.90) < 0.01,
+                say("standard size for enlarged plug-ins from their shape: CLA-76 about 125 %, Auto-Tune Pro about 95 %", abs(cla - 1.24) < 0.02 && abs(at - 0.95) < 0.02,
                     "CLA-76 \(Int((cla * 100).rounded())) %, Auto-Tune Pro \(Int((at * 100).rounded())) %")
                 PluginProfiles.set("test-chosen", "default", "113")
                 let chosen = PluginSizing.scale(native: NSSize(width: 732, height: 600), mode: .native, choice: .matchPedal, plugin: "test-chosen")

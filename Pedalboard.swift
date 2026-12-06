@@ -191,6 +191,21 @@ final class BoardArea: NSView {
     var onLayout: (() -> Void)?
     var onDrop: ((String, NSPoint) -> Bool)?
     var markers: [NSRect] = [] { didSet { needsDisplay = true } }
+    /// Each plug-in as a pedal: its casing, footswitch and light, drawn round the plug-in's own window.
+    struct Pedal {
+        let id: UUID
+        let name: String
+        let on: Bool
+        let hue: CGFloat
+        let casing: NSRect
+        let footswitch: NSRect
+        let light: NSRect
+        let label: NSRect
+    }
+    var pedals: [Pedal] = [] { didSet { needsDisplay = true } }
+    /// Rails across the board under each row of pedals (Row) or column (Rack).
+    var rails: [NSRect] = [] { didSet { needsDisplay = true } }
+    var onToggle: ((UUID) -> Void)?
     var empty = true { didSet { if oldValue != empty { needsDisplay = true } } }
 
     override init(frame: NSRect) {
@@ -210,6 +225,8 @@ final class BoardArea: NSView {
         NSColor.white.withAlphaComponent(0.018).setFill()
         var y: CGFloat = 0
         while y < b.height { NSRect(x: 0, y: y, width: b.width, height: 1).fill(); y += 3 }
+        for r in rails { drawRail(r) }
+        for p in pedals { drawPedal(p) }
         for r in markers { drawPedalMarker(r) }
         if empty {
             let text = NSAttributedString(string: "Click or drag plug-ins from the browser to put them on the board",
@@ -218,6 +235,68 @@ final class BoardArea: NSView {
             let s = text.size()
             text.draw(at: NSPoint(x: b.midX - s.width / 2, y: b.midY - s.height / 2))
         }
+    }
+
+    /// A pedalboard rail: a brushed bar with mounting slots.
+    private func drawRail(_ r: NSRect) {
+        NSGradient(colors: [NSColor(white: 0.30, alpha: 1), NSColor(white: 0.16, alpha: 1), NSColor(white: 0.24, alpha: 1)])?
+            .draw(in: NSBezierPath(roundedRect: r, xRadius: 3, yRadius: 3), angle: -90)
+        NSColor.black.withAlphaComponent(0.55).setFill()
+        var x = r.minX + 18
+        while x < r.maxX - 30 {
+            NSBezierPath(roundedRect: NSRect(x: x, y: r.midY - 2, width: 26, height: 4), xRadius: 2, yRadius: 2).fill()
+            x += 46
+        }
+    }
+
+    /// A pedal's casing round the plug-in: painted metal in the maker's colour, four screws, the name, a light that
+    /// glows while it's on, and a footswitch (click it to turn the plug-in on or off).
+    private func drawPedal(_ p: Pedal) {
+        let body = NSBezierPath(roundedRect: p.casing, xRadius: 12, yRadius: 12)
+        NSGraphicsContext.saveGraphicsState()
+        let shadow = NSShadow(); shadow.shadowColor = NSColor.black.withAlphaComponent(0.7); shadow.shadowBlurRadius = 10
+        shadow.shadowOffset = NSSize(width: 0, height: -4); shadow.set()
+        NSColor(calibratedHue: p.hue, saturation: 0.45, brightness: p.on ? 0.42 : 0.26, alpha: 1).setFill()
+        body.fill()
+        NSGraphicsContext.restoreGraphicsState()
+        NSGradient(colors: [NSColor.white.withAlphaComponent(0.16), NSColor.clear, NSColor.black.withAlphaComponent(0.28)])?.draw(in: body, angle: -90)
+        NSColor.white.withAlphaComponent(0.14).setStroke(); body.lineWidth = 1; body.stroke()
+        for (x, y) in [(p.casing.minX + 9, p.casing.minY + 9), (p.casing.maxX - 9, p.casing.minY + 9),
+                       (p.casing.minX + 9, p.casing.maxY - 9), (p.casing.maxX - 9, p.casing.maxY - 9)] {
+            let r = NSRect(x: x - 3, y: y - 3, width: 6, height: 6)
+            NSGradient(starting: NSColor(white: 0.75, alpha: 1), ending: NSColor(white: 0.3, alpha: 1))?.draw(in: NSBezierPath(ovalIn: r), angle: -60)
+        }
+        // Name.
+        let name = NSAttributedString(string: p.name.uppercased(), attributes: [
+            .font: NSFont.systemFont(ofSize: 10, weight: .heavy), .foregroundColor: NSColor.white.withAlphaComponent(p.on ? 0.92 : 0.5),
+            .kern: 0.6])
+        let ns = name.size()
+        if ns.width <= p.label.width {
+            name.draw(at: NSPoint(x: p.label.midX - ns.width / 2, y: p.label.midY - ns.height / 2))
+        } else {
+            name.draw(with: p.label, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+        }
+        // Light.
+        let led = NSBezierPath(ovalIn: p.light)
+        if p.on {
+            NSGraphicsContext.saveGraphicsState()
+            let glow = NSShadow(); glow.shadowColor = NSColor.systemRed; glow.shadowBlurRadius = 8; glow.set()
+            NSColor(red: 1, green: 0.18, blue: 0.15, alpha: 1).setFill(); led.fill()
+            NSGraphicsContext.restoreGraphicsState()
+        } else {
+            NSColor(red: 0.3, green: 0.05, blue: 0.05, alpha: 1).setFill(); led.fill()
+        }
+        // Footswitch: a chrome stomp button.
+        let f = p.footswitch
+        NSGradient(starting: NSColor(white: 0.85, alpha: 1), ending: NSColor(white: 0.28, alpha: 1))?.draw(in: NSBezierPath(ovalIn: f), angle: -70)
+        NSGradient(starting: NSColor(white: 0.45, alpha: 1), ending: NSColor(white: 0.9, alpha: 1))?.draw(in: NSBezierPath(ovalIn: f.insetBy(dx: f.width * 0.16, dy: f.height * 0.16)), angle: -70)
+    }
+
+    override func mouseDown(with e: NSEvent) {
+        let pt = convert(e.locationInWindow, from: nil)
+        if let p = pedals.first(where: { $0.footswitch.insetBy(dx: -6, dy: -6).contains(pt) || $0.light.insetBy(dx: -4, dy: -4).contains(pt) }) {
+            onToggle?(p.id)
+        } else { super.mouseDown(with: e) }
     }
 
     /// Where the VE-22 sits in the chain: a red strip with its name.
@@ -272,20 +351,20 @@ final class Pedalboard: NSObject, ObservableObject, NSWindowDelegate {
     private(set) var window: NSWindow?
     private weak var m: Studio?
 
-    private struct Entry {
+    fileprivate struct Entry {
         let window: NSWindow
         var resizes = 0
         var frame: PluginFrameView? { window.contentViewController?.view as? PluginFrameView }
         var native: NSSize { frame?.native ?? NSSize(width: 420, height: 520) }
         /// Plug-ins that size themselves (Waves) keep the size set in their own menu: the board can't change it.
         var selfSized: Bool
-        /// How far it may grow: ones that redraw 2.5 ×, magnified 2 ×, own-size ones not at all.
+        /// How far it may grow: ones that redraw 2.5 ×, the rest (magnified, or enlarged on the GPU like Waves) 2 ×.
         var cap: CGFloat {
             guard let f = frame else { return 1.6 }
-            return f.mode == .sharp ? 2.5 : (f.mode == .magnify ? 2 : 1)
+            return f.mode == .sharp ? 2.5 : 2
         }
     }
-    private var entries: [UUID: Entry] = [:]
+    fileprivate(set) var entries: [UUID: Entry] = [:]
     private var loading: Set<UUID> = []
     private var failed: Set<UUID> = []
     private var subscriptions: Set<AnyCancellable> = []
@@ -298,7 +377,10 @@ final class Pedalboard: NSObject, ObservableObject, NSWindowDelegate {
         m = studio
         if let w = window { w.makeKeyAndOrderFront(nil); sync(); return }
         let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 860)
-        let w = NSWindow(contentRect: screen.insetBy(dx: 24, dy: 24), styleMask: [.titled, .closable, .miniaturizable, .resizable],
+        // A comfortable size, not the whole screen (Dec 5: it opened too big); you can make it bigger.
+        let size = NSSize(width: min(screen.width - 48, max(900, screen.width * 0.72)), height: min(screen.height - 48, max(520, screen.height * 0.62)))
+        let start = NSRect(x: screen.midX - size.width / 2, y: screen.midY - size.height / 2, width: size.width, height: size.height).integral
+        let w = NSWindow(contentRect: start, styleMask: [.titled, .closable, .miniaturizable, .resizable],
                          backing: .buffered, defer: false)
         w.title = "Pedalboard"
         w.appearance = NSAppearance(named: .darkAqua)
@@ -308,10 +390,15 @@ final class Pedalboard: NSObject, ObservableObject, NSWindowDelegate {
         w.minSize = NSSize(width: 720, height: 420)
         w.delegate = self
         w.contentView = NSHostingView(rootView: PedalboardView(m: studio, board: self))
-        w.setFrame(screen.insetBy(dx: 24, dy: 24), display: false)
-        w.setFrameAutosaveName("VE22Pedalboard")
+        w.setFrame(start, display: false)
+        // A new name: the old one remembered the full-screen size. Your own resizing is kept from now on.
+        w.setFrameAutosaveName("VE22Pedalboard2")
         area.onLayout = { [weak self] in self?.relayout() }
         area.onDrop = { [weak self] text, point in self?.drop(text, at: point) ?? false }
+        area.onToggle = { [weak self] id in
+            guard let m = self?.m, let item = m.chain.first(where: { $0.id == id }) else { return }
+            m.setBypass(id, !item.bypassed)
+        }
         window = w
         // Any change to the chain (added, removed, moved, bypassed, the VE-22 moved) shows on the board.
         studio.$chain.map { _ in () }.merge(with: studio.$chainLayout.map { _ in () }, studio.$pedalInChain.map { _ in () })
@@ -423,7 +510,10 @@ final class Pedalboard: NSObject, ObservableObject, NSWindowDelegate {
     func relayout() {
         guard let w = window, let m = m, area.window === w else { return }
         let row = layout == .row
-        let pad: CGFloat = 22, gap: CGFloat = 14, mark: CGFloat = row ? 40 : 30
+        // Each plug-in sits in a pedal casing: a margin round it and a footswitch strip (below in a Row, at the
+        // left in a Rack). Every plug-in scales (Waves too, enlarged or shrunk on the GPU) so they all fit at once.
+        let pad: CGFloat = 26, gap: CGFloat = 18, mark: CGFloat = row ? 40 : 30
+        let edge: CGFloat = 12, foot: CGFloat = row ? 62 : 74
         let box = area.bounds.insetBy(dx: pad, dy: pad)
         let seq = Self.sequence(m).filter { c in
             if c.cell == Studio.pedalCell { return true }
@@ -431,39 +521,77 @@ final class Pedalboard: NSObject, ObservableObject, NSWindowDelegate {
             return entries[id] != nil
         }
         area.empty = !seq.contains { $0.cell != Studio.pedalCell } && loading.isEmpty
-        guard box.width > 60, box.height > 60 else { return }
+        guard box.width > 120, box.height > 120 else { return }
 
+        /// The plug-in's own drawing at common height (Row) or width (Rack) `t`.
         func size(_ cell: String, _ t: CGFloat) -> NSSize {
             guard let id = UUID(uuidString: cell), let e = entries[id] else {
                 return row ? NSSize(width: mark, height: t) : NSSize(width: t, height: mark)
             }
             let n = e.native
-            if e.selfSized { return n }
-            let k = min(e.cap, row ? t / max(1, n.height) : t / max(1, n.width))
+            let k = max(0.3, min(e.cap, row ? t / max(1, n.height) : t / max(1, n.width)))
             return NSSize(width: (n.width * k).rounded(), height: (n.height * k).rounded())
         }
-        func length(_ t: CGFloat) -> CGFloat {
-            seq.reduce(0) { $0 + (row ? size($1.cell, t).width : size($1.cell, t).height) } + gap * CGFloat(max(0, seq.count - 1))
+        /// The whole pedal (casing included) along the board.
+        func span(_ cell: String, _ t: CGFloat) -> CGFloat {
+            let z = size(cell, t)
+            guard cell != Studio.pedalCell else { return row ? z.width : z.height }
+            return row ? z.width + 2 * edge : z.height + 2 * edge
         }
-        // The biggest common height (Row) or width (Rack) that fits: found by halving.
+        func length(_ t: CGFloat) -> CGFloat { seq.reduce(0) { $0 + span($1.cell, t) } + gap * CGFloat(max(0, seq.count - 1)) }
         let room = row ? box.width : box.height
-        var lo: CGFloat = 40, hi: CGFloat = row ? box.height : box.width
+        // Across: the plug-in plus its casing and footswitch strip.
+        let across = row ? box.height - 2 * edge - foot : box.width - 2 * edge - foot
+        var lo: CGFloat = 40, hi: CGFloat = max(41, across)
         if length(hi) <= room { lo = hi } else {
             for _ in 0..<26 { let mid = (lo + hi) / 2; if length(mid) <= room { lo = mid } else { hi = mid } }
         }
         let t = lo.rounded(.down)
         var cursor = (row ? box.minX : box.minY) + max(0, (room - length(t)) / 2)
-        var markers: [NSRect] = []
+        var markers: [NSRect] = [], pedals: [BoardArea.Pedal] = []
         placed = []
+        // The pedals' common footprint across the board, centred.
+        let block = t + 2 * edge + foot
+        let start = row ? box.midY - block / 2 : box.midX - block / 2
         for s in seq {
             let z = size(s.cell, t)
-            let r = (row ? NSRect(x: cursor, y: box.midY - z.height / 2, width: z.width, height: z.height)
-                         : NSRect(x: box.midX - z.width / 2, y: cursor, width: z.width, height: z.height)).integral
-            cursor += (row ? z.width : z.height) + gap
-            placed.append((s.cell, r))
-            guard let id = UUID(uuidString: s.cell), let e = entries[id] else { markers.append(r); continue }
-            // Own-size plug-ins smaller than built-in: magnified down. Sharp ones redraw smaller themselves.
-            if let f = e.frame { f.boardOverride = (f.mode == .native && !e.selfSized && r.height < f.native.height - 1) ? .magnify : nil }
+            if s.cell == Studio.pedalCell || UUID(uuidString: s.cell).flatMap({ entries[$0] }) == nil {
+                let r = (row ? NSRect(x: cursor, y: start, width: z.width, height: block)
+                             : NSRect(x: start, y: cursor, width: block, height: z.height)).integral
+                cursor += (row ? z.width : z.height) + gap
+                placed.append((s.cell, r))
+                markers.append(r)
+                continue
+            }
+            guard let id = UUID(uuidString: s.cell), let e = entries[id] else { continue }
+            let casing: NSRect, plugin: NSRect, footRect: NSRect
+            if row {
+                casing = NSRect(x: cursor, y: start, width: z.width + 2 * edge, height: block)
+                plugin = NSRect(x: casing.minX + edge + (t - z.height == 0 ? 0 : 0), y: casing.minY + edge + (t - z.height) / 2, width: z.width, height: z.height)
+                footRect = NSRect(x: casing.minX, y: casing.maxY - foot, width: casing.width, height: foot)
+            } else {
+                casing = NSRect(x: start, y: cursor, width: block, height: z.height + 2 * edge)
+                plugin = NSRect(x: casing.minX + foot + edge + (t - z.width) / 2, y: casing.minY + edge, width: z.width, height: z.height)
+                footRect = NSRect(x: casing.minX, y: casing.minY, width: foot, height: casing.height)
+            }
+            cursor += (row ? casing.width : casing.height) + gap
+            let r = plugin.integral
+            placed.append((s.cell, casing.integral))
+            let item = m.chain.first { $0.id == id }
+            let sw: CGFloat = min(34, foot * 0.55)
+            let footswitch = row ? NSRect(x: footRect.midX - sw / 2, y: footRect.maxY - sw - 10, width: sw, height: sw)
+                                 : NSRect(x: footRect.midX - sw / 2, y: footRect.maxY - sw - 14, width: sw, height: sw)
+            let light = row ? NSRect(x: footRect.midX - 4, y: footRect.minY + 6, width: 8, height: 8)
+                            : NSRect(x: footRect.midX - 4, y: footRect.minY + 14, width: 8, height: 8)
+            let label = row ? NSRect(x: footRect.minX + 8, y: light.maxY + 2, width: footRect.width - 16, height: 14)
+                            : NSRect(x: footRect.minX + 4, y: light.maxY + 6, width: footRect.width - 8, height: max(14, footswitch.minY - light.maxY - 10))
+            pedals.append(BoardArea.Pedal(id: id, name: item?.plugin.name ?? "", on: !(item?.bypassed ?? false),
+                                          hue: Self.hue(item?.plugin.vendor ?? ""), casing: casing.integral,
+                                          footswitch: footswitch.integral, light: light, label: label))
+            // Own-size plug-ins that aren't GPU-enlarged (Waves is): magnified to their place by the window.
+            if let f = e.frame {
+                f.boardOverride = (f.mode == .native && !f.gpuMagnify && abs(r.height - f.native.height) > 1) ? .magnify : nil
+            }
             let frame = w.convertToScreen(area.convert(r, to: nil))
             if abs(e.window.frame.minX - frame.minX) > 0.5 || abs(e.window.frame.minY - frame.minY) > 0.5
                 || abs(e.window.frame.width - frame.width) > 0.5 || abs(e.window.frame.height - frame.height) > 0.5 {
@@ -471,6 +599,19 @@ final class Pedalboard: NSObject, ObservableObject, NSWindowDelegate {
             }
         }
         area.markers = markers
+        area.pedals = pedals
+        // Rails under the pedals.
+        area.rails = row ? [NSRect(x: box.minX - 10, y: start + block * 0.22, width: box.width + 20, height: 12),
+                            NSRect(x: box.minX - 10, y: start + block * 0.72, width: box.width + 20, height: 12)]
+                         : [NSRect(x: start + block * 0.25, y: box.minY - 10, width: 12, height: box.height + 20),
+                            NSRect(x: start + block * 0.75, y: box.minY - 10, width: 12, height: box.height + 20)]
+    }
+
+    /// The maker's colour for a pedal's casing (same for every plug-in from one maker).
+    static func hue(_ vendor: String) -> CGFloat {
+        var h: UInt32 = 7
+        for b in vendor.utf8 { h = h &* 31 &+ UInt32(b) }
+        return CGFloat(h % 360) / 360
     }
 
     // MARK: Drops on the board
@@ -698,5 +839,87 @@ struct PluginArtThumb: View {
             }
         }
         .frame(width: 34, height: 24)
+    }
+}
+
+// MARK: - --boardtest
+
+extension Pedalboard {
+    /// The board with two non-Waves plug-ins (Waves stays out of automatic runs): the window opens at a moderate size,
+    /// every plug-in fits on the board at once without overlapping, each sits in a pedal casing, and clicking a
+    /// footswitch turns its plug-in off and on. Test runs never save the chain or profiles.
+    static func selfTest() {
+        let m = Studio.shared
+        PluginProfiles.overrideURL = FileManager.default.temporaryDirectory.appendingPathComponent("ve22-boardtest-profiles.json")
+        NSApp.setActivationPolicy(.accessory)
+        var failures = 0
+        func say(_ check: String, _ pass: Bool, _ detail: String) {
+            if !pass { failures += 1 }
+            print("{\"check\": \"\(check)\", \"pass\": \(pass), \"detail\": \"\(detail)\"}")
+            fflush(stdout)
+        }
+        func after(_ t: Double, _ f: @escaping () -> Void) { DispatchQueue.main.asyncAfter(deadline: .now() + t, execute: f) }
+        let list: [(String, String, UInt32, UInt32, UInt32)] = [("Pro-Q 3", "FabFilter", 1635085670, 1179726704, 1180787270),
+                                                                 ("MJUCjr", "Klanghelm", 1635083896, 1296717162, 1265387629)]
+        let items = list.map { n, v, t, s, mf in
+            VE22ChainItem(plugin: VE22Plugin(format: .au, name: n, vendor: v, version: "", category: "", path: nil,
+                                             auType: t, auSubtype: s, auManufacturer: mf, hostable: true), position: .before)
+        }
+        m.chain = items
+        m.chainLayout = items.map { $0.id.uuidString }
+        let board = Pedalboard.shared
+        board.open(m)
+        after(7) {
+            guard let w = board.window else { say("board opens", false, "no window"); print("{\"done\": true, \"failures\": \(failures + 1)}"); fflush(stdout); _exit(1) }
+            let v = NSScreen.main?.visibleFrame ?? .zero
+            say("the board opens at a moderate size, not the whole screen", w.frame.width <= v.width * 0.8 && w.frame.height <= v.height * 0.8,
+                "window \(Int(w.frame.width))x\(Int(w.frame.height)) on a screen \(Int(v.width))x\(Int(v.height))")
+            let area = w.convertToScreen(board.area.convert(board.area.bounds, to: nil))
+            let frames = board.entries.values.map { $0.window.frame }
+            var overlap = false
+            for a in frames.indices { for b in frames.indices where b > a && frames[a].insetBy(dx: 1, dy: 1).intersects(frames[b]) { overlap = true } }
+            let inside = frames.allSatisfy { area.insetBy(dx: -1, dy: -1).contains($0) }
+            say("every plug-in is on the board at once, none overlapping", frames.count == items.count && inside && !overlap,
+                "plug-ins \(frames.count)/\(items.count), inside the board \(inside), overlapping \(overlap), sizes \(frames.map { "\(Int($0.width))x\(Int($0.height))" })")
+            let pedals = board.area.pedals
+            let wrapped = pedals.count == items.count && pedals.allSatisfy { p in
+                guard let e = board.entries[p.id] else { return false }
+                let r = board.area.convert(w.convertFromScreen(e.window.frame), from: nil)
+                return p.casing.insetBy(dx: -1, dy: -1).contains(r) && p.casing.contains(p.footswitch) && !r.intersects(p.footswitch)
+            }
+            say("each plug-in sits in a pedal casing with a footswitch", wrapped, "pedals \(pedals.count)")
+            // Picture of the board.
+            if let cg = CGWindowListCreateImage(.null, [.optionIncludingWindow], CGWindowID(w.windowNumber), [.boundsIgnoreFraming]) {
+                let url = FileManager.default.temporaryDirectory.appendingPathComponent("ve22-board.png")
+                if let d = NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:]) { try? d.write(to: url) }
+                print("{\"boardPicture\": \"\(url.path)\"}")
+            }
+            // Footswitch: a real click on the first pedal's switch turns it off, another turns it back on.
+            guard let p = pedals.first else { print("{\"done\": true, \"failures\": \(failures)}"); fflush(stdout); _exit(failures == 0 ? 0 : 1) }
+            func click() {
+                let wp = board.area.convert(NSPoint(x: p.footswitch.midX, y: p.footswitch.midY), to: nil)
+                for t in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                    if let e = NSEvent.mouseEvent(with: t, location: wp, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                                  windowNumber: w.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: t == .leftMouseDown ? 1 : 0) {
+                        w.sendEvent(e)
+                    }
+                }
+            }
+            click()
+            after(0.5) {
+                let off = m.chain.first { $0.id == p.id }?.bypassed ?? false
+                click()
+                after(0.5) {
+                    let on = !(m.chain.first { $0.id == p.id }?.bypassed ?? true)
+                    say("clicking a pedal's footswitch turns the plug-in off and on", off && on, "after one click bypassed \(off), after two on \(on)")
+                    w.close()
+                    after(0.5) {
+                        print("{\"done\": true, \"failures\": \(failures)}")
+                        fflush(stdout)
+                        _exit(failures == 0 ? 0 : 1)
+                    }
+                }
+            }
+        }
     }
 }

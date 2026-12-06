@@ -3403,7 +3403,7 @@ final class Studio: ObservableObject {
     static let silentTests: Bool = {
         let args = CommandLine.arguments
         let testFlags = ["--selftest", "--checklist", "--chaintest", "--plugintest", "--plugintest-all", "--plugintest-one",
-                         "--plugintest-chain", "--plugintest-list", "--sizecheck-list", "--sizecheck-one", "--freezetest", "--hovertest", "--plugwintest", "--feedbacktest", "--noisetest", "--outputtest", "--livetest"]
+                         "--plugintest-chain", "--plugintest-list", "--sizecheck-list", "--sizecheck-one", "--freezetest", "--hovertest", "--plugwintest", "--boardtest", "--feedbacktest", "--noisetest", "--outputtest", "--livetest"]
         return testFlags.contains(where: args.contains) && !args.contains("--with-sound")
     }()
 

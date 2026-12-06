@@ -40,6 +40,10 @@ import UniformTypeIdentifiers
         if CommandLine.arguments.contains("--plugwintest") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { PluginWindows.selfTest() }
         }
+        // `VE22Studio --boardtest`: the Pedalboard with FabFilter Pro-Q 3 and Klanghelm MJUCjr (not saved).
+        if CommandLine.arguments.contains("--boardtest") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { Pedalboard.selfTest() }
+        }
         // `VE22Studio --sizecheck-list` / `--sizecheck-one ID`: how each plug-in can be resized, learnt and saved
         // (scripts/size-check.py runs one launch per plug-in). The check window shows briefly, top left.
         if CommandLine.arguments.contains("--sizecheck-list") {

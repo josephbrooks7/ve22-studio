@@ -261,6 +261,8 @@ Results are also uploaded to Supabase project `ihtmurlzfwlwzxrmwtqt`, table
   forget all window settings, a report.
 - Waves (Dec 5): always GPU magnify (`fixed`), never asked to redraw: NS1 and Abbey Road Chambers accepted a bigger
   frame without drawing bigger, CLA-76 refused one. A Waves profile saved as "sharp" is corrected on open.
-- Default size: enlarged plug-ins (magnify / native) fit `PluginSizing.magnifiedBox` 924 × 541 (CLA-76 125 %,
-  Auto-Tune Pro 90 %, chosen by the user); every default is capped to `defaultSpace` (left of the Output panel,
-  `OutputAnchor`) and placed centred on the pedal, moved left only as needed. Resizing afterwards is free.
+- Default size: enlarged plug-ins (magnify / native) use `PluginSizing.magnifiedFit` (a shape rule fitted to the
+  user's picks: CLA-76 125 %, Auto-Tune Pro 90 %, Abbey Road Chambers 113 %, NS1 145 %, which are also exact
+  `chosenDefaults`); "Make this size the default" in the size menu saves one per plug-in (profile "default"). Every
+  default is capped to `defaultSpace` (left of the Output panel, `OutputAnchor`) and placed centred on the pedal,
+  moved left only as needed. Resizing afterwards is free.
