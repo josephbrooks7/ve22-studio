@@ -1202,6 +1202,7 @@ enum PluginWindows {
             PluginSizing.saveChoice(f.key, nil)
             PluginLog.note("size back to default on close: \(f.name)")
         }
+        let gpuDrawn = frames[id]?.gpuMagnify ?? false
         frames[id]?.uninstall()
         frames[id] = nil
         if open[id] === w { open[id] = nil }
@@ -1212,6 +1213,13 @@ enum PluginWindows {
         tiled.removeAll { $0 === w }
         if tiled.isEmpty { stopWatchingOutside() }
         if !Studio.silentTests { Studio.shared.captureChainStates() }
+        // A GPU-drawn plug-in (Waves) only draws its first window: every later window of the same loaded copy came
+        // up black (Doubler4, Dec 5, even with a fresh view each time). When the copy is only for this window (not
+        // the one playing audio), it's let go once its settings are saved, so the next window gets a new copy.
+        if gpuDrawn {
+            let live = Studio.shared.beforeChain?.slot(for: id) != nil || Studio.shared.afterChain?.slot(for: id) != nil
+            if live { PluginLog.note("kept (playing audio): \(w.title)") } else { PluginEditors.release(id); PluginLog.note("released its copy for a fresh one next time: \(w.title)") }
+        }
         // Let the window go after AppKit finishes closing it.
         DispatchQueue.main.async { w.contentViewController = nil }
         PluginLog.note("close: \(w.title) (\(open.count) open)")

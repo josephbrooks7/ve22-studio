@@ -575,6 +575,12 @@ enum PluginEditors {
         units[id] = nil
     }
 
+    /// Lets go of the copy loaded just for a window (its settings are already saved in the chain).
+    static func release(_ id: UUID) {
+        if let unit = units[id], unit.renderResourcesAllocated { unit.deallocateRenderResources() }
+        units[id] = nil
+    }
+
     static func forgetAll() {
         for id in Array(units.keys) { forget(id) }
     }
