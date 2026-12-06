@@ -828,6 +828,7 @@ struct OutputSection: View {
                     .background(RoundedRectangle(cornerRadius: 14).fill(Face.plate))
                 LivePanel(m: m)
                 RecordPanel(m: m)
+                DAWSendPanel(m: m)
             }
         }
     }

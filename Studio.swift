@@ -343,7 +343,7 @@ final class Studio: ObservableObject {
     @Published var running = false
     @Published var checks = 0
     @Published var replies = 0
-    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.46"
+    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.47"
     let updateURL = "https://github.com/josephbrooks7/ve22-studio/releases/latest/download/manifest.json"
     @Published var updateStatus = "No release feed configured"
     private var connectionMonitor: AnyCancellable?
@@ -3404,7 +3404,7 @@ final class Studio: ObservableObject {
     static let silentTests: Bool = {
         let args = CommandLine.arguments
         let testFlags = ["--selftest", "--checklist", "--chaintest", "--plugintest", "--plugintest-all", "--plugintest-one",
-                         "--plugintest-chain", "--plugintest-list", "--sizecheck-list", "--sizecheck-one", "--freezetest", "--hovertest", "--plugwintest", "--boardtest", "--feedbacktest", "--noisetest", "--outputtest", "--livetest"]
+                         "--plugintest-chain", "--plugintest-list", "--sizecheck-list", "--sizecheck-one", "--freezetest", "--hovertest", "--plugwintest", "--boardtest", "--dawsendtest", "--feedbacktest", "--noisetest", "--outputtest", "--livetest"]
         return testFlags.contains(where: args.contains) && !args.contains("--with-sound")
     }()
 
