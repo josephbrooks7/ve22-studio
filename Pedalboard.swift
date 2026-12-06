@@ -375,6 +375,9 @@ final class Pedalboard: NSObject, ObservableObject, NSWindowDelegate {
     private var placed: [(cell: String, rect: NSRect)] = []
 
     var isOpen: Bool { window != nil }
+    /// Whether this plug-in is on the board (loaded or loading).
+    func shows(_ id: UUID) -> Bool { entries[id] != nil || loading.contains(id) }
+    func bringForward() { window?.makeKeyAndOrderFront(nil) }
 
     func open(_ studio: Studio) {
         m = studio

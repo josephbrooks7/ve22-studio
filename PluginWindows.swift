@@ -329,6 +329,10 @@ final class PluginFrameView: NSView {
         private(set) var zoom: CGFloat = 1
         weak var target: NSView?
         private var tracking: NSView?
+        /// True while an event is being handed to the plug-in. A plug-in view that doesn't handle a click passes it
+        /// up to its parent, which is this view: forwarding it again looped until the app crashed (Waves Doubler4
+        /// on the Pedalboard, Dec 5). Such a bounced event is dropped.
+        private var forwarding = false
         private var area: NSTrackingArea?
 
         func setZoom(_ z: CGFloat, plugin: NSView?) {
@@ -400,6 +404,10 @@ final class PluginFrameView: NSView {
                 t = p.hitTest(inStage) ?? p
                 if begin { tracking = t }
             } else { t = tracking ?? p }
+            // Never send it to ourselves or back into a forward already under way.
+            guard !forwarding, t !== self else { if end { tracking = nil }; return }
+            forwarding = true
+            defer { forwarding = false }
             if let ev = moved(e, to: winPt) { send(t, ev) }
             if end { tracking = nil }
         }
@@ -1579,6 +1587,14 @@ extension PluginWindows {
             override func mouseDragged(with e: NSEvent) { drags += 1 }
             override func mouseUp(with e: NSEvent) { ups += 1 }
         }
+        /// Passes every click up to its parent, as some Waves views do.
+        final class PassUp: NSView {
+            var downs = 0
+            override var wantsUpdateLayer: Bool { true }
+            override func updateLayer() { layer?.backgroundColor = NSColor.systemGreen.cgColor }
+            override func mouseDown(with e: NSEvent) { downs += 1; super.mouseDown(with: e) }
+            override func mouseUp(with e: NSEvent) { super.mouseUp(with: e) }
+        }
         func gpuZoomTest(_ then: @escaping () -> Void) {
             let key = "test-gpu-zoom"
             PluginProfiles.set(key, "fixed", "1")
@@ -1626,9 +1642,26 @@ extension PluginWindows {
                 say("GPU magnify: clicks and drags reach the plug-in where they look", abs(got.x - 100) < 1.5 && abs(got.y - 50) < 1.5 && rec.drags == 1 && rec.ups == 1,
                     "clicked frame point 200,100 → plug-in got \(Int(got.x)),\(Int(got.y)) (expected 100,50), drags \(rec.drags), releases \(rec.ups)")
                 f.uninstall()
-                w.close()
-                PluginProfiles.reset(key)
-                then()
+                // A plug-in that passes clicks back up (Waves): the click reaches it once and doesn't loop (crashed Dec 5).
+                let up = PassUp(frame: NSRect(x: 0, y: 0, width: 300, height: 150)); up.wantsLayer = true
+                let c2 = NSViewController(); c2.view = up; c2.preferredContentSize = up.frame.size
+                holder.addChild(c2)
+                f.install(c2)
+                after(0.5) {
+                    let wp2 = f.stage.convert(NSPoint(x: 200, y: 100), to: nil)
+                    for t in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                        if let e = NSEvent.mouseEvent(with: t, location: wp2, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                                      windowNumber: w.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: t == .leftMouseDown ? 1 : 0) {
+                            w.sendEvent(e)
+                        }
+                    }
+                    say("GPU magnify: a plug-in that passes clicks back up gets each click once, no loop", up.downs == 1,
+                        "clicks received \(up.downs) (expected 1)")
+                    f.uninstall()
+                    w.close()
+                    PluginProfiles.reset(key)
+                    then()
+                }
             }
         }
 

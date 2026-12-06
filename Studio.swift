@@ -343,7 +343,7 @@ final class Studio: ObservableObject {
     @Published var running = false
     @Published var checks = 0
     @Published var replies = 0
-    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.41"
+    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.42"
     let updateURL = "https://github.com/josephbrooks7/ve22-studio/releases/latest/download/manifest.json"
     @Published var updateStatus = "No release feed configured"
     private var connectionMonitor: AnyCancellable?
@@ -2791,7 +2791,8 @@ final class Studio: ObservableObject {
     /// A plug-in just added to the chain opens its window straight away (Dec 5), once the live chain has taken it
     /// in (opening it first would have its view rebuilt a moment later). Not in test runs.
     func openAdded(_ ids: [UUID]) {
-        guard !Self.silentTests, !ids.isEmpty else { return }
+        // On the Pedalboard a new plug-in already shows as a pedal: a second window of it made a broken duplicate (Dec 5).
+        guard !Self.silentTests, !ids.isEmpty, !Pedalboard.shared.isOpen else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + (audioRunning ? 1.5 : 0.3)) { [weak self] in
             for id in ids { self?.openPlugin(id) }
         }
@@ -2850,6 +2851,8 @@ final class Studio: ObservableObject {
     }
 
     func openPlugin(_ id: UUID) {
+        // While the Pedalboard is open the plug-in lives there: one view of it at a time (two views of one plug-in break).
+        if Pedalboard.shared.isOpen, Pedalboard.shared.shows(id) { Pedalboard.shared.bringForward(); return }
         if let slot = beforeChain?.slot(for: id) ?? afterChain?.slot(for: id) { PluginWindows.show(slot); return }
         guard let item = chain.first(where: { $0.id == id }) else { return }
         PluginWindows.present(item) { [weak self] problem in self?.chainStatus = problem }
