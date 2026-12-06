@@ -10,7 +10,7 @@ import UniformTypeIdentifiers
 @main struct VE22App: App {
     init() {
         // Crash and freeze reporting (CrashWatch.swift), before anything else can go wrong.
-        let headless = ["--plugintest-one", "--plugintest-chain", "--plugintest-list"].contains(where: CommandLine.arguments.contains)
+        let headless = ["--plugintest-one", "--plugintest-chain", "--plugintest-list", "--sizecheck-one", "--sizecheck-list"].contains(where: CommandLine.arguments.contains)
         // Automated test runs make no sound (Studio.silentTests): everything sent to the output is silence.
         LoopTest.startSilent = Studio.silentTests
         CrashWatch.shared.start(version: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "", headless: headless)
@@ -39,6 +39,15 @@ import UniformTypeIdentifiers
         // built-in size, zoom and window size, checks a resize keeps the zoom, and saves snapshots. Saves no zoom.
         if CommandLine.arguments.contains("--plugwintest") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { PluginWindows.selfTest() }
+        }
+        // `VE22Studio --sizecheck-list` / `--sizecheck-one ID`: how each plug-in can be resized, learnt and saved
+        // (scripts/size-check.py runs one launch per plug-in). The check window shows briefly, top left.
+        if CommandLine.arguments.contains("--sizecheck-list") {
+            NSApplication.shared.setActivationPolicy(.prohibited)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { PluginSizeCheck.list() }
+        } else if let i = CommandLine.arguments.firstIndex(of: "--sizecheck-one"), let id = CommandLine.arguments.dropFirst(i + 1).first {
+            NSApplication.shared.setActivationPolicy(.accessory)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { PluginSizeCheck.one(id) }
         }
         if CommandLine.arguments.contains("--plugintest-list") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { Studio.shared.runPluginSweep(maxPlugins: nil, listOnly: true) }
