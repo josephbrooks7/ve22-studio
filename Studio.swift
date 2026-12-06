@@ -343,7 +343,7 @@ final class Studio: ObservableObject {
     @Published var running = false
     @Published var checks = 0
     @Published var replies = 0
-    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.42"
+    let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.21.43"
     let updateURL = "https://github.com/josephbrooks7/ve22-studio/releases/latest/download/manifest.json"
     @Published var updateStatus = "No release feed configured"
     private var connectionMonitor: AnyCancellable?
@@ -2851,8 +2851,6 @@ final class Studio: ObservableObject {
     }
 
     func openPlugin(_ id: UUID) {
-        // While the Pedalboard is open the plug-in lives there: one view of it at a time (two views of one plug-in break).
-        if Pedalboard.shared.isOpen, Pedalboard.shared.shows(id) { Pedalboard.shared.bringForward(); return }
         if let slot = beforeChain?.slot(for: id) ?? afterChain?.slot(for: id) { PluginWindows.show(slot); return }
         guard let item = chain.first(where: { $0.id == id }) else { return }
         PluginWindows.present(item) { [weak self] problem in self?.chainStatus = problem }

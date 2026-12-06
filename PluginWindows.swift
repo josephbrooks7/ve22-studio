@@ -105,8 +105,8 @@ enum PluginSizing {
     /// The box plug-ins are fitted into, as a share of the red pedal's size on screen. Tune here.
     static let pedalWidthShare: CGFloat = 1.3
     static let pedalHeightShare: CGFloat = 1.2
-    /// The frame round the plug-in, the same on every side (screws in the corners, the badge at the bottom).
-    static let pad: CGFloat = 28
+    /// The frame round the plug-in, the same on every side: a thin edge, so the plug-in is the focus (Dec 5).
+    static let pad: CGFloat = 8
     /// How far a plug-in can be scaled (dragging the corner or the size menu): 50–300 %, within the screen.
     static let magnifyRange: ClosedRange<CGFloat> = 0.5...3.0
     /// The standard size every plug-in is brought up to: about a big plug-in's own size (Auto-Tune Pro), so big
@@ -127,7 +127,15 @@ enum PluginSizing {
     /// Wider and bigger plug-ins get less, small and tall ones more. 50–300 %.
     static func magnifiedFit(_ n: NSSize) -> CGFloat {
         let s = 53.78 * pow(Double(n.width), -0.3959) * pow(Double(n.height), -0.2062)
-        return min(max(magnifyRange.lowerBound, CGFloat(s)), magnifyRange.upperBound)
+        return tidy(min(max(magnifyRange.lowerBound, CGFloat(s)), magnifyRange.upperBound))
+    }
+
+    /// Sizes in plain steps of 5 %, and anything near 100 % snapped to exactly 100 %. A plug-in that can't redraw
+    /// bigger is enlarged as a picture, and a picture at an odd size such as 102 % is resampled and looks soft;
+    /// at exactly 100 % it is pixel for pixel (the Doubler4 window looked blurry at 102 %, Dec 5).
+    static func tidy(_ k: CGFloat) -> CGFloat {
+        if abs(k - 1) < 0.08 { return 1 }
+        return (k * 20).rounded() / 20
     }
 
 
@@ -439,7 +447,7 @@ final class PluginFrameView: NSView {
         override var isFlipped: Bool { true }
         override func resetCursorRects() { addCursorRect(bounds, cursor: .crosshair) }
         override func draw(_ dirtyRect: NSRect) {
-            let c = NSColor.white.withAlphaComponent(0.55)
+            let c = NSColor.white.withAlphaComponent(0.4)
             c.setStroke()
             for k in 0..<3 {
                 let o = CGFloat(k) * 5
@@ -472,7 +480,11 @@ final class PluginFrameView: NSView {
                 let a = max(minX, min(kx, maxX)), b = max(minY, min(ky, maxY))
                 content = NSSize(width: (inner0.width * a).rounded() + 2 * f.pad, height: (inner0.height * b).rounded() + 2 * f.pad)
             } else {
-                let kk = max(max(minX, minY), min(max(kx, ky), min(maxX, maxY)))
+                var kk = max(max(minX, minY), min(max(kx, ky), min(maxX, maxY)))
+                // In steps of 5 % of the plug-in's own size, snapping to 100 % (sharp) when near it.
+                let own = inner0.width * kk / max(1, f.native.width)
+                let snapped = PluginSizing.tidy(own) * f.native.width / inner0.width
+                if snapped >= max(minX, minY) - 0.001, snapped <= min(maxX, maxY) + 0.001 { kk = snapped }
                 content = NSSize(width: (inner0.width * kk).rounded() + 2 * f.pad, height: (inner0.height * kk).rounded() + 2 * f.pad)
             }
             // The top-left corner stays put.
@@ -616,7 +628,7 @@ final class PluginFrameView: NSView {
         if let p = plugin, p.frame != NSRect(origin: .zero, size: pluginSize) { p.frame = NSRect(origin: .zero, size: pluginSize) }
         stage.setZoom(gpuZoom ? size.width / native.width : 1, plugin: plugin)
         message?.frame = self.bounds
-        grip.frame = NSRect(x: self.bounds.maxX - 22, y: self.bounds.maxY - 22, width: 20, height: 20)
+        grip.frame = NSRect(x: self.bounds.maxX - 16, y: self.bounds.maxY - 16, width: 16, height: 16)
         grip.isHidden = onBoard
     }
 
@@ -677,35 +689,13 @@ final class PluginFrameView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         let b = bounds
         if onBoard { NSColor(white: 0.07, alpha: 1).setFill(); b.fill(); return }
-        NSGradient(starting: NSColor(white: 0.19, alpha: 1), ending: NSColor(white: 0.09, alpha: 1))?.draw(in: b, angle: 90)
+        NSColor(white: 0.1, alpha: 1).setFill(); b.fill()
         guard message == nil else { return }
-        let r = stage.frame
-        let bezel = NSBezierPath(roundedRect: r.insetBy(dx: -8, dy: -8), xRadius: 10, yRadius: 10)
-        NSGraphicsContext.saveGraphicsState()
-        let shadow = NSShadow()
-        shadow.shadowColor = NSColor.black.withAlphaComponent(0.6)
-        shadow.shadowBlurRadius = 10
-        shadow.shadowOffset = NSSize(width: 0, height: -3)
-        shadow.set()
-        NSColor(white: 0.06, alpha: 1).setFill()
-        bezel.fill()
-        NSGraphicsContext.restoreGraphicsState()
-        NSColor.white.withAlphaComponent(0.08).setStroke()
-        bezel.lineWidth = 1
-        bezel.stroke()
-        for c in [NSPoint(x: 12, y: 12), NSPoint(x: b.maxX - 12, y: 12), NSPoint(x: 12, y: b.maxY - 12), NSPoint(x: b.maxX - 12, y: b.maxY - 12)] {
-            let head = NSBezierPath(ovalIn: NSRect(x: c.x - 5, y: c.y - 5, width: 10, height: 10))
-            NSGradient(starting: NSColor(white: 0.55, alpha: 1), ending: NSColor(white: 0.18, alpha: 1))?.draw(in: head, angle: -45)
-            let slot = NSBezierPath()
-            slot.move(to: NSPoint(x: c.x - 3.5, y: c.y + 2)); slot.line(to: NSPoint(x: c.x + 3.5, y: c.y - 2))
-            NSColor.black.withAlphaComponent(0.6).setStroke(); slot.lineWidth = 1.3; slot.stroke()
-        }
-        let mark = NSMutableAttributedString(string: "VE-22 ", attributes: [.font: NSFont.systemFont(ofSize: 10, weight: .black),
-                                                                             .foregroundColor: NSColor.white.withAlphaComponent(0.25)])
-        mark.append(NSAttributedString(string: "STUDIO", attributes: [.font: NSFont.systemFont(ofSize: 8, weight: .heavy),
-                                                                      .foregroundColor: NSColor(red: 0.95, green: 0.27, blue: 0.33, alpha: 0.55)]))
-        let size = mark.size()
-        mark.draw(at: NSPoint(x: b.maxX - size.width - 26, y: b.maxY - (PluginSizing.pad + size.height) / 2 - 1))
+        // A thin dark edge round the plug-in, nothing else: no screws, badge or bezel to crowd it.
+        let edge = NSBezierPath(rect: stage.frame.insetBy(dx: -0.5, dy: -0.5))
+        NSColor.white.withAlphaComponent(0.1).setStroke()
+        edge.lineWidth = 1
+        edge.stroke()
     }
 
     // MARK: Pictures (deciding a plug-in's mode)

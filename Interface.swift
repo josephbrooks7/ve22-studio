@@ -1573,7 +1573,7 @@ struct RackArtBackdrop: View {
 
     var body: some View {
         Group {
-            if let image = art.image(plugin.id) {
+            if let image = art.image(for: plugin) {
                 ZStack {
                     Image(nsImage: image).resizable().interpolation(.high).aspectRatio(contentMode: .fill)
                         .frame(width: 128, height: 128).opacity(0.75)
