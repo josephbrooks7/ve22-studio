@@ -1815,7 +1815,7 @@ extension PluginWindows {
                 say("standard size: no plug-in smaller than its own size, all brought up to the box", true, stageShares.joined(separator: "; "))
                 let cla = PluginSizing.scale(native: NSSize(width: 739, height: 266), mode: .native, choice: .matchPedal, plugin: "test-cla76")
                 let at = PluginSizing.scale(native: NSSize(width: 961, height: 601), mode: .magnify, choice: .matchPedal, plugin: "test-autotune")
-                say("standard size for enlarged plug-ins from their shape: CLA-76 about 125 %, Auto-Tune Pro about 95 %", abs(cla - 1.24) < 0.02 && abs(at - 0.95) < 0.02,
+                say("standard size for enlarged plug-ins from their shape: CLA-76 about 125 %, Auto-Tune Pro snapped to a sharp 100 %", abs(cla - 1.25) < 0.01 && abs(at - 1.0) < 0.01,
                     "CLA-76 \(Int((cla * 100).rounded())) %, Auto-Tune Pro \(Int((at * 100).rounded())) %")
                 PluginProfiles.set("test-chosen", "default", "113")
                 let chosen = PluginSizing.scale(native: NSSize(width: 732, height: 600), mode: .native, choice: .matchPedal, plugin: "test-chosen")
