@@ -454,7 +454,8 @@ struct ConsoleView: View {
     let rack = AuxRack.shared
 
     var body: some View {
-        HStack(alignment: .top, spacing: 6) {
+        // Bottom-aligned, so the faders line up like a console's.
+        HStack(alignment: .bottom, spacing: 6) {
             VocalStrip(m: m)
             ForEach(rack.buses) { AuxReturnStrip(m: m, bus: $0) }
         }
