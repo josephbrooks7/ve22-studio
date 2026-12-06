@@ -64,7 +64,10 @@ final class DAWSend: ObservableObject {
 
     func refreshDevices() {
         let outs = AudioDevices.all().filter { $0.outputChannels > 0 }
-        devices = outs.filter(Self.isVirtual) + outs.filter { !Self.isVirtual($0) }
+        // Two-channel virtual devices first ("Pro Tools Audio Bridge 2-A", "BlackHole 2ch"): a clean stereo
+        // input in Logic Pro, instead of 16 or 64 inputs to pick from.
+        let virtual = outs.filter(Self.isVirtual).sorted { a, b in (a.outputChannels == 2 ? 0 : 1, a.name) < (b.outputChannels == 2 ? 0 : 1, b.name) }
+        devices = virtual + outs.filter { !Self.isVirtual($0) }
     }
 
     var device: AudioDevice? { devices.first { $0.uid == deviceUID } }
@@ -174,7 +177,7 @@ struct DAWSendPanel: View {
                 Button(action: { send.refreshDevices() }) { Image(systemName: "arrow.clockwise") }
                     .buttonStyle(.plain).foregroundColor(Face.ink).help("Look for audio devices again")
             }
-            Text(send.on ? send.status : "In your DAW, set the vocal track's input to this device and turn the DAW's input monitoring off: you listen through VE-22 Studio.")
+            Text(send.on ? send.status : "Logic Pro: Settings ▸ Audio ▸ Devices: Input Device = this device, Output Device = your headphones or interface. On the vocal track pick input 1 (or 1–2 for stereo) and leave input monitoring off: you listen through VE-22 Studio.")
                 .font(.system(size: 10)).foregroundColor(Face.dim).fixedSize(horizontal: false, vertical: true)
         }
         .padding(12)
