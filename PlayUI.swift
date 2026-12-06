@@ -1475,7 +1475,7 @@ struct PluginWindow: View {
                         .background(PedalAnchor())
                         .frame(width: g.size.width, height: g.size.height, alignment: .top)
                 }
-                if !hideOutput { OutputSection(m: m).frame(width: 330) }
+                if !hideOutput { OutputSection(m: m).frame(width: 330).background(OutputAnchor()) }
             }
             .padding(14)
             // Messages float over the top of the pedal area as one small line, and go away by themselves.

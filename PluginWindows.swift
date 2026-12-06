@@ -51,6 +51,26 @@ final class PedalAnchorView: NSView {
     }
 }
 
+/// Marks the Output panel (right of the Play page) so a plug-in's default size and place keep it uncovered.
+final class OutputAnchorView: NSView {
+    static weak var current: OutputAnchorView?
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil { Self.current = self }
+    }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    /// The panel's rect on screen while it's showing (nil when it isn't: then there's nothing to keep clear).
+    static var screenRect: NSRect? {
+        guard let v = current, let w = v.window, w.isVisible, !w.isMiniaturized, v.bounds.width > 50 else { return nil }
+        return w.convertToScreen(v.convert(v.bounds, to: nil))
+    }
+}
+
+struct OutputAnchor: NSViewRepresentable {
+    func makeNSView(context: Context) -> OutputAnchorView { OutputAnchorView() }
+    func updateNSView(_ nsView: OutputAnchorView, context: Context) {}
+}
+
 struct PedalAnchor: NSViewRepresentable {
     func makeNSView(context: Context) -> PedalAnchorView { PedalAnchorView() }
     func updateNSView(_ nsView: PedalAnchorView, context: Context) {}
@@ -95,8 +115,8 @@ enum PluginSizing {
     static let standardSize = NSSize(width: 1100, height: 700)
     static let percents = [50, 75, 100, 125, 150, 200, 300]
     /// Standard size for plug-ins the app enlarges by magnifying (CLA-76, UADx, Auto-Tune Pro…): fitted into this
-    /// box, bigger or smaller (CLA-76 739x266 → 125 %, Auto-Tune Pro 961x601 → 92 %, as chosen Dec 5). Tune here.
-    static let magnifiedBox = NSSize(width: 920, height: 553)
+    /// box, bigger or smaller (CLA-76 739x266 → 125 %, Auto-Tune Pro 961x601 → 90 %, as chosen Dec 5). Tune here.
+    static let magnifiedBox = NSSize(width: 924, height: 541)
     static func magnifiedFit(_ n: NSSize) -> CGFloat {
         min(max(magnifyRange.lowerBound, min(magnifiedBox.width / n.width, magnifiedBox.height / n.height)), magnifyRange.upperBound)
     }
@@ -170,6 +190,19 @@ enum PluginSizing {
 
     static var visible: NSRect { NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 860) }
 
+    /// Where a plug-in may open by default: the screen, left of the Output panel while it's showing.
+    static var defaultSpace: NSRect {
+        var v = visible
+        if let o = OutputAnchorView.screenRect, o.minX > v.minX + 300, o.minX < v.maxX { v.size.width = o.minX - 12 - v.minX }
+        return v
+    }
+
+    /// The biggest scale that opens the plug-in (with its frame and title bar) inside `defaultSpace`.
+    static func defaultCap(_ n: NSSize) -> CGFloat {
+        let d = defaultSpace
+        return min((d.width - 2 * pad - 8) / n.width, (d.height - 2 * pad - 40) / n.height)
+    }
+
     /// The box plug-ins are fitted into (the plug-in alone, without the frame).
     static var targetBox: NSSize {
         let v = visible
@@ -196,7 +229,7 @@ enum PluginSizing {
                 // Plug-ins enlarged rather than redrawn (Waves, UADx…) open a little bigger by default; ones with
                 // their own size steps (a saved base size) use those instead.
                 guard !plugin.isEmpty, savedBase(plugin) == nil else { return 1 }
-                return min(magnifiedFit(n), (v.width - 2 * pad - 16) / n.width, (v.height - 2 * pad - 40) / n.height)
+                return min(magnifiedFit(n), defaultCap(n), (v.width - 2 * pad - 16) / n.width, (v.height - 2 * pad - 40) / n.height)
             case .custom: return 1
             }
         }
@@ -205,6 +238,8 @@ enum PluginSizing {
         // Brought up to the standard box, never made smaller than its own size (the screen limit below still applies).
         case .matchPedal:
             s = mode == .magnify ? magnifiedFit(n) : max(1, min(targetBox.width / n.width, targetBox.height / n.height))
+            // The default never covers the Output panel (resizing afterwards can).
+            s = min(s, defaultCap(n))
         case .fitScreen: s = min((v.width - 2 * pad - 16) / n.width, (v.height - 2 * pad - 40) / n.height)
         case .percent(let p): s = CGFloat(p) / 100
         case .custom: s = 1
@@ -219,16 +254,18 @@ enum PluginSizing {
         NSSize(width: (n.width * s).rounded() + 2 * pad, height: (n.height * s).rounded() + 2 * pad)
     }
 
-    /// Where a window opens: centred over the pedal (else the screen), fully on screen.
+    /// Where a window opens: centred over the pedal (else the screen), fully on screen, and left of the Output
+    /// panel (moved left only as far as needed).
     static func place(_ w: NSWindow) {
-        let v = visible
-        let centre = PedalAnchorView.screenRect.map { NSPoint(x: $0.midX, y: $0.midY) } ?? NSPoint(x: v.midX, y: v.midY)
+        let v = visible, d = defaultSpace
+        let centre = PedalAnchorView.screenRect.map { NSPoint(x: $0.midX, y: $0.midY) } ?? NSPoint(x: d.midX, y: d.midY)
         var f = w.frame
         f.origin = NSPoint(x: (centre.x - f.width / 2).rounded(), y: (centre.y - f.height / 2).rounded())
-        f.origin.x = max(v.minX, min(f.origin.x, v.maxX - f.width))
+        f.origin.x = max(v.minX, min(f.origin.x, d.maxX - f.width))
         f.origin.y = max(v.minY, min(f.origin.y, v.maxY - f.height))
         w.setFrameOrigin(f.origin)
     }
+
 }
 
 // MARK: - The frame round a plug-in
@@ -914,11 +951,20 @@ enum PluginWindows {
         PluginProfiles.opened(key, name: name, vendor: vendor, version: Int(unit.componentVersion))
         let selfSized = PluginSizing.sizesItself(vendor: vendor, name: name)
         var mode = PluginSizing.savedMode(key) ?? (selfSized ? .native : nil)
+        // Waves never redraws at a size the host gives it: NS1 took a bigger frame without drawing bigger (Dec 5),
+        // CLA-76 refused one. So Waves is always enlarged on the GPU, at its own size underneath (corrects a
+        // "sharp" saved by the old check). Its own size menu (RVox GUI Size) still works: the frame follows it.
+        if selfSized && PluginSizing.savedBase(key) == nil {
+            if mode != .native { PluginLog.note("\(name): Waves, enlarged on the GPU (was \(mode?.rawValue ?? "unset"))") }
+            mode = .native
+            PluginSizing.saveMode(key, .native)
+            PluginProfiles.set(key, "fixed", "1")
+        }
         let native = PluginSizing.savedNative(key) ?? NSSize(width: 800, height: 500)
         let frame = PluginFrameView(key: key, name: name, mode: mode ?? .sharp, native: native)
-        // Waves: not asked yet whether it redraws at a size it's given (asked the first time it's made bigger).
+        // Other plug-ins that keep their own size: asked once, the first time they're made bigger.
         let fixed = PluginProfiles.value(key, "fixed") == "1"
-        frame.trySharp = selfSized && mode == .native && !fixed && !board
+        frame.trySharp = !selfSized && mode == .native && !fixed && !board
         let window = PluginEditorWindow(contentRect: NSRect(origin: .zero, size: PluginSizing.content(native, 1)),
                                   styleMask: board ? [.borderless] : [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         window.itemID = id
@@ -1724,7 +1770,7 @@ extension PluginWindows {
                 say("standard size: no plug-in smaller than its own size, all brought up to the box", true, stageShares.joined(separator: "; "))
                 let cla = PluginSizing.scale(native: NSSize(width: 739, height: 266), mode: .native, choice: .matchPedal, plugin: "test-cla76")
                 let at = PluginSizing.scale(native: NSSize(width: 961, height: 601), mode: .magnify, choice: .matchPedal, plugin: "test-autotune")
-                say("standard size for enlarged plug-ins: CLA-76 about 125 %, Auto-Tune Pro about 92 %", abs(cla - 1.25) < 0.01 && abs(at - 0.92) < 0.01,
+                say("standard size for enlarged plug-ins: CLA-76 about 125 %, Auto-Tune Pro about 90 %", abs(cla - 1.25) < 0.01 && abs(at - 0.90) < 0.01,
                     "CLA-76 \(Int((cla * 100).rounded())) %, Auto-Tune Pro \(Int((at * 100).rounded())) %")
                 restore()
                 print("{\"done\": true, \"failures\": \(failures), \"open\": \(open.count)}")
