@@ -1160,7 +1160,7 @@ struct PanelKnob<Face: View>: View {
     @ObservedObject var m: Studio
     let knob: VE22Knob
     let face: Face
-    @State private var steps = 0
+    @State private var drag = PanelEncoderDrag()
 
     init(m: Studio, knob: VE22Knob, @ViewBuilder face: () -> Face) {
         self.m = m
@@ -1182,13 +1182,11 @@ struct PanelKnob<Face: View>: View {
                 .gesture(DragGesture(minimumDistance: 3)
                     .onChanged { v in
                         let fine = NSEvent.modifierFlags.contains(.shift)
-                        let now = Int(-v.translation.height / (fine ? 30 : 10))
-                        guard now != steps else { return }
-                        let delta = now - steps
-                        steps = now
+                        let delta = drag.update(height: v.translation.height, fine: fine)
+                        guard delta != 0 else { return }
                         m.press(NSEvent.modifierFlags.contains(.option) && knob != .phones ? .pushTurn(knob, delta) : .turn(knob, delta))
                     }
-                    .onEnded { _ in steps = 0 })
+                    .onEnded { _ in drag = PanelEncoderDrag() })
                 .background(ScrollSteps(name: "knob-\(knob.rawValue)", frame: g.frame(in: .global)) { n in
                     // The fader's scroll steps are 0.5 dB each; one encoder detent per two of them feels right.
                     m.press(.turn(knob, n > 0 ? max(1, n / 2) : min(-1, n / 2)))

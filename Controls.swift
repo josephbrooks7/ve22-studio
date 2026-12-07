@@ -251,3 +251,20 @@ extension VE22ControlMap {
     /// True when nothing the pedal did produced a message.
     var allSilent: Bool { controls.isEmpty && background.isEmpty }
 }
+
+/// Counts panel encoder detents using the sensitivity of each new drag movement.
+struct PanelEncoderDrag {
+    private var lastHeight: CGFloat = 0
+    private var travel: CGFloat = 0
+    private var emitted = 0
+
+    mutating func update(height: CGFloat, fine: Bool) -> Int {
+        // One detent is 30 fine points or 10 normal points.
+        travel += (lastHeight - height) * (fine ? 1 : 3)
+        lastHeight = height
+        let position = Int(travel / 30)
+        let delta = position - emitted
+        emitted = position
+        return delta
+    }
+}

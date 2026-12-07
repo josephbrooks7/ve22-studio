@@ -15,7 +15,7 @@ cp Pedal.jpg "$APP/Contents/Resources/"
 # The "VE-22 Studio" audio device (BlackHole-based, GPL-3.0), installed from the app's Send to DAW panel.
 bash scripts/build-driver.sh "$APP/Contents/Resources" >/dev/null 2>&1
 cat > "$APP/Contents/Info.plist" <<'PLIST'
-<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleExecutable</key><string>VE22Studio</string><key>CFBundleIdentifier</key><string>local.ve22studio</string><key>CFBundleName</key><string>VE22 Studio</string><key>CFBundlePackageType</key><string>APPL</string><key>CFBundleVersion</key><string>89</string><key>CFBundleShortVersionString</key><string>0.21.57</string><key>LSMinimumSystemVersion</key><string>12.0</string><key>NSHighResolutionCapable</key><true/><key>NSMicrophoneUsageDescription</key><string>VE-22 Studio uses audio inputs to play your voice through the VE-22 and to measure the pedal.</string></dict></plist>
+<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleExecutable</key><string>VE22Studio</string><key>CFBundleIdentifier</key><string>local.ve22studio</string><key>CFBundleName</key><string>VE22 Studio</string><key>CFBundlePackageType</key><string>APPL</string><key>CFBundleVersion</key><string>90</string><key>CFBundleShortVersionString</key><string>0.21.58</string><key>LSMinimumSystemVersion</key><string>12.0</string><key>NSHighResolutionCapable</key><true/><key>NSMicrophoneUsageDescription</key><string>VE-22 Studio uses audio inputs to play your voice through the VE-22 and to measure the pedal.</string></dict></plist>
 PLIST
 OBJ="$BUILD_DIR/MIDI.o"
 xcrun clang -c MIDI.c -o "$OBJ" -target "$ARCH-apple-macos12.0"

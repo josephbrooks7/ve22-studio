@@ -10,6 +10,13 @@ func expect(_ condition: @autoclosure () -> Bool, _ message: String, line: Int =
     if !condition() { failures += 1; print("FAIL line \(line): \(message)") }
 }
 
+var encoderDrag = PanelEncoderDrag()
+expect(encoderDrag.update(height: -40, fine: false) == 4, "normal drag turns four detents")
+expect(encoderDrag.update(height: -40, fine: true) == 0, "holding Shift keeps the knob in place")
+expect(encoderDrag.update(height: -55, fine: true) == 0, "fine drag retains a partial detent")
+expect(encoderDrag.update(height: -60, fine: false) == 1, "normal drag completes the partial detent")
+expect(encoderDrag.update(height: -30, fine: true) == -1, "fine drag can reverse by one detent")
+
 // MARK: Catalog integrity
 
 expect(VE22Catalog.byId.count == VE22Catalog.all.count, "parameter ids are unique")
