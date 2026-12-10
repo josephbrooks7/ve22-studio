@@ -52,6 +52,10 @@ final class DeviceWatch {
     }
 
     func stop() {
+        pending?.cancel()
+        pending = nil
+        pendingRates.removeAll()
+        pendingDevices = false
         watch([])
         if var l = system { AudioObjectRemovePropertyListenerBlock(l.object, &l.address, DispatchQueue.main, l.block) }
         system = nil
@@ -64,7 +68,7 @@ final class DeviceWatch {
         if let r = rate { pendingRates.insert(r) }
         pending?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            guard let self = self else { return }
+            guard let self = self, self.system != nil else { return }
             let d = self.pendingDevices, rates = self.pendingRates
             self.pendingDevices = false; self.pendingRates = []
             if d { self.onChange?(.devices) }
